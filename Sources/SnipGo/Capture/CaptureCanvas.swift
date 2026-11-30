@@ -10,6 +10,8 @@ final class CaptureCanvas {
     private(set) var views: [SelectionView] = []
 
     var selection: CGRect? { didSet { if oldValue != selection { redraw() } } }
+    var recordFullScreen = false
+    var lastRecordSelection: CGRect?
     var hoverRect: CGRect? { didSet { if oldValue != hoverRect { redraw() } } }
     var tool: AnnotationTool? { didSet { redraw() } }
     private var undoHistory: [[Annotation]] = []
@@ -81,7 +83,7 @@ final class CaptureCanvas {
 
     func redraw() { views.forEach { $0.needsDisplay = true } }
 
-    /// 所有屏幕的外接矩形（截图模式下选区可在其中自由移动）
+    /// 所有屏幕的外接矩形，供选区跨屏移动和调整
     var unionRect: CGRect { views.reduce(CGRect.null) { $0.union($1.bounds) } }
 
     func view(containing p: CGPoint) -> SelectionView? { views.first { $0.bounds.contains(p) } }
@@ -96,8 +98,25 @@ final class CaptureCanvas {
         views.first { $0.bounds.insetBy(dx: -0.5, dy: -0.5).contains(r) }
     }
 
-    /// 显示工具栏的屏幕：选区底边中点所在的屏幕，否则取与选区重叠面积最大的屏幕
+    /// 宽度占比的分母都是选区宽度，可直接比较相交宽度。等宽时比较高度，再按屏幕顺序。
+    var recordingTarget: (view: SelectionView, localRect: CGRect)? {
+        guard let selection else { return nil }
+        var best: (view: SelectionView, localRect: CGRect)?
+        for view in views {
+            let overlap = view.bounds.intersection(selection)
+            guard !overlap.isEmpty else { continue }
+            if let previous = best?.localRect,
+               (overlap.width, overlap.height) <= (previous.width, previous.height) { continue }
+            best = (view, overlap.offsetBy(dx: -view.bounds.minX, dy: -view.bounds.minY))
+        }
+        return best
+    }
+
+    /// 录屏控制条跟随录制目标，截图工具栏优先显示在选区底边中点所在的屏幕。
     var barOwner: SelectionView? {
+        if mode == .record {
+            return recordingTarget?.view ?? cursor.flatMap { view(containing: $0) } ?? views.first
+        }
         guard let sel = selection else { return nil }
         if let v = view(containing: CGPoint(x: sel.midX, y: sel.minY + 1)) { return v }
         return largestOverlap(sel)

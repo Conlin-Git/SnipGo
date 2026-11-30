@@ -9,7 +9,6 @@ final class CaptureCoordinator: SelectionViewDelegate {
     private(set) var isActive = false
     private var overlays: [OverlayWindow] = []
     private var contents: [OverlayContentView] = []
-    private var activeView: SelectionView?
     private var previousApp: NSRunningApplication?
     private var scrollSession: ScrollCaptureSession?
     private var mode: CaptureMode = .screenshot
@@ -62,9 +61,10 @@ final class CaptureCoordinator: SelectionViewDelegate {
 
         // 录屏：QuickTime 风格，直接预选上次（或默认）区域并显示底部控制条
         if mode == .record, let w = kw, let v = (w.contentView as? OverlayContentView)?.selectionView {
-            let key = ScreenSnapshotter.displayID(of: v.snapshot.screen) ?? 0
             selectionViewDidBegin(v)
-            v.preselect(Self.lastRecordRegions[key] ?? SelectionView.defaultRegion(in: v.bounds))
+            let previous = Self.lastRecordRegions[v.snapshot.display.displayID]?
+                .offsetBy(dx: v.bounds.minX, dy: v.bounds.minY).intersection(v.bounds)
+            v.preselect(previous.flatMap { $0.isEmpty ? nil : $0 } ?? SelectionView.defaultRegion(in: v.bounds))
         }
     }
 
@@ -83,7 +83,6 @@ final class CaptureCoordinator: SelectionViewDelegate {
         overlays.removeAll()
         canvas?.detachViews()
         contents.removeAll()
-        activeView = nil
         canvas = nil
         isActive = false
         NSCursor.arrow.set()
@@ -100,16 +99,7 @@ final class CaptureCoordinator: SelectionViewDelegate {
 
     // MARK: - SelectionViewDelegate
 
-    func selectionViewShouldBegin(_ view: SelectionView) -> Bool {
-        // 截图可以在任意屏幕上开始 / 重新选择；录屏只能在一块屏幕上
-        mode == .screenshot || activeView == nil || activeView === view
-    }
-
     func selectionViewDidBegin(_ view: SelectionView) {
-        activeView = view
-        if mode == .record {
-            for c in contents where c.selectionView !== view { c.selectionView.isPassive = true }
-        }
         if let w = view.window, !w.isKeyWindow {
             w.makeKeyAndOrderFront(nil)
         }
@@ -164,7 +154,7 @@ final class CaptureCoordinator: SelectionViewDelegate {
         case .scroll:
             startScroll(view)
         case .startRecord:
-            startRecording(view)
+            startRecording()
         default:
             break
         }
@@ -232,17 +222,18 @@ final class CaptureCoordinator: SelectionViewDelegate {
 
     // MARK: - 录屏
 
-    private func startRecording(_ view: SelectionView) {
-        // 录屏选区限制在一块屏幕内，控制条也在那块屏幕上
-        let view = canvas?.barOwner ?? view
-        guard let sel = view.selection else { return }
-        let snapshot = view.snapshot
-        if !view.recordFullScreen, let id = ScreenSnapshotter.displayID(of: snapshot.screen) {
-            Self.lastRecordRegions[id] = sel
+    private func startRecording() {
+        guard let canvas else { return }
+        guard let target = canvas.recordingTarget else {
+            canvas.flash("请将录屏选区移到屏幕内")
+            return
         }
-        let local = sel.offsetBy(dx: -view.bounds.minX, dy: -view.bounds.minY)   // 全局 → 屏幕本地
+        let snapshot = target.view.snapshot
+        if !canvas.recordFullScreen {
+            Self.lastRecordRegions[snapshot.display.displayID] = target.localRect
+        }
         finish()
-        RecordingSession.start(snapshot: snapshot, rect: local)
+        RecordingSession.start(snapshot: snapshot, rect: target.localRect)
     }
 
     static func showError(_ title: String, _ error: Error) {

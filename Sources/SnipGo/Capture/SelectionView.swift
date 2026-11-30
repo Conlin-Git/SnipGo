@@ -3,7 +3,6 @@ import SnipCore
 
 @MainActor
 protocol SelectionViewDelegate: AnyObject {
-    func selectionViewShouldBegin(_ view: SelectionView) -> Bool
     func selectionViewDidBegin(_ view: SelectionView)
     func selectionView(_ view: SelectionView, perform command: ToolbarCommand)
 }
@@ -59,8 +58,6 @@ final class SelectionView: NSView {
         set { canvas.current = newValue }
     }
 
-    /// 录屏模式下另一块屏幕已开始选区，本屏只显示遮罩
-    var isPassive = false { didSet { hoverRect = nil; needsDisplay = true } }
     private(set) var isScrolling = false
     private var mosaicImage: CGImage?
 
@@ -86,8 +83,6 @@ final class SelectionView: NSView {
     private var pinButton: PinCornerButton?
     /// 录屏模式：底部控制条
     private var recordBar: RecordControlBar?
-    private(set) var recordFullScreen = false
-    private var lastRegion: CGRect?
     private var textEditor: AnnotationTextEditor?
 
     private let accent = NSColor(srgbRed: 0.16, green: 0.5, blue: 1, alpha: 1)
@@ -116,9 +111,6 @@ final class SelectionView: NSView {
         bounds.width > 0 ? CGFloat(snapshot.image.width) / bounds.width : snapshot.screen.backingScaleFactor
     }
 
-    /// 选区可移动 / 调整的范围：截图可跨屏；录屏只能在本屏（一次只录一块显示器）
-    private var limit: CGRect { mode == .screenshot ? canvas.unionRect : bounds }
-
     private func ensureMosaic() -> CGImage? {
         if mosaicImage == nil {
             mosaicImage = AnnotationRenderer.makeMosaic(from: snapshot.image, blockPixels: 9 * pixelScale)
@@ -134,7 +126,7 @@ final class SelectionView: NSView {
 
     override func draw(_ dirtyRect: NSRect) {
         guard let ctx = NSGraphicsContext.current?.cgContext else { return }
-        let hole: CGRect? = selection ?? (isPassive || isScrolling ? nil : hoverRect)
+        let hole: CGRect? = selection ?? (isScrolling ? nil : hoverRect)
 
         // 遮罩
         ctx.saveGState()
@@ -167,9 +159,9 @@ final class SelectionView: NSView {
         }
 
         if let sel = selection, !isScrolling {
-            if tool == nil, !(mode == .record && recordFullScreen) { drawHandles(sel, in: ctx) }
-            if !(mode == .record && recordFullScreen), canvas.labelOwner === self { drawSizeLabel(sel) }
-        } else if selection == nil, mode == .screenshot, !isPassive, !isScrolling, case .none = drag {
+            if tool == nil, !(mode == .record && canvas.recordFullScreen) { drawHandles(sel, in: ctx) }
+            if !(mode == .record && canvas.recordFullScreen), canvas.labelOwner === self { drawSizeLabel(sel) }
+        } else if selection == nil, mode == .screenshot, !isScrolling, case .none = drag {
             drawHint()
         }
 
@@ -241,7 +233,7 @@ final class SelectionView: NSView {
 
     /// 新建 / 调整选区前后显示放大镜
     var showsMagnifier: Bool {
-        mode == .screenshot && !isScrolling && !isPassive && !canvas.hasPendingText
+        mode == .screenshot && !isScrolling && !canvas.hasPendingText
             && (canvas.selection == nil || canvas.isAdjusting)
     }
 
@@ -353,14 +345,14 @@ final class SelectionView: NSView {
     override func mouseMoved(with event: NSEvent) {
         let p = convert(event.locationInWindow, from: nil)
         canvas.cursor = p
-        if selection == nil, !isPassive, !isScrolling {
-            let clip = mode == .screenshot ? canvas.unionRect : bounds
-            let r = canvas.windowRects.first(where: { $0.contains(p) })?.intersection(clip) ?? bounds
+        if selection == nil, !isScrolling {
+            let r = canvas.windowRects.first(where: { $0.contains(p) })?.intersection(canvas.unionRect) ?? bounds
             hoverRect = r
             NSCursor.crosshair.set()
         } else if let sel = selection {
             // 鼠标在工具栏、按钮、结果卡片等子视图上时，光标交给子视图（按钮显示手形）
             if subviews.contains(where: { !$0.isHidden && $0.frame.contains(p) }) { return }
+            if canvas.recordFullScreen { NSCursor.arrow.set(); return }
             if canvas.hasPendingText { return }
             if tool == nil, let h = handleIndex(at: p, in: sel) {
                 Self.resizeCursor(forHandle: h).set()
@@ -408,15 +400,15 @@ final class SelectionView: NSView {
     }
 
     override func mouseDown(with event: NSEvent) {
-        guard !isScrolling, !isPassive else { return }
+        guard !isScrolling else { return }
         let p = convert(event.locationInWindow, from: nil)
         didDrag = false
 
         let finishedText = canvas.hasPendingText
         if finishedText { canvas.commitPendingText() }
 
-        if mode == .record, recordFullScreen {
-            if event.clickCount == 2 { delegate?.selectionView(self, perform: .startRecord) }
+        if mode == .record, canvas.recordFullScreen {
+            if event.clickCount == 2, selection?.contains(p) == true { delegate?.selectionView(self, perform: .startRecord) }
             return
         }
 
@@ -474,7 +466,6 @@ final class SelectionView: NSView {
             return
         }
 
-        guard delegate?.selectionViewShouldBegin(self) ?? true else { return }
         drag = .creating(start: p)
         canvas.isAdjusting = true
     }
@@ -499,7 +490,7 @@ final class SelectionView: NSView {
     override func mouseDragged(with event: NSEvent) {
         // 拖到其他屏幕时事件仍发给本视图，坐标超出本屏 bounds，正好是全局坐标
         let p = convert(event.locationInWindow, from: nil)
-        let lim = limit
+        let lim = canvas.unionRect
         switch drag {
         case .none:
             return
@@ -564,7 +555,7 @@ final class SelectionView: NSView {
             if !didDrag {
                 // 单击：选择鼠标下的窗口（无窗口则整屏）
                 delegate?.selectionViewDidBegin(self)
-                selection = (hoverRect ?? bounds).intersection(limit)
+                selection = (hoverRect ?? bounds).intersection(canvas.unionRect)
             } else if let s = selection, s.width < 4 || s.height < 4 {
                 selection = nil
             }
@@ -586,7 +577,7 @@ final class SelectionView: NSView {
             }
             NSCursor.openHand.set()
         case .moving, .resizing:
-            break
+            if mode == .record, didDrag { mouseDragged(with: event) }
         }
         drag = .none
         canvas.isAdjusting = false
@@ -646,8 +637,8 @@ final class SelectionView: NSView {
         case 36, 76: // Enter
             if selection != nil { delegate?.selectionView(self, perform: mode == .record ? .startRecord : .copy) }
         case 123, 124, 125, 126: // 方向键微调
-            guard var s = selection, tool == nil else { return }
-            let lim = limit
+            guard var s = selection, tool == nil, !canvas.recordFullScreen else { return }
+            let lim = canvas.unionRect
             let step: CGFloat = event.modifierFlags.contains(.shift) ? 10 : 1
             switch Int(event.keyCode) {
             case 123: s.origin.x -= step
@@ -707,15 +698,14 @@ final class SelectionView: NSView {
 
     // MARK: - 工具栏
 
-    /// 工具栏只显示在一块屏幕上（选区底边中点所在的屏幕）
+    /// 每次选区调整后，各屏幕重新判断是否显示工具栏
     private func showBars() { canvas.refreshBars() }
     private func hideBars() { canvas.hideBars() }
 
     func updateOwnBars() {
-        // 录屏时选区可能暂时为空（重新拖拽中），控制条留在当前录制的屏幕上
-        let owner = canvas.barOwner ?? (mode == .record && !isPassive ? self : nil)
-        guard owner === self else { hideOwnBars(); recordBar?.isHidden = true; return }
+        guard canvas.barOwner === self else { hideOwnBars(); return }
         if mode == .record {
+            if window?.isKeyWindow == false { delegate?.selectionViewDidBegin(self) }
             showRecordBar()
             return
         }
@@ -770,6 +760,7 @@ final class SelectionView: NSView {
     }
 
     func hideOwnBars() {
+        recordBar?.isHidden = true
         toolbar?.isHidden = true
         styleBar?.isHidden = true
         textBar?.isHidden = true
@@ -935,7 +926,6 @@ final class SelectionView: NSView {
     /// 进入录屏时预先选中一块区域（QuickTime 风格）
     func preselect(_ rect: CGRect) {
         selection = snapped(rect.intersection(bounds))
-        lastRegion = selection
         showBars()
         needsDisplay = true
     }
@@ -948,7 +938,7 @@ final class SelectionView: NSView {
             recordBar = bar
         }
         guard let bar = recordBar else { return }
-        bar.setMode(fullScreen: recordFullScreen)
+        bar.setMode(fullScreen: canvas.recordFullScreen)
         bar.setFrameOrigin(NSPoint(x: bounds.midX - bar.frame.width / 2, y: bounds.minY + 64))
         bar.isHidden = false
     }
@@ -958,15 +948,16 @@ final class SelectionView: NSView {
         case .close:
             delegate?.selectionView(self, perform: .cancel)
         case .fullScreen:
-            if !recordFullScreen, let s = selection { lastRegion = s }
-            recordFullScreen = true
+            if !canvas.recordFullScreen, let s = selection { canvas.lastRecordSelection = s }
+            canvas.recordFullScreen = true
             selection = bounds
         case .region:
-            recordFullScreen = false
-            selection = lastRegion ?? Self.defaultRegion(in: bounds)
+            if canvas.recordFullScreen { selection = canvas.lastRecordSelection ?? Self.defaultRegion(in: bounds) }
+            canvas.recordFullScreen = false
         case .record:
             if selection == nil { selection = bounds }
             delegate?.selectionView(self, perform: .startRecord)
+            return
         }
         showBars()
         needsDisplay = true
