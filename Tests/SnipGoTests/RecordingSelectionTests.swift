@@ -39,7 +39,14 @@ final class RecordingSelectionTests: XCTestCase {
         }
 
         let region = CGRect(x: 100, y: 100, width: 200, height: 140)
-        right.preselect(region)
+        right.preselectDefaultRecordRegion()
+        XCTAssertEqual(canvas.selection, CGRect(x: 100, y: 110, width: 300, height: 240))
+        canvas.selection = region
+        left.preselectDefaultRecordRegion()
+        XCTAssertEqual(canvas.selection, CGRect(x: -400, y: 330, width: 300, height: 240))
+        right.preselectDefaultRecordRegion()
+        XCTAssertEqual(canvas.selection, CGRect(x: 100, y: 110, width: 300, height: 240))
+        canvas.selection = region
         // 左屏只盖住顶部 20 pt，但横向占 120/200，应胜过右屏的 80/200。
         try drag(right, from: CGPoint(x: 190, y: 190), to: CGPoint(x: -30, y: 190))
         XCTAssertTrue(canvas.recordingTarget?.view === left)

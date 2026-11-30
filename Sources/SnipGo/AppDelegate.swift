@@ -1,10 +1,14 @@
 import AppKit
+import Carbon.HIToolbox
 
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var statusItem: NSStatusItem!
     private let menu = NSMenu()
     private var keyMonitor: Any?
+    private var editingShortcut = false
+    private var usesGlobalEscape = false
+    private let escapeHotKeyID: UInt32 = 4
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         AppSettings.registerDefaults()
@@ -17,14 +21,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         nc.addObserver(forName: .shortcutsChanged, object: nil, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated { self?.registerHotKeys() }
         }
-        nc.addObserver(forName: .shortcutRecordingBegan, object: nil, queue: .main) { _ in
-            MainActor.assumeIsolated { HotKeyCenter.shared.unregisterAll() }
+        nc.addObserver(forName: .shortcutRecordingBegan, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.editingShortcut = true
+                self?.usesGlobalEscape = false
+                HotKeyCenter.shared.unregisterAll()
+            }
         }
         nc.addObserver(forName: .shortcutRecordingEnded, object: nil, queue: .main) { [weak self] _ in
-            MainActor.assumeIsolated { self?.registerHotKeys() }
+            MainActor.assumeIsolated {
+                self?.editingShortcut = false
+                self?.registerHotKeys()
+            }
         }
         nc.addObserver(forName: .recordingStateChanged, object: nil, queue: .main) { [weak self] _ in
-            MainActor.assumeIsolated { self?.updateStatusButton() }
+            MainActor.assumeIsolated {
+                self?.updateGlobalEscape()
+                self?.updateStatusButton()
+            }
+        }
+
+        nc.addObserver(forName: CaptureCoordinator.activityChanged, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated { self?.updateGlobalEscape() }
         }
 
         // 检查屏幕录制权限（未授权时系统会弹出授权；更新后旧授权失效时先清除再申请）
@@ -41,6 +59,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private func registerHotKeys() {
         let center = HotKeyCenter.shared
         center.unregisterAll()
+        usesGlobalEscape = false
+        updateGlobalEscape()
         var failed: [String] = []
         if let s = HotKeyAction.capture.shortcut,
            !center.register(id: 1, shortcut: s, handler: { [weak self] in self?.captureScreenshot() }) {
@@ -60,14 +80,42 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         rebuildMenu()
     }
 
-    /// 截图/录屏选区期间：Esc 统一取消（文字编辑中除外）
-    private func installKeyMonitor() {
-        keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
-            guard event.keyCode == 53, CaptureCoordinator.shared.isActive else { return event }
-            if NSApp.keyWindow?.firstResponder is NSTextView { return event } // 正在输入文字
-            CaptureCoordinator.shared.cancel()
-            return nil
+    // 选区窗口接管键盘前、以及录制过程中，焦点可能仍在其他应用。
+    private func updateGlobalEscape() {
+        let capture = CaptureCoordinator.shared
+        let needsEscape = capture.isActive ? capture.isPreparingSelection : RecordingSession.current?.isSaving == false
+        let enabled = !editingShortcut && needsEscape
+        guard usesGlobalEscape != enabled else { return }
+        usesGlobalEscape = enabled
+        let center = HotKeyCenter.shared
+        guard enabled else { center.unregister(id: escapeHotKeyID); return }
+        let escape = Shortcut(keyCode: UInt32(kVK_Escape), modifiers: [], key: "Esc")
+        if !center.register(id: escapeHotKeyID, shortcut: escape, handler: { [weak self] in
+            _ = self?.handleEscape()
+        }) {
+            NSLog("SnipGo: 无法注册全局 Esc")
         }
+    }
+
+    private func installKeyMonitor() {
+        keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+            guard event.keyCode == kVK_Escape, self?.editingShortcut == false,
+                  event.modifierFlags.intersection([.command, .control, .shift, .option]).isEmpty else { return event }
+            return self?.handleEscape() == true ? nil : event
+        }
+    }
+
+    func handleEscape() -> Bool {
+        let capture = CaptureCoordinator.shared
+        if capture.isActive {
+            if !capture.isPreparingSelection, NSApp.keyWindow?.firstResponder is NSTextView { return false }
+            capture.cancel()
+        } else if let recording = RecordingSession.current, !recording.isSaving {
+            recording.stop()
+        } else {
+            return false
+        }
+        return true
     }
 
     // MARK: - 动作
@@ -85,6 +133,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     @objc private func stopRecording() { RecordingSession.stopCurrent() }
+
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        Permissions.prepareForSettingsRelaunch()
+        return .terminateNow
+    }
 
     func applicationWillTerminate(_ notification: Notification) { RecentCaptures.shared.clear() }
 

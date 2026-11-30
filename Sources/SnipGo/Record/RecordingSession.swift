@@ -32,6 +32,7 @@ final class RecordingSession: NSObject, SCStreamDelegate {
         guard current == nil else { return }
         let session = RecordingSession(snapshot: snapshot, rect: rect)
         current = session
+        session.showBoundaries()
         NotificationCenter.default.post(name: .recordingStateChanged, object: nil)
         Task { @MainActor in
             do {
@@ -74,6 +75,7 @@ final class RecordingSession: NSObject, SCStreamDelegate {
     }
 
     private func begin() async throws {
+        guard !stopping else { complete(saved: false); return }
         var useMic = AppSettings.recordMicrophone
         if useMic, !(await Permissions.ensureMicrophone()) {
             useMic = false
@@ -83,12 +85,6 @@ final class RecordingSession: NSObject, SCStreamDelegate {
         let screens = NSScreen.screens
         guard screens.contains(where: { ScreenSnapshotter.displayID(of: $0) == snapshot.display.displayID }) else {
             throw NSError(domain: "SnipGo", code: 4, userInfo: [NSLocalizedDescriptionKey: "录制屏幕已断开，请重新选择屏幕。"])
-        }
-        boundaries = screens.map { screen in
-            let recordingHere = ScreenSnapshotter.displayID(of: screen) == snapshot.display.displayID
-            let panel = RecordingBoundary(screen: screen, localRect: recordingHere ? rect : nil)
-            panel.orderFrontRegardless()
-            return panel
         }
         let filter = try await RecordingBoundary.captureFilter(for: snapshot.display, excluding: boundaries)
         guard !stopping else { complete(saved: false); return }
@@ -189,6 +185,16 @@ final class RecordingSession: NSObject, SCStreamDelegate {
                 complete(saved: false)
                 CaptureCoordinator.showError("录屏已保留在 \(rawURL.path)", error)
             }
+        }
+    }
+
+    private func showBoundaries() {
+        boundaries = NSScreen.screens.map { screen in
+            let recordingHere = ScreenSnapshotter.displayID(of: screen) == snapshot.display.displayID
+            let panel = RecordingBoundary(screen: screen, localRect: recordingHere ? rect : nil)
+            panel.displayIfNeeded()
+            panel.orderFrontRegardless()
+            return panel
         }
     }
 

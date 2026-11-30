@@ -924,8 +924,8 @@ final class SelectionView: NSView {
     // MARK: - 录屏控制条
 
     /// 进入录屏时预先选中一块区域（QuickTime 风格）
-    func preselect(_ rect: CGRect) {
-        selection = snapped(rect.intersection(bounds))
+    func preselectDefaultRecordRegion() {
+        selection = snapped(Self.defaultRegion(in: bounds).intersection(bounds))
         showBars()
         needsDisplay = true
     }

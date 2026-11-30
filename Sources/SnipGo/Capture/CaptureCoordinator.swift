@@ -6,7 +6,12 @@ import ScreenCaptureKit
 final class CaptureCoordinator: SelectionViewDelegate {
     static let shared = CaptureCoordinator()
 
-    private(set) var isActive = false
+    static let activityChanged = Notification.Name("SnipGo.captureActivityChanged")
+    private(set) var isActive = false {
+        didSet { NotificationCenter.default.post(name: Self.activityChanged, object: self) }
+    }
+    var isPreparingSelection: Bool { isActive && overlays.isEmpty }
+    private var snapshotTask: Task<Void, Never>?
     private var overlays: [OverlayWindow] = []
     private var contents: [OverlayContentView] = []
     private var previousApp: NSRunningApplication?
@@ -23,12 +28,14 @@ final class CaptureCoordinator: SelectionViewDelegate {
         let front = NSWorkspace.shared.frontmostApplication
         previousApp = front?.processIdentifier == ProcessInfo.processInfo.processIdentifier ? nil : front
 
-        Task { @MainActor in
+        snapshotTask = Task { @MainActor in
             do {
                 let snapshots = try await ScreenSnapshotter.captureAll()
+                guard !Task.isCancelled else { return }
                 guard !snapshots.isEmpty else { throw NSError(domain: "SnipGo", code: 1, userInfo: [NSLocalizedDescriptionKey: "没有可用的显示器"]) }
                 self.present(snapshots)
             } catch {
+                guard !Task.isCancelled else { return }
                 self.isActive = false
                 Self.showError("截屏失败", error)
             }
@@ -57,19 +64,15 @@ final class CaptureCoordinator: SelectionViewDelegate {
         if let v = (kw?.contentView as? OverlayContentView)?.selectionView {
             kw?.makeFirstResponder(v)
         }
+        NotificationCenter.default.post(name: Self.activityChanged, object: self)
         NSCursor.crosshair.set()
 
-        // 录屏：QuickTime 风格，直接预选上次（或默认）区域并显示底部控制条
+        // 每次唤起录屏，都在鼠标所在屏幕初始化选区。
         if mode == .record, let w = kw, let v = (w.contentView as? OverlayContentView)?.selectionView {
             selectionViewDidBegin(v)
-            let previous = Self.lastRecordRegions[v.snapshot.display.displayID]?
-                .offsetBy(dx: v.bounds.minX, dy: v.bounds.minY).intersection(v.bounds)
-            v.preselect(previous.flatMap { $0.isEmpty ? nil : $0 } ?? SelectionView.defaultRegion(in: v.bounds))
+            v.preselectDefaultRecordRegion()
         }
     }
-
-    /// 本次运行内记住每块屏幕上次的录制区域
-    private static var lastRecordRegions: [CGDirectDisplayID: CGRect] = [:]
 
     func cancel() {
         scrollSession?.cancel()
@@ -78,6 +81,8 @@ final class CaptureCoordinator: SelectionViewDelegate {
     }
 
     private func finish() {
+        snapshotTask?.cancel()
+        snapshotTask = nil
         overlays.forEach { $0.orderOut(nil) }
         overlays.forEach { $0.close() }
         overlays.removeAll()
@@ -90,9 +95,15 @@ final class CaptureCoordinator: SelectionViewDelegate {
     }
 
     func restoreFocus() {
-        let otherVisible = NSApp.windows.contains { $0.isVisible && !($0 is OverlayWindow) && !($0 is FloatingPanel) && !($0 is RecentThumbnailPanel) && $0.className != "NSStatusBarWindow" }
+        let otherVisible = NSApp.windows.contains { $0.isVisible && !($0 is OverlayWindow) && !($0 is RecordingBoundary) && !($0 is FloatingPanel) && !($0 is RecentThumbnailPanel) && $0.className != "NSStatusBarWindow" }
         if !otherVisible {
-            if let app = previousApp { app.activate() } else { NSApp.hide(nil) }
+            if let app = previousApp {
+                app.activate()
+            } else if RecordingSession.isRecording {
+                NSApp.deactivate()
+            } else {
+                NSApp.hide(nil)
+            }
         }
         previousApp = nil
     }
@@ -228,12 +239,9 @@ final class CaptureCoordinator: SelectionViewDelegate {
             canvas.flash("请将录屏选区移到屏幕内")
             return
         }
-        let snapshot = target.view.snapshot
-        if !canvas.recordFullScreen {
-            Self.lastRecordRegions[snapshot.display.displayID] = target.localRect
-        }
+        // 先铺好实时蒙层，再撤下冻结的选区窗口，切换过程中保持选区外变暗。
+        RecordingSession.start(snapshot: target.view.snapshot, rect: target.localRect)
         finish()
-        RecordingSession.start(snapshot: snapshot, rect: target.localRect)
     }
 
     static func showError(_ title: String, _ error: Error) {
