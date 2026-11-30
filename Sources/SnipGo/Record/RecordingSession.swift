@@ -15,7 +15,7 @@ final class RecordingSession: NSObject, SCStreamDelegate {
     private let snapshot: ScreenSnapshot
     private let rect: CGRect          // 屏幕本地坐标
     private let outputURL: URL
-    private var boundary: RecordingBoundary?
+    private var boundaries: [RecordingBoundary] = []
     private var stream: SCStream?
     private let rawURL: URL
     private var recorder: RecordingWriter?
@@ -40,7 +40,7 @@ final class RecordingSession: NSObject, SCStreamDelegate {
                 guard current === session else { return }
                 session.recorder?.cancel()
                 try? FileManager.default.removeItem(at: session.rawURL)
-                session.hideBoundary()
+                session.hideBoundaries()
                 current = nil
                 NotificationCenter.default.post(name: .recordingStateChanged, object: nil)
                 if let reason = session.stopError { CaptureCoordinator.showError("无法开始录制", reason) }
@@ -80,10 +80,17 @@ final class RecordingSession: NSObject, SCStreamDelegate {
         }
 
         guard !stopping else { complete(saved: false); return }
-        let outline = RecordingBoundary(screen: snapshot.screen, localRect: rect)
-        boundary = outline
-        outline.orderFrontRegardless()
-        let filter = try await outline.captureFilter(for: snapshot.display)
+        let screens = NSScreen.screens
+        guard screens.contains(where: { ScreenSnapshotter.displayID(of: $0) == snapshot.display.displayID }) else {
+            throw NSError(domain: "SnipGo", code: 4, userInfo: [NSLocalizedDescriptionKey: "录制屏幕已断开，请重新选择屏幕。"])
+        }
+        boundaries = screens.map { screen in
+            let recordingHere = ScreenSnapshotter.displayID(of: screen) == snapshot.display.displayID
+            let panel = RecordingBoundary(screen: screen, localRect: recordingHere ? rect : nil)
+            panel.orderFrontRegardless()
+            return panel
+        }
+        let filter = try await RecordingBoundary.captureFilter(for: snapshot.display, excluding: boundaries)
         guard !stopping else { complete(saved: false); return }
         let scale = filter.pointPixelScale > 0 ? CGFloat(filter.pointPixelScale) : snapshot.screen.backingScaleFactor
         let refresh = snapshot.screen.maximumFramesPerSecond
@@ -160,7 +167,7 @@ final class RecordingSession: NSObject, SCStreamDelegate {
             if !streamEnded {
                 do { try await stream.stopCapture() } catch { stopError = stopError ?? error }
             }
-            hideBoundary()
+            hideBoundaries()
             do {
                 try await recorder.finish(at: end)
             } catch {
@@ -185,15 +192,17 @@ final class RecordingSession: NSObject, SCStreamDelegate {
         }
     }
 
-    private func hideBoundary() {
-        boundary?.orderOut(nil)
-        boundary?.close()
-        boundary = nil
+    private func hideBoundaries() {
+        for panel in boundaries {
+            panel.orderOut(nil)
+            panel.close()
+        }
+        boundaries.removeAll()
     }
 
     private func complete(saved: Bool) {
         guard Self.current === self else { return }
-        hideBoundary()
+        hideBoundaries()
         timer?.invalidate()
         stream = nil
         recorder = nil

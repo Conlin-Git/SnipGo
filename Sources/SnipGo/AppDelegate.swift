@@ -84,6 +84,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
+    @objc private func stopRecording() { RecordingSession.stopCurrent() }
+
     func applicationWillTerminate(_ notification: Notification) { RecentCaptures.shared.clear() }
 
     @objc private func showRecent() {
@@ -124,16 +126,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             statusItem.menu = nil
         } else if let rec = RecordingSession.current {
             // QuickTime 风格：菜单栏显示停止按钮，单击即停止录制
-            let img = NSImage(systemSymbolName: "stop.circle", accessibilityDescription: "停止录制")
+            let img = NSImage(systemSymbolName: "stop.circle.fill", accessibilityDescription: "停止录制")
             img?.isTemplate = true
             button.image = img
             button.imagePosition = .imageLeading
             button.title = " " + RecordingSession.format(rec.elapsed)
             button.font = .monospacedDigitSystemFont(ofSize: 12, weight: .medium)
-            button.toolTip = "停止录制"
+            button.toolTip = HotKeyAction.record.shortcut.map { "停止录制（\($0.displayString)）" } ?? "停止录制"
             statusItem.menu = nil
             button.target = self
-            button.action = #selector(toggleRecording)
+            button.action = #selector(stopRecording)
         } else {
             let img = NSImage(systemSymbolName: "scissors", accessibilityDescription: "SnipGo")
             img?.isTemplate = true
@@ -149,9 +151,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private func rebuildMenu() {
         menu.removeAllItems()
         if RecordingSession.isRecording {
-            let stop = NSMenuItem(title: "停止录制", action: #selector(toggleRecording), keyEquivalent: "")
+            let stop = NSMenuItem(title: "停止录制", action: #selector(stopRecording), keyEquivalent: "")
             stop.target = self
-            stop.image = NSImage(systemSymbolName: "stop.circle", accessibilityDescription: nil)
+            stop.image = NSImage(systemSymbolName: "stop.circle.fill", accessibilityDescription: nil)
             applyShortcut(.record, to: stop)
             menu.addItem(stop)
             menu.addItem(.separator())
