@@ -22,11 +22,11 @@ enum PinManager {
         rect.origin.x = min(max(rect.minX, visible.minX), visible.maxX - rect.width)
         rect.origin.y = min(max(rect.minY, visible.minY), visible.maxY - rect.height)
 
-        RecentCaptures.shared.add(image, size: pointSize)
         let w = PinWindow(image: image, frame: rect, baseSize: pointSize, zoom: fit)
         windows.append(w)
         w.orderFrontRegardless()
         w.makeKey()
+        w.addToHistory()
     }
 
     static func remove(_ w: PinWindow) {
@@ -45,6 +45,9 @@ final class PinWindow: NSPanel {
     let baseSize: NSSize
     private(set) var zoom: CGFloat
     private let pinView: PinView
+    private weak var captureFile: CaptureFile?
+    private var preparingFile: Task<CaptureFile?, Never>?
+    private var outputInProgress = false
 
     static let minZoom: CGFloat = 0.1
     static let maxZoom: CGFloat = 8
@@ -89,16 +92,54 @@ final class PinWindow: NSPanel {
         setZoom(zoom * factor, anchor: anchor)
     }
 
+    func addToHistory() {
+        let image = self.image
+        let size = baseSize
+        preparingFile = Task { [weak self] in
+            let file = try? await ImageOutput.prepare(image, pointSize: size)
+            self?.preparingFile = nil
+            guard let self, self.isVisible, let file else { return nil }
+            self.captureFile = file
+            RecentCaptures.shared.add(file)
+            return file
+        }
+    }
+
+    private func preparedFile() async -> CaptureFile? {
+        if let captureFile { return captureFile }
+        if let preparingFile { return await preparingFile.value }
+        return try? await ImageOutput.prepare(image, pointSize: baseSize)
+    }
+
     func copyImage() {
-        ImageOutput.copyToPasteboard(image, pointSize: baseSize)
-        ImageOutput.playCaptureSound()
+        guard !outputInProgress else { return }
+        outputInProgress = true
+        Task {
+            defer { outputInProgress = false }
+            do {
+                let file = await preparedFile()
+                try await ImageOutput.copy(image, pointSize: baseSize, prepared: file)
+                ImageOutput.playCaptureSound()
+            } catch {
+                CaptureCoordinator.showError("复制失败", error, level: .screenSaver)
+            }
+        }
     }
 
     func saveImage() {
-        SaveLocationGuide.runIfNeeded()
-        if let url = ImageOutput.save(image) {
-            ImageOutput.playCaptureSound()
-            NSWorkspace.shared.activateFileViewerSelecting([url])
+        guard !outputInProgress else { return }
+        outputInProgress = true
+        Task {
+            defer { outputInProgress = false }
+            SaveLocationGuide.runIfNeeded()
+            do {
+                let file = await preparedFile()
+                let url = try await ImageOutput.save(image, pointSize: baseSize, prepared: file)
+                ImageOutput.playCaptureSound()
+                NSWorkspace.shared.activateFileViewerSelecting([url])
+            } catch {
+                CaptureCoordinator.showError("保存失败", error, level: .screenSaver)
+            }
         }
     }
 

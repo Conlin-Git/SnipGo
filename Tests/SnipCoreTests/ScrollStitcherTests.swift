@@ -175,12 +175,30 @@ final class ScrollStitcherTests: XCTestCase {
         XCTAssertEqual(r, .rejected)
     }
 
-    func testHeightLimit() {
+    func testHeightLimitPreservesFirstPartOfNewRows() throws {
         let content = makeContent(height: 2000, seed: 9)
         let st = ScrollStitcher(maxHeight: 500)
         st.process(CGImageFrame(image(rows(content, 0, 300), height: 300)))
         XCTAssertEqual(st.process(CGImageFrame(image(rows(content, 150, 300), height: 300))), .appended(150))
         XCTAssertEqual(st.process(CGImageFrame(image(rows(content, 300, 300), height: 300))), .limitReached)
         XCTAssertEqual(st.totalHeight, 500)
+        XCTAssertEqual(pixels(try XCTUnwrap(st.compose())), rows(content, 0, 500))
+    }
+
+    func testByteBudgetStopsAtExactHeight() throws {
+        let content = makeContent(height: 1200, seed: 9)
+        let stitcher = ScrollStitcher(pixelBudget: W * 4 * (2 * 450 + 100))
+        XCTAssertEqual(stitcher.process(CGImageFrame(image(rows(content, 0, 300), height: 300))), .first)
+        XCTAssertEqual(stitcher.heightLimit, 450)
+        XCTAssertEqual(stitcher.process(CGImageFrame(image(rows(content, 150, 300), height: 300))), .limitReached)
+        XCTAssertEqual(pixels(try XCTUnwrap(stitcher.compose())), rows(content, 0, 450))
+    }
+
+    func testFirstFrameIsCroppedIfItFillsBudget() throws {
+        let content = makeContent(height: 600, seed: 23)
+        let stitcher = ScrollStitcher(maxHeight: 250)
+        XCTAssertEqual(stitcher.process(CGImageFrame(image(rows(content, 0, 300), height: 300))), .limitReached)
+        XCTAssertEqual(stitcher.totalHeight, 250)
+        XCTAssertEqual(pixels(try XCTUnwrap(stitcher.compose())), rows(content, 0, 250))
     }
 }

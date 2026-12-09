@@ -35,16 +35,7 @@ enum SaveLocationGuide {
         alert.window.level = level
 
         if alert.runModal() == .alertFirstButtonReturn {
-            let panel = NSOpenPanel()
-            panel.canChooseDirectories = true
-            panel.canChooseFiles = false
-            panel.canCreateDirectories = true
-            panel.allowsMultipleSelection = false
-            panel.prompt = "保存到这里"
-            panel.message = "选择截图的保存位置"
-            panel.directoryURL = current
-            panel.level = level
-            if panel.runModal() == .OK, let url = panel.url {
+            if let url = chooseDirectory(startingAt: current) {
                 AppSettings.defaults.set(url.path, forKey: SettingsKey.saveDirectory)
                 markConfirmed()
             }
@@ -53,5 +44,18 @@ enum SaveLocationGuide {
         }
         // 引导结束后把焦点还给之前的应用（SnipGo 没有常规窗口）
         NSApp.deactivate()
+    }
+
+    static func chooseDirectory(startingAt current: URL) -> URL? {
+        let panel = NSOpenPanel()
+        panel.canChooseDirectories = true
+        panel.canChooseFiles = false
+        panel.canCreateDirectories = true
+        panel.allowsMultipleSelection = false
+        panel.prompt = "保存到这里"
+        panel.message = "选择截图的保存位置"
+        panel.directoryURL = current
+        panel.level = level
+        return panel.runModal() == .OK ? panel.url : nil
     }
 }

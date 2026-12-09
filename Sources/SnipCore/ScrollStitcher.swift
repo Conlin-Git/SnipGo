@@ -30,6 +30,8 @@ public final class ScrollStitcher: @unchecked Sendable {
     }
 
     public let maxHeight: Int
+    private let pixelBudget: Int
+    public private(set) var heightLimit = 0
     public private(set) var frameWidth = 0
     public private(set) var frameHeight = 0
     public private(set) var fixedTop = 0
@@ -39,7 +41,6 @@ public final class ScrollStitcher: @unchecked Sendable {
     private var strips: [CGImage] = []
     private var footer: CGImage?
     private var last: Features?
-    private var locked = false
     private var stripRows = 0
 
     /// 行匹配阈值：各列块平均亮度差的均值
@@ -47,15 +48,15 @@ public final class ScrollStitcher: @unchecked Sendable {
     /// 行“有内容”阈值：相邻采样点亮度差均值
     private let detailThreshold: Float = 1.2
 
-    public init(maxHeight: Int = 50_000) {
-        self.maxHeight = maxHeight
+    public init(maxHeight: Int = 50_000, pixelBudget: Int = 128 * 1_024 * 1_024) {
+        self.maxHeight = max(1, maxHeight)
+        self.pixelBudget = max(1, pixelBudget)
     }
 
     /// 当前拼接结果的总高度（像素）。
     public var totalHeight: Int {
-        guard head != nil else { return 0 }
-        if stripRows == 0 { return frameHeight }
-        return frameHeight - fixedBottom + stripRows + (footer?.height ?? 0)
+        guard let head else { return 0 }
+        return head.height + stripRows
     }
 
     public var isEmpty: Bool { head == nil }
@@ -64,21 +65,32 @@ public final class ScrollStitcher: @unchecked Sendable {
 
     @discardableResult
     public func process(_ frame: StitchFrame) -> Result {
+        guard frame.width > 0, frame.height > 0 else { return .rejected }
+        if head != nil, totalHeight >= heightLimit { return .limitReached }
+        guard head == nil || (frame.width == frameWidth && frame.height == frameHeight) else { return .rejected }
+
         let feats = Self.extract(frame, detailThreshold: detailThreshold)
         guard let prev = last, head != nil else {
             guard let img = frame.makeCGImage() else { return .rejected }
-            head = img.copyPixels()
+            // 预算计入条带与完整合成画布，以及首帧里与吸底条带重复的行。
+            let rowBytes = ((frame.width * 4 + 63) / 64) * 64
+            let duplicateRows = min(frame.height, maxHeight) / 3
+            let height = min(maxHeight, max(1, (pixelBudget / rowBytes - duplicateRows) / 2))
+            let firstRows = min(frame.height, height)
+            let region = firstRows == frame.height
+                ? img : img.cropping(to: CGRect(x: 0, y: 0, width: frame.width, height: firstRows))
+            guard let first = region?.copyPixels() else { return .rejected }
+            head = first
             frameWidth = frame.width
             frameHeight = frame.height
+            heightLimit = height
             last = feats
-            return .first
+            return firstRows == height ? .limitReached : .first
         }
-        guard frame.width == frameWidth, frame.height == frameHeight else { return .rejected }
-        if totalHeight >= maxHeight { return .limitReached }
 
         let H = frameHeight
         var top = fixedTop, bottom = fixedBottom
-        if !locked {
+        if stripRows == 0 {
             // 完全相同 → 没滚动
             var same = true
             for i in 0..<H where rowDiff(prev, i, feats, i) >= rowThreshold { same = false; break }
@@ -89,25 +101,23 @@ public final class ScrollStitcher: @unchecked Sendable {
         guard let dy = findOffset(prev, feats, top: top, bottom: bottom) else { return .rejected }
         if dy == 0 { return .unchanged }
 
-        if !locked {
-            fixedTop = top
-            fixedBottom = bottom
-            locked = true
-        }
-
         guard let img = frame.makeCGImage() else { return .rejected }
-        let end = H - fixedBottom
-        let add = min(dy, maxHeight - totalHeight)
-        guard add > 0 else { return .limitReached }
-        let stripRect = CGRect(x: 0, y: end - add, width: frameWidth, height: add)
+        let end = H - bottom
+        let add = min(dy, heightLimit - totalHeight)
+        // 截到上限时只取新内容的开头，保持与上一段连续。
+        let stripRect = CGRect(x: 0, y: end - dy, width: frameWidth, height: add)
         guard let strip = img.cropping(to: stripRect)?.copyPixels() else { return .rejected }
+        if bottom > 0 {
+            guard let nextFooter = img.cropping(to: CGRect(x: 0, y: end, width: frameWidth, height: bottom))?.copyPixels()
+            else { return .rejected }
+            footer = nextFooter
+        }
+        fixedTop = top
+        fixedBottom = bottom
         strips.append(strip)
         stripRows += add
-        if fixedBottom > 0 {
-            footer = img.cropping(to: CGRect(x: 0, y: end, width: frameWidth, height: fixedBottom))?.copyPixels()
-        }
         last = feats
-        return add < dy ? .limitReached : .appended(add)
+        return totalHeight == heightLimit ? .limitReached : .appended(add)
     }
 
     // MARK: - 合成

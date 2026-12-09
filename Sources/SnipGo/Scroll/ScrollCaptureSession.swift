@@ -3,7 +3,7 @@ import CoreImage
 import ScreenCaptureKit
 import SnipCore
 
-enum ScrollFinishAction {
+enum ScrollFinishAction: Equatable {
     case copy
     case save
     case pin
@@ -12,21 +12,25 @@ enum ScrollFinishAction {
 
 /// 在后台串行队列上接收 SCStream 帧并拼接
 final class ScrollFrameProcessor: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked Sendable {
-    let stitcher = ScrollStitcher()
     let queue = DispatchQueue(label: "snipgo.scroll", qos: .userInitiated)
     var previewScale: CGFloat = 0.25
-    /// 主线程回调：总高度、预览图（可能为空）、本帧结果
-    var onResult: ((ScrollStitcher.Result) -> Void)?
+    var previewMaxHeight: CGFloat = 1600
+    var onResult: ((ScrollStitcher.Result, Int) -> Void)?
     var onPreview: ((Int, Int, CGImage) -> Void)?
     private var previewPending = false
     var onError: ((Error) -> Void)?
 
     private let ciContext = CIContext(options: [.cacheIntermediates: false])
+    private var stitcher: ScrollStitcher?
     private var lastPreview = Date.distantPast
-    private var stopped = false
+    private var reachedLimit = false
+
+    init(stitcher: ScrollStitcher = ScrollStitcher()) {
+        self.stitcher = stitcher
+    }
 
     func stream(_ stream: SCStream, didOutputSampleBuffer sampleBuffer: CMSampleBuffer, of type: SCStreamOutputType) {
-        guard type == .screen, !stopped, sampleBuffer.isValid,
+        guard type == .screen, stitcher != nil, !reachedLimit, sampleBuffer.isValid,
               let attachments = CMSampleBufferGetSampleAttachmentsArray(sampleBuffer, createIfNecessary: false)
                 as? [[SCStreamFrameInfo: Any]],
               let raw = attachments.first?[.status] as? Int,
@@ -38,11 +42,22 @@ final class ScrollFrameProcessor: NSObject, SCStreamOutput, SCStreamDelegate, @u
             let rect = CGRect(x: 0, y: 0, width: CVPixelBufferGetWidth(buf), height: CVPixelBufferGetHeight(buf))
             return ctx.createCGImage(CIImage(cvPixelBuffer: buf), from: rect)
         }
-        let result = stitcher.process(frame)
-        DispatchQueue.main.async { [weak self] in self?.onResult?(result) }
+        process(frame)
+    }
+
+    /// 仅在采帧队列上调用。
+    func process(_ frame: StitchFrame) {
+        guard let stitcher, !reachedLimit else { return }
+        let result = autoreleasepool { stitcher.process(frame) }
+        let total = stitcher.totalHeight
+        if result == .limitReached {
+            reachedLimit = true
+            publishPreview()
+        }
+        DispatchQueue.main.async { [weak self] in self?.onResult?(result, total) }
         switch result {
-        case .first, .appended, .limitReached:
-            guard !previewPending, stitcher.totalHeight != publishedHeight else { return }
+        case .first, .appended:
+            guard !previewPending, total != publishedHeight else { return }
             let delay = max(0, 0.2 - Date().timeIntervalSince(lastPreview))
             if delay == 0 { publishPreview(); return }
             previewPending = true
@@ -54,23 +69,28 @@ final class ScrollFrameProcessor: NSObject, SCStreamOutput, SCStreamDelegate, @u
     private var publishedHeight = 0
     private func publishPreview() {
         previewPending = false
-        guard !stopped, let image = stitcher.compose(scale: previewScale) else { return }
-        lastPreview = Date()
+        guard let stitcher else { return }
         let total = stitcher.totalHeight
+        guard total > 0, total != publishedHeight,
+              let image = stitcher.compose(scale: min(previewScale, previewMaxHeight / CGFloat(total))) else { return }
+        lastPreview = Date()
         publishedHeight = total
         let footer = stitcher.fixedBottom
         DispatchQueue.main.async { [weak self] in self?.onPreview?(total, footer, image) }
     }
 
     func stream(_ stream: SCStream, didStopWithError error: Error) {
-        DispatchQueue.main.async { [weak self] in self?.onError?(error) }
+        queue.async { [weak self] in
+            guard let self, self.stitcher != nil, !self.reachedLimit else { return }
+            DispatchQueue.main.async { [weak self] in self?.onError?(error) }
+        }
     }
 
     /// 停止接收并合成（在处理队列上执行，保证在途帧已处理完）
     func stopAndCompose(_ compose: Bool, completion: @escaping (CGImage?) -> Void) {
         queue.async { [self] in
-            stopped = true
-            let img = compose ? stitcher.compose() : nil
+            let img = compose ? autoreleasepool { stitcher?.compose() } : nil
+            stitcher = nil
             DispatchQueue.main.async { completion(img) }
         }
     }
@@ -85,6 +105,7 @@ final class ScrollCaptureSession {
     private var stream: SCStream?
     private let processor = ScrollFrameProcessor()
     private var finished = false
+    private var reachedLimit = false
 
     private var hud: FloatingPanel?
     private var previewPanel: FloatingPanel?
@@ -107,11 +128,12 @@ final class ScrollCaptureSession {
         buildHUD()
         buildPreview()
         let scale = snapshot.screen.backingScaleFactor
-        processor.previewScale = min(1, (220 * scale) / (selection.width * scale)) // 预览最宽 220pt
-        processor.onResult = { [weak self] result in self?.updateStatus(result) }
+        processor.previewScale = min(1, 220 / selection.width)
+        processor.previewMaxHeight = snapshot.screen.visibleFrame.height * scale
+        processor.onResult = { [weak self] result, total in self?.updateStatus(result, total: total) }
         processor.onPreview = { [weak self] total, footer, image in self?.updatePreview(total: total, footer: footer, preview: image) }
         processor.onError = { [weak self] error in
-            guard let self, !self.finished else { return }
+            guard let self, !self.finished, !self.reachedLimit else { return }
             CaptureCoordinator.showError("长截图中断", error)
             self.finish(.copy)
         }
@@ -119,9 +141,10 @@ final class ScrollCaptureSession {
             do {
                 try await startStream()
             } catch {
-                CaptureCoordinator.showError("无法开始长截图", error)
+                guard !self.finished, !self.reachedLimit else { return }
                 self.finished = true
                 self.closePanels()
+                CaptureCoordinator.showError("无法开始长截图", error)
                 self.onFinish?(nil, .cancel)
             }
         }
@@ -137,24 +160,28 @@ final class ScrollCaptureSession {
         cfg.pixelFormat = kCVPixelFormatType_32BGRA
         cfg.showsCursor = false
         cfg.minimumFrameInterval = CMTime(value: 1, timescale: 30)
-        cfg.queueDepth = 5
         cfg.captureResolution = .best
         let s = SCStream(filter: filter, configuration: cfg, delegate: processor)
         try s.addStreamOutput(processor, type: .screen, sampleHandlerQueue: processor.queue)
         try await s.startCapture()
-        if finished {
+        if finished || reachedLimit {
             try? await s.stopCapture()
             return
         }
         stream = s
     }
 
-    private func updateStatus(_ result: ScrollStitcher.Result) {
-        guard !finished else { return }
-        if result == .rejected {
+    private func updateStatus(_ result: ScrollStitcher.Result, total: Int) {
+        guard !finished, !reachedLimit else { return }
+        switch result {
+        case .limitReached:
+            reachedLimit = true
+            stopStream()
+            showHint("已到上限（\(total) 像素），已停止采集。可保存本段，再开始下一段。")
+        case .rejected:
             missedFrames += 1
-            if missedFrames == 4 { showRecoveryHint() }
-        } else {
+            if missedFrames == 4 { showHint("请稍向上回滚，回到上一段内容") }
+        default:
             missedFrames = 0
             hintPanel?.orderOut(nil)
         }
@@ -179,11 +206,13 @@ final class ScrollCaptureSession {
         edge.add(flash, forKey: "newRows")
     }
 
-    private func showRecoveryHint() {
-        let label = NSTextField(labelWithString: "请稍向上回滚，回到上一段内容")
+    private func showHint(_ message: String) {
+        let label = NSTextField(wrappingLabelWithString: message)
         label.sizeToFit()
         let frame = previewPanel?.frame ?? globalSelection
         let screen = snapshot.screen.visibleFrame
+        label.frame.size.width = min(label.frame.width, screen.width - 28)
+        label.frame.size.height = label.fittingSize.height
         let width = label.frame.width + 20, height = label.frame.height + 12
         let x = min(max(frame.minX, screen.minX + 4), screen.maxX - width - 4)
         let y = max(screen.minY + 4, min(frame.minY - height - 4, screen.maxY - height - 4))

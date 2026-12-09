@@ -1,55 +1,59 @@
 import AppKit
-import ImageIO
-import UniformTypeIdentifiers
 
-/// 最近五张完成的截图，只在本次运行可见。拖出时才生成临时 PNG。
+struct RecentCaptureHistory {
+    struct Entry {
+        let file: CaptureFile
+        let time = Date()
+    }
+
+    private let byteLimit: Int
+    private(set) var entries: [Entry] = []
+
+    init(byteLimit: Int = 192 * 1_024 * 1_024) {
+        self.byteLimit = byteLimit
+    }
+
+    @discardableResult
+    mutating func add(_ file: CaptureFile) -> Bool {
+        guard file.byteCount <= byteLimit else { return false }
+        entries.insert(Entry(file: file), at: 0)
+        while entries.count > 5 || entries.reduce(0, { $0 + $1.file.byteCount }) > byteLimit {
+            entries.removeLast()
+        }
+        return true
+    }
+
+    mutating func clear() { entries.removeAll() }
+}
+
+/// 最近完成的截图，只在本次运行可见。
 @MainActor
 final class RecentCaptures: NSObject, NSTableViewDataSource, NSTableViewDelegate {
     static let shared = RecentCaptures()
 
-    private final class Entry {
-        let image: CGImage
-        let size: NSSize
-        let time = Date()
-        let id = UUID()
-        var exportedURL: URL?
-
-        init(_ image: CGImage, size: NSSize) {
-            self.image = image
-            self.size = size
-        }
-
-        deinit {
-            if let exportedURL { try? FileManager.default.removeItem(at: exportedURL) }
-        }
-    }
-
-    private var entries: [Entry] = []
+    private var history = RecentCaptureHistory()
+    private var entries: [RecentCaptureHistory.Entry] { history.entries }
+    private var draggedFiles: [CaptureFile] = []
     private let table = NSTableView()
     private var panel: NSPanel?
     private var thumbnail: RecentThumbnailPanel?
     private let status = NSTextField(labelWithString: "")
     private let copyButton = NSButton()
     private let clearButton = NSButton()
-    private let directory = FileManager.default.temporaryDirectory
-        .appendingPathComponent("SnipGo-" + UUID().uuidString, isDirectory: true)
-
-    func add(_ image: CGImage, size: NSSize) {
-        let entry = Entry(image, size: size)
-        entries.insert(entry, at: 0)
-        if entries.count > 5 { entries.removeLast() }
+    func add(_ file: CaptureFile) {
+        guard history.add(file) else { return }
         refresh()
         dismissThumbnail()
         guard let screen = NSScreen.screens.first(where: { $0.frame.contains(NSEvent.mouseLocation) }) ?? NSScreen.main else { return }
-        let thumbnail = RecentThumbnailPanel(image: NSImage(cgImage: image, size: size), screen: screen,
-            export: { [weak self] in self?.exportFile(entry) },
+        let thumbnail = RecentThumbnailPanel(image: previewImage(file), screen: screen,
+            export: { file.url as NSURL },
             open: { [weak self] in self?.show() })
         self.thumbnail = thumbnail
         thumbnail.present()
     }
 
     func dismissThumbnail() {
-        thumbnail?.orderOut(nil)
+        thumbnail?.close()
         thumbnail = nil
     }
 
@@ -108,16 +112,21 @@ final class RecentCaptures: NSObject, NSTableViewDataSource, NSTableViewDelegate
 
     @objc func clear() {
         dismissThumbnail()
-        entries.removeAll()
-        try? FileManager.default.removeItem(at: directory)
+        history.clear()
         refresh()
     }
 
     @objc private func copySelected() {
         guard entries.indices.contains(table.selectedRow) else { return }
         let entry = entries[table.selectedRow]
-        ImageOutput.copyToPasteboard(entry.image, pointSize: entry.size)
-        status.stringValue = "已复制截图"
+        Task {
+            do {
+                try await ImageOutput.copy(entry.file)
+                if entries.contains(where: { $0.file === entry.file }) { status.stringValue = "已复制截图" }
+            } catch {
+                if entries.contains(where: { $0.file === entry.file }) { status.stringValue = "复制失败，请重试" }
+            }
+        }
     }
 
     func tableViewSelectionDidChange(_ notification: Notification) {
@@ -128,12 +137,12 @@ final class RecentCaptures: NSObject, NSTableViewDataSource, NSTableViewDelegate
 
     func tableView(_ tableView: NSTableView, viewFor tableColumn: NSTableColumn?, row: Int) -> NSView? {
         let entry = entries[row]
-        let preview = NSImageView(image: NSImage(cgImage: entry.image, size: entry.size))
+        let preview = NSImageView(image: previewImage(entry.file))
         preview.imageScaling = .scaleProportionallyUpOrDown
         preview.widthAnchor.constraint(equalToConstant: 64).isActive = true
         preview.heightAnchor.constraint(equalToConstant: 42).isActive = true
         let time = entry.time.formatted(date: .omitted, time: .standard)
-        let label = NSTextField(labelWithString: "\(time)     \(entry.image.width) × \(entry.image.height)")
+        let label = NSTextField(labelWithString: "\(time)     \(entry.file.width) × \(entry.file.height)")
         let stack = NSStackView(views: [preview, label])
         stack.distribution = .gravityAreas
         stack.spacing = 12
@@ -141,24 +150,21 @@ final class RecentCaptures: NSObject, NSTableViewDataSource, NSTableViewDelegate
     }
 
     func tableView(_ tableView: NSTableView, pasteboardWriterForRow row: Int) -> NSPasteboardWriting? {
-        exportFile(entries[row])
+        entries[row].file.url as NSURL
     }
 
-    private func exportFile(_ entry: Entry) -> NSURL? {
-        if let url = entry.exportedURL { return url as NSURL }
-        let url = directory.appendingPathComponent("SnipGo-\(entry.id.uuidString.prefix(8)).png")
-        do {
-            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-            guard let dest = CGImageDestinationCreateWithURL(url as CFURL, UTType.png.identifier as CFString, 1, nil)
-            else { throw CocoaError(.fileWriteUnknown) }
-            CGImageDestinationAddImage(dest, entry.image, nil)
-            guard CGImageDestinationFinalize(dest) else { throw CocoaError(.fileWriteUnknown) }
-            entry.exportedURL = url
-            return url as NSURL
-        } catch {
-            try? FileManager.default.removeItem(at: url)
-            status.stringValue = "导出失败，可重新拖动"
-            return nil
-        }
+    private func previewImage(_ file: CaptureFile) -> NSImage {
+        NSImage(cgImage: file.preview, size: NSSize(width: file.preview.width, height: file.preview.height))
+    }
+
+    func tableView(_ tableView: NSTableView, draggingSession session: NSDraggingSession,
+                   willBeginAt screenPoint: NSPoint, forRowIndexes rowIndexes: IndexSet) {
+        // 清空历史或加入新截图时，已开始的拖拽仍持有这些文件。
+        draggedFiles = rowIndexes.compactMap { entries.indices.contains($0) ? entries[$0].file : nil }
+    }
+
+    func tableView(_ tableView: NSTableView, draggingSession session: NSDraggingSession,
+                   endedAt screenPoint: NSPoint, operation: NSDragOperation) {
+        draggedFiles.removeAll()
     }
 }

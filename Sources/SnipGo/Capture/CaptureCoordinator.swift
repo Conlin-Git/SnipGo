@@ -16,11 +16,12 @@ final class CaptureCoordinator: SelectionViewDelegate {
     private var contents: [OverlayContentView] = []
     private var previousApp: NSRunningApplication?
     private var scrollSession: ScrollCaptureSession?
+    private var isOutputInProgress = false
     private var mode: CaptureMode = .screenshot
     private var canvas: CaptureCanvas?
 
     func start(mode: CaptureMode) {
-        guard !isActive else { return }
+        guard !isActive, !isOutputInProgress else { return }
         guard Permissions.ensureScreenCapture() else { return }
         RecentCaptures.shared.dismissThumbnail()
         isActive = true
@@ -75,6 +76,7 @@ final class CaptureCoordinator: SelectionViewDelegate {
     }
 
     func cancel() {
+        guard !isOutputInProgress else { return }
         scrollSession?.cancel()
         scrollSession = nil
         finish()
@@ -118,6 +120,7 @@ final class CaptureCoordinator: SelectionViewDelegate {
     }
 
     func selectionView(_ view: SelectionView, perform command: ToolbarCommand) {
+        guard !isOutputInProgress else { return }
         if let session = scrollSession {
             switch command {
             case .copy: session.finish(.copy)
@@ -133,31 +136,41 @@ final class CaptureCoordinator: SelectionViewDelegate {
             cancel()
         case .copy:
             guard let img = view.renderResult() else { return }
-            ImageOutput.copyToPasteboard(img, pointSize: view.selection?.size)
-            if let size = view.selection?.size { RecentCaptures.shared.add(img, size: size) }
-            ImageOutput.playCaptureSound()
+            let size = view.selection?.size ?? NSSize(width: img.width, height: img.height)
+            isOutputInProgress = true
             finish()
+            Task {
+                defer { isOutputInProgress = false }
+                let file = try? await ImageOutput.prepare(img, pointSize: size)
+                do {
+                    try await ImageOutput.copy(img, pointSize: size, prepared: file)
+                    outputSucceeded(file)
+                } catch {
+                    if let file { RecentCaptures.shared.add(file) }
+                    Self.showError("复制失败", error)
+                }
+            }
         case .save:
             guard let img = view.renderResult() else { return }
-            if SaveLocationGuide.isNeeded {
-                // 首次保存：先关闭遮罩（它在最上层会挡住引导窗口），再引导选择保存位置
-                finish()
-                SaveLocationGuide.runIfNeeded()
-                if ImageOutput.save(img) == nil {
-                    Self.showError("保存失败", NSError(domain: "SnipGo", code: 2, userInfo: [NSLocalizedDescriptionKey: "无法写入 \(AppSettings.saveDirectory.path)"]))
-                } else {
-                    if let size = view.selection?.size { RecentCaptures.shared.add(img, size: size) }
-                    ImageOutput.playCaptureSound()
+            let size = view.selection?.size ?? NSSize(width: img.width, height: img.height)
+            let needsGuide = SaveLocationGuide.isNeeded
+            isOutputInProgress = true
+            if needsGuide { finish() }
+            else { canvas?.flash("正在保存截图…") }
+            Task {
+                defer { isOutputInProgress = false }
+                if needsGuide { SaveLocationGuide.runIfNeeded() }
+                let file = try? await ImageOutput.prepare(img, pointSize: size)
+                let directory = AppSettings.saveDirectory
+                do {
+                    _ = try await ImageOutput.save(img, pointSize: size, prepared: file, directory: directory)
+                    outputSucceeded(file)
+                    if !needsGuide { finish() }
+                } catch {
+                    if needsGuide, let file { RecentCaptures.shared.add(file) }
+                    Self.showError("保存失败", error, level: .screenSaver)
                 }
-                return
             }
-            if ImageOutput.save(img) == nil {
-                Self.showError("保存失败", NSError(domain: "SnipGo", code: 2, userInfo: [NSLocalizedDescriptionKey: "无法写入 \(AppSettings.saveDirectory.path)"]))
-                return
-            }
-            if let size = view.selection?.size { RecentCaptures.shared.add(img, size: size) }
-            ImageOutput.playCaptureSound()
-            finish()
         case .pin:
             guard let img = view.renderResult(), let sel = view.selection else { return }   // 选区已是全局坐标
             finish()
@@ -189,46 +202,103 @@ final class CaptureCoordinator: SelectionViewDelegate {
         }
         overlays.forEach { $0.ignoresMouseEvents = true }
         let session = ScrollCaptureSession(snapshot: view.snapshot, selection: local)
+        let scale = view.snapshot.screen.backingScaleFactor
         session.onFinish = { [weak self] image, action in
             guard let self else { return }
             self.scrollSession = nil
-            if let image {
-                let pointSize = NSSize(width: CGFloat(image.width) / view.snapshot.screen.backingScaleFactor,
-                                       height: CGFloat(image.height) / view.snapshot.screen.backingScaleFactor)
-                switch action {
-                case .copy:
-                    RecentCaptures.shared.add(image, size: pointSize)
-                    ImageOutput.copyToPasteboard(image, pointSize: pointSize)
-                    ImageOutput.playCaptureSound()
-                case .save:
-                    if SaveLocationGuide.isNeeded {
-                        // 首次保存：先关闭遮罩，再引导选择保存位置
-                        self.finish()
-                        SaveLocationGuide.runIfNeeded()
-                        if let url = ImageOutput.save(image) {
-                            RecentCaptures.shared.add(image, size: pointSize)
-                            ImageOutput.playCaptureSound()
-                            NSWorkspace.shared.activateFileViewerSelecting([url])
-                        }
-                        return
-                    }
-                    if let url = ImageOutput.save(image) {
-                        RecentCaptures.shared.add(image, size: pointSize)
-                        ImageOutput.playCaptureSound()
-                        NSWorkspace.shared.activateFileViewerSelecting([url])
-                    }
-                case .pin:
-                    self.finish()
-                    PinManager.pin(image, frame: sel, pointSize: pointSize)
-                    return
-                case .cancel:
-                    break
+            self.isOutputInProgress = action == .copy || action == .save
+            self.finish()
+            guard action != .cancel, let image else {
+                self.isOutputInProgress = false
+                if action != .cancel {
+                    Self.showError("无法合成长截图", NSError(domain: "SnipGo", code: 2,
+                        userInfo: [NSLocalizedDescriptionKey: "没有可用的长截图，请重新开始采集。"]))
+                }
+                return
+            }
+            let pointSize = NSSize(width: CGFloat(image.width) / scale, height: CGFloat(image.height) / scale)
+            if action == .pin {
+                PinManager.pin(image, frame: sel, pointSize: pointSize)
+            } else {
+                Task {
+                    defer { self.isOutputInProgress = false }
+                    await self.completeLongCapture(image, pointSize: pointSize, action: action)
                 }
             }
-            self.finish()
         }
         scrollSession = session
         session.start()
+    }
+
+    private func completeLongCapture(_ image: CGImage, pointSize: NSSize, action: ScrollFinishAction) async {
+        if action == .save { SaveLocationGuide.runIfNeeded() }
+        let file = try? await ImageOutput.prepare(image, pointSize: pointSize)
+        var directory = AppSettings.saveDirectory
+        let jpg = AppSettings.imageFormat == "jpg"
+        var shouldCopy = action == .copy
+        while true {
+            do {
+                if shouldCopy {
+                    try await ImageOutput.copy(image, pointSize: pointSize, prepared: file)
+                    outputSucceeded(file)
+                } else {
+                    let url = try await ImageOutput.save(image, pointSize: pointSize, prepared: file,
+                                                         directory: directory, jpg: jpg)
+                    outputSucceeded(file)
+                    NSWorkspace.shared.activateFileViewerSelecting([url])
+                }
+                return
+            } catch {
+                let title = shouldCopy ? "无法复制长截图" : "无法保存长截图"
+                let detail = shouldCopy ? error.localizedDescription
+                    : "无法写入 \(directory.path)。\n\(error.localizedDescription)"
+                switch recoverLongCapture(title: title, detail: detail, directory: directory) {
+                case .save(let nextDirectory):
+                    directory = nextDirectory
+                    shouldCopy = false
+                case .copy:
+                    shouldCopy = true
+                case .discard:
+                    return
+                }
+            }
+        }
+    }
+
+    private enum LongCaptureRecovery {
+        case save(URL)
+        case copy
+        case discard
+    }
+
+    private func recoverLongCapture(title: String, detail: String, directory: URL) -> LongCaptureRecovery {
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = title
+        alert.informativeText = "\(detail)\n\n长截图仍保留。你可以换一个文件夹保存，也可以复制到剪贴板。"
+        alert.addButton(withTitle: "选择其他文件夹…")
+        alert.addButton(withTitle: "复制长截图")
+        alert.addButton(withTitle: "丢弃长截图").keyEquivalent = ""
+        alert.layout()
+        alert.window.level = .screenSaver
+        while true {
+            NSApp.activate(ignoringOtherApps: true)
+            switch alert.runModal() {
+            case .alertFirstButtonReturn:
+                if let chosen = SaveLocationGuide.chooseDirectory(startingAt: directory) { return .save(chosen) }
+            case .alertSecondButtonReturn:
+                return .copy
+            case .alertThirdButtonReturn:
+                return .discard
+            default:
+                break
+            }
+        }
+    }
+
+    private func outputSucceeded(_ file: CaptureFile?) {
+        if let file { RecentCaptures.shared.add(file) }
+        ImageOutput.playCaptureSound()
     }
 
     // MARK: - 录屏
@@ -244,10 +314,14 @@ final class CaptureCoordinator: SelectionViewDelegate {
         finish()
     }
 
-    static func showError(_ title: String, _ error: Error) {
+    static func showError(_ title: String, _ error: Error, level: NSWindow.Level? = nil) {
         let alert = NSAlert()
         alert.messageText = title
         alert.informativeText = error.localizedDescription
+        if let level {
+            alert.layout()
+            alert.window.level = level
+        }
         NSApp.activate(ignoringOtherApps: true)
         alert.runModal()
     }
