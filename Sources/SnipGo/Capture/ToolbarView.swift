@@ -138,7 +138,7 @@ final class ToolbarView: HUDBackgroundView {
         case .scrolling:
             add(symbol: "xmark", tip: "取消 Esc", command: .cancel, tint: ToolbarStyle.cancel, weight: .medium, size: 21)
             add(symbol: "pin", tip: "钉在桌面", command: .pin)
-            add(symbol: "tray.and.arrow.down", tip: "保存 ⌘S", command: .save)
+            add(symbol: "tray.and.arrow.down", tip: "保存无损 PNG ⌘S", command: .save)
             add(symbol: "doc.on.doc", tip: "完成并复制 ↩", command: .copy)
         case .screenshot:
             for t in AnnotationTool.allCases {

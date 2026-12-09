@@ -202,8 +202,7 @@ final class CaptureCoordinator: SelectionViewDelegate {
         }
         overlays.forEach { $0.ignoresMouseEvents = true }
         let session = ScrollCaptureSession(snapshot: view.snapshot, selection: local)
-        let scale = view.snapshot.screen.backingScaleFactor
-        session.onFinish = { [weak self] image, action in
+        session.onFinish = { [weak self] image, action, scale in
             guard let self else { return }
             self.scrollSession = nil
             self.isOutputInProgress = action == .copy || action == .save
@@ -218,7 +217,7 @@ final class CaptureCoordinator: SelectionViewDelegate {
             }
             let pointSize = NSSize(width: CGFloat(image.width) / scale, height: CGFloat(image.height) / scale)
             if action == .pin {
-                PinManager.pin(image, frame: sel, pointSize: pointSize)
+                PinManager.pin(image, frame: sel, pointSize: pointSize, lossless: true)
             } else {
                 Task {
                     defer { self.isOutputInProgress = false }
@@ -234,7 +233,6 @@ final class CaptureCoordinator: SelectionViewDelegate {
         if action == .save { SaveLocationGuide.runIfNeeded() }
         let file = try? await ImageOutput.prepare(image, pointSize: pointSize)
         var directory = AppSettings.saveDirectory
-        let jpg = AppSettings.imageFormat == "jpg"
         var shouldCopy = action == .copy
         while true {
             do {
@@ -243,7 +241,7 @@ final class CaptureCoordinator: SelectionViewDelegate {
                     outputSucceeded(file)
                 } else {
                     let url = try await ImageOutput.save(image, pointSize: pointSize, prepared: file,
-                                                         directory: directory, jpg: jpg)
+                                                         directory: directory, jpg: false)
                     outputSucceeded(file)
                     NSWorkspace.shared.activateFileViewerSelecting([url])
                 }

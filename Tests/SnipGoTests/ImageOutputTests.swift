@@ -87,6 +87,59 @@ final class ImageOutputTests: XCTestCase {
         XCTAssertTrue(urls.allSatisfy { !FileManager.default.fileExists(atPath: $0.path) })
     }
 
+    func testScrollCaptureRegionAlignsToRetinaPixelBoundaries() throws {
+        let region = try XCTUnwrap(ScrollCaptureRegion(selection: CGRect(x: 10.25, y: 58.25, width: 200.5, height: 100.5),
+                                                        screenSize: CGSize(width: 240, height: 200), scale: 2))
+        XCTAssertEqual(region.sourceRect, CGRect(x: 10, y: 41, width: 201, height: 101))
+        XCTAssertEqual(region.pixelWidth, 402)
+        XCTAssertEqual(region.pixelHeight, 202)
+    }
+
+    func testScrollCaptureRegionClipsSelectionToDisplayAtOneX() throws {
+        let region = try XCTUnwrap(ScrollCaptureRegion(selection: CGRect(x: -0.25, y: 10.5, width: 100.25, height: 100),
+                                                        screenSize: CGSize(width: 100, height: 100), scale: 1))
+        XCTAssertEqual(region.sourceRect, CGRect(x: 0, y: 0, width: 100, height: 90))
+        XCTAssertEqual(region.pixelWidth, 100)
+        XCTAssertEqual(region.pixelHeight, 90)
+    }
+
+    @MainActor
+    func testLongCaptureKeepsSinglePixelDetailsInFullSizePNG() async throws {
+        let root = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let width = 128, height = 12_000
+        let context = CGContext(data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: width * 4,
+                               space: CGColorSpace(name: CGColorSpace.sRGB)!,
+                               bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
+        context.setFillColor(red: 0, green: 0, blue: 1, alpha: 1)
+        context.fill(CGRect(x: 0, y: 0, width: width, height: height))
+        context.setFillColor(red: 1, green: 0, blue: 0, alpha: 1)
+        context.fill(CGRect(x: 51, y: 0, width: 1, height: height))
+        let frame = try XCTUnwrap(context.makeImage())
+        let processor = ScrollFrameProcessor()
+        processor.previewMaxHeight = 640
+        var preview: CGImage?
+        processor.onPreview = { _, _, image in preview = image }
+        processor.queue.async { processor.process(CGImageFrame(frame)) }
+        let composed = await withCheckedContinuation { continuation in
+            processor.stopAndCompose(true) { continuation.resume(returning: $0) }
+        }
+        XCTAssertEqual(preview?.height, 640)
+        let result = try XCTUnwrap(composed)
+        let pointSize = CGSize(width: width / 2, height: height / 2)
+        let prepared = try await ImageOutput.prepare(result, pointSize: pointSize)
+        let url = try await ImageOutput.save(result, pointSize: pointSize, prepared: prepared, directory: root, jpg: false)
+        let source = try XCTUnwrap(CGImageSourceCreateWithURL(url as CFURL, nil))
+        let saved = try XCTUnwrap(CGImageSourceCreateImageAtIndex(source, 0, nil))
+
+        XCTAssertEqual(saved.width, width)
+        XCTAssertEqual(saved.height, height)
+        XCTAssertEqual(pixel(saved, x: 50), [0, 0, 255, 255])
+        XCTAssertEqual(pixel(saved, x: 51), [255, 0, 0, 255])
+        XCTAssertEqual(pixel(saved, x: 52), [0, 0, 255, 255])
+        XCTAssertEqual(try Data(contentsOf: url), try Data(contentsOf: prepared.url))
+    }
+
     @MainActor
     func testFrameProcessorPublishesLimitOnlyOnceAndKeepsFinalImage() async throws {
         let image = makeImage()

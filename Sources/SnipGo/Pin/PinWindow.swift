@@ -12,7 +12,8 @@ enum PinManager {
     ///   - image: 像素图
     ///   - frame: 初始位置（全局 Cocoa 坐标，pt）
     ///   - pointSize: 100% 缩放时的尺寸（pt）
-    static func pin(_ image: CGImage, frame: NSRect, pointSize: NSSize) {
+    ///   - lossless: 长截图保存为无损 PNG
+    static func pin(_ image: CGImage, frame: NSRect, pointSize: NSSize, lossless: Bool = false) {
         let screen = NSScreen.screens.first { $0.frame.intersects(frame) } ?? NSScreen.main ?? NSScreen.screens[0]
         let visible = screen.visibleFrame
         // 太大的图（如长图）先缩小到屏幕内
@@ -22,7 +23,7 @@ enum PinManager {
         rect.origin.x = min(max(rect.minX, visible.minX), visible.maxX - rect.width)
         rect.origin.y = min(max(rect.minY, visible.minY), visible.maxY - rect.height)
 
-        let w = PinWindow(image: image, frame: rect, baseSize: pointSize, zoom: fit)
+        let w = PinWindow(image: image, frame: rect, baseSize: pointSize, zoom: fit, lossless: lossless)
         windows.append(w)
         w.orderFrontRegardless()
         w.makeKey()
@@ -45,6 +46,7 @@ final class PinWindow: NSPanel {
     let baseSize: NSSize
     private(set) var zoom: CGFloat
     private let pinView: PinView
+    private let lossless: Bool
     private weak var captureFile: CaptureFile?
     private var preparingFile: Task<CaptureFile?, Never>?
     private var outputInProgress = false
@@ -52,10 +54,11 @@ final class PinWindow: NSPanel {
     static let minZoom: CGFloat = 0.1
     static let maxZoom: CGFloat = 8
 
-    init(image: CGImage, frame: NSRect, baseSize: NSSize, zoom: CGFloat) {
+    init(image: CGImage, frame: NSRect, baseSize: NSSize, zoom: CGFloat, lossless: Bool) {
         self.image = image
         self.baseSize = baseSize
         self.zoom = zoom
+        self.lossless = lossless
         pinView = PinView(frame: NSRect(origin: .zero, size: frame.size))
         super.init(contentRect: frame, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
         // 高于所有应用窗口（含全屏应用），仅低于截图遮罩
@@ -134,7 +137,8 @@ final class PinWindow: NSPanel {
             SaveLocationGuide.runIfNeeded()
             do {
                 let file = await preparedFile()
-                let url = try await ImageOutput.save(image, pointSize: baseSize, prepared: file)
+                let url = try await ImageOutput.save(image, pointSize: baseSize, prepared: file,
+                                                     jpg: !lossless && AppSettings.imageFormat == "jpg")
                 ImageOutput.playCaptureSound()
                 NSWorkspace.shared.activateFileViewerSelecting([url])
             } catch {

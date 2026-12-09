@@ -39,7 +39,7 @@ struct PreferencesView: View {
                 Toggle("截图完成时播放提示音", isOn: $playSound)
             }
 
-            row("截图存储格式:") {
+            row("普通截图存储格式:") {
                 Picker("", selection: $imageFormat) {
                     Text("jpg").tag("jpg")
                     Text("png").tag("png")

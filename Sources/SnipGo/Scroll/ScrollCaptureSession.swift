@@ -10,6 +10,25 @@ enum ScrollFinishAction: Equatable {
     case cancel
 }
 
+struct ScrollCaptureRegion {
+    let sourceRect: CGRect
+    let pixelWidth: Int
+    let pixelHeight: Int
+
+    init?(selection: CGRect, screenSize: CGSize, scale: CGFloat) {
+        guard scale.isFinite, scale > 0 else { return nil }
+        let toPixels = CGAffineTransform(scaleX: scale, y: scale)
+        let displayPixels = CGRect(origin: .zero, size: screenSize).applying(toPixels).integral
+        let source = ScreenSnapshotter.sourceRect(forLocal: selection, screenHeight: screenSize.height)
+        let pixels = source.applying(toPixels).integral.intersection(displayPixels)
+        guard !pixels.isEmpty, !pixels.isNull else { return nil }
+        // 让选区的原点和两条边落在像素边界，采集区域与输出尺寸一一对应。
+        sourceRect = pixels.applying(toPixels.inverted())
+        pixelWidth = Int(pixels.width)
+        pixelHeight = Int(pixels.height)
+    }
+}
+
 /// 在后台串行队列上接收 SCStream 帧并拼接
 final class ScrollFrameProcessor: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked Sendable {
     let queue = DispatchQueue(label: "snipgo.scroll", qos: .userInitiated)
@@ -98,10 +117,11 @@ final class ScrollFrameProcessor: NSObject, SCStreamOutput, SCStreamDelegate, @u
 
 @MainActor
 final class ScrollCaptureSession {
-    var onFinish: ((CGImage?, ScrollFinishAction) -> Void)?
+    var onFinish: ((CGImage?, ScrollFinishAction, CGFloat) -> Void)?
 
     private let snapshot: ScreenSnapshot
     private let selection: CGRect           // 屏幕本地坐标
+    private var pixelScale: CGFloat
     private var stream: SCStream?
     private let processor = ScrollFrameProcessor()
     private var finished = false
@@ -118,6 +138,7 @@ final class ScrollCaptureSession {
     init(snapshot: ScreenSnapshot, selection: CGRect) {
         self.snapshot = snapshot
         self.selection = selection
+        pixelScale = snapshot.screen.backingScaleFactor
     }
 
     private var globalSelection: CGRect {
@@ -145,18 +166,22 @@ final class ScrollCaptureSession {
                 self.finished = true
                 self.closePanels()
                 CaptureCoordinator.showError("无法开始长截图", error)
-                self.onFinish?(nil, .cancel)
+                self.onFinish?(nil, .cancel, self.pixelScale)
             }
         }
     }
 
     private func startStream() async throws {
         let filter = try await ScreenSnapshotter.filterExcludingSelf(display: snapshot.display)
-        let scale = snapshot.screen.backingScaleFactor
+        guard !finished else { return }
+        let scale = filter.pointPixelScale > 0 ? CGFloat(filter.pointPixelScale) : pixelScale
+        guard let region = ScrollCaptureRegion(selection: selection, screenSize: snapshot.screen.frame.size, scale: scale)
+        else { throw CocoaError(.fileReadUnknown, userInfo: [NSLocalizedDescriptionKey: "没有可采集的选区。"]) }
+        pixelScale = scale
         let cfg = SCStreamConfiguration()
-        cfg.sourceRect = ScreenSnapshotter.sourceRect(forLocal: selection, screenHeight: snapshot.screen.frame.height)
-        cfg.width = Int((selection.width * scale).rounded())
-        cfg.height = Int((selection.height * scale).rounded())
+        cfg.sourceRect = region.sourceRect
+        cfg.width = region.pixelWidth
+        cfg.height = region.pixelHeight
         cfg.pixelFormat = kCVPixelFormatType_32BGRA
         cfg.showsCursor = false
         cfg.minimumFrameInterval = CMTime(value: 1, timescale: 30)
@@ -236,7 +261,7 @@ final class ScrollCaptureSession {
         processor.stopAndCompose(action != .cancel) { [weak self] img in
             guard let self else { return }
             self.closePanels()
-            self.onFinish?(img, action)
+            self.onFinish?(img, action, self.pixelScale)
         }
     }
 
