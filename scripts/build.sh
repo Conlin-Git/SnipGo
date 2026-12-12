@@ -31,15 +31,12 @@ fi
 cp "$ICNS" "$APP/Contents/Resources/AppIcon.icns"
 
 echo "==> 签名"
-# 优先使用本机开发证书：签名身份固定，重新编译后「屏幕录制」等权限不会失效
-IDENTITY="$(security find-identity -p codesigning -v 2>/dev/null | awk '/Apple Development|Developer ID Application/ {print $2; exit}')"
-if [[ -n "${IDENTITY:-}" ]]; then
-  codesign --force --deep --sign "$IDENTITY" "$APP"
-  echo "    已使用开发证书签名"
-else
-  codesign --force --deep --sign - "$APP"
-  echo "    未找到开发证书，使用 ad-hoc 签名（每次重新编译后可能需要重新授权屏幕录制）"
-fi
+# 去掉 SwiftPM 调试映射中的绝对路径，保留 .build 下的原始二进制。
+/usr/bin/strip -S "$APP/Contents/MacOS/SnipGo"
+# 固定品牌证书的公开指纹。缺少对应私钥时停止构建。
+source scripts/release.conf
+codesign --force --sign "$identity" "$APP"
+codesign --verify --deep --strict "$APP"
 
 if [[ "${1:-}" == "--install" ]]; then
   echo "==> 安装到 /Applications"

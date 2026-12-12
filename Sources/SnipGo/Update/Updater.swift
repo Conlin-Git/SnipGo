@@ -106,7 +106,7 @@ final class Updater: ObservableObject {
         var info = "当前版本 \(Self.currentVersion)。点「立即更新」会自动下载安装包，替换当前应用并重新打开。"
         let notes = release.notes.trimmingCharacters(in: .whitespacesAndNewlines)
         if !notes.isEmpty { info += "\n\n" + String(notes.prefix(1200)) }
-        info += "\n\n安装包没有经过 Apple 公证，更新后系统可能要求重新允许「屏幕与系统录音」权限。"
+        info += "\n\n首次切换签名身份时，macOS 可能要求重新允许「屏幕与系统录音」。"
         alert.informativeText = info
         alert.addButton(withTitle: "立即更新")
         alert.addButton(withTitle: "稍后")
@@ -172,12 +172,14 @@ final class Updater: ObservableObject {
         let bundleID = Bundle.main.bundleIdentifier
         Task {
             do {
+                try await UpdateSignature.verify(dmg, from: release.dmgURL)
                 let staged = try await Task.detached(priority: .userInitiated) {
                     try Self.extractApp(from: dmg, expectedBundleID: bundleID, expectedVersion: release.version)
                 }.value
                 try Self.launchReplacer(staged: staged, target: target)
                 NSApp.terminate(nil)
             } catch {
+                try? FileManager.default.removeItem(at: dmg.deletingLastPathComponent())
                 state = .failed("安装失败：\(error.localizedDescription)")
             }
         }
@@ -201,10 +203,12 @@ final class Updater: ObservableObject {
 
         let staged = work.appendingPathComponent(app.lastPathComponent)
         try run("/usr/bin/ditto", [app.path, staged.path])
+        try run("/usr/bin/codesign", ["--verify", "--deep", "--strict", staged.path])
+        try UpdateSignature.verifyIdentity(of: staged)
         return staged
     }
 
-    /// 启动替换脚本：先等旧版本退出，再清除旧授权（新版本签名不同，旧授权会失效），然后替换应用并重新打开；替换失败时还原旧版本
+    /// 启动替换脚本：等旧版本退出后替换应用并重新打开；替换失败时还原旧版本
     private static func launchReplacer(staged: URL, target: URL) throws {
         let parent = target.deletingLastPathComponent()
         guard FileManager.default.isWritableFile(atPath: parent.path) else {
@@ -212,9 +216,8 @@ final class Updater: ObservableObject {
         }
         let script = """
         #!/bin/sh
-        PID="$1"; SRC="$2"; DST="$3"; BID="$4"
+        PID="$1"; SRC="$2"; DST="$3"
         while kill -0 "$PID" 2>/dev/null; do sleep 0.2; done
-        [ -n "$BID" ] && /usr/bin/tccutil reset ScreenCapture "$BID" >/dev/null 2>&1
         TMP="$DST.updating"; OLD="$DST.old"
         rm -rf "$TMP" "$OLD"
         if ! /usr/bin/ditto "$SRC" "$TMP"; then rm -rf "$TMP"; open "$DST"; exit 1; fi
@@ -232,8 +235,7 @@ final class Updater: ObservableObject {
         try script.write(to: scriptURL, atomically: true, encoding: .utf8)
         let p = Process()
         p.executableURL = URL(fileURLWithPath: "/bin/sh")
-        p.arguments = [scriptURL.path, String(ProcessInfo.processInfo.processIdentifier), staged.path, target.path,
-                       Bundle.main.bundleIdentifier ?? ""]
+        p.arguments = [scriptURL.path, String(ProcessInfo.processInfo.processIdentifier), staged.path, target.path]
         try p.run()
     }
 

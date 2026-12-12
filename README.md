@@ -41,7 +41,7 @@
 
 到 [Releases 页面](https://github.com/Conlin-Git/SnipGo/releases/latest) 下载最新的 `SnipGo-<版本>.dmg`，打开后把 SnipGo 拖到「应用程序」。
 
-> 安装包使用 ad-hoc 签名，没有经过 Apple 公证。第一次打开时如果系统提示无法验证开发者，请在 **系统设置 › 隐私与安全性** 中点「仍要打开」，或在「应用程序」里右键 SnipGo 选择「打开」。
+> 新版安装包使用固定品牌自签证书，没有经过 Apple 公证。第一次打开时如果系统提示无法验证开发者，请在 **系统设置 › 隐私与安全性** 中点「仍要打开」，或在「应用程序」里右键 SnipGo 选择「打开」。
 
 ### 方式二：从源码编译
 
@@ -56,7 +56,7 @@ open /Applications/SnipGo.app
 
 第一次使用时，需要在 **系统设置 › 隐私与安全性 › 屏幕与系统录音** 中允许 SnipGo，然后重新打开应用。录制麦克风时会另外申请麦克风权限。识字和翻译不需要额外权限；第一次翻译某种语言时，系统会提示下载语言包（之后离线可用，可在 **系统设置 › 通用 › 语言与地区 › 翻译语言** 中管理）。
 
-> 打包脚本会优先使用本机的 Apple Development 证书签名，这样重新编译后不需要再次授权；没有证书时退回 ad-hoc 签名。
+> 旧版更新脚本会清除录屏授权。首次切换到品牌签名版时，建议退出旧版并手动原位替换，系统可能要求重新授权一次。新版不会主动清除录屏授权。详见[发版流程](docs/发版流程.md)。
 
 ## 使用
 
@@ -176,4 +176,16 @@ SnipGo/
 swift build          # 调试编译
 swift test           # 运行单元测试（长图拼接、OCR 排版、取色格式）
 ./scripts/build.sh   # 打包为 build/SnipGo.app
+```
+
+## 签名与发版
+
+构建正式应用需要本项目的品牌证书和私钥。签名指纹、仓库与产物路径见 [release.conf](scripts/release.conf)。证书缺失时构建停止。请保留 Bundle ID 和签名身份，避免影响已有系统授权。自签名无法替代 Apple 公证。
+
+请把 Sparkle 的 `generate_keys` 和 `sign_update` 放在 `~/Library/Developer/Sparkle/bin`，或设置 `SPARKLE_BIN`。脚本使用钥匙串中的更新密钥，为每个安装包生成同名 `.sig`。应用内下载会在使用安装包前验证 Ed25519 签名。发布前递增版本号和构建号。
+
+```bash
+./scripts/release.sh package   # 只在本地构建、打包并验签
+./scripts/release.sh verify    # 复验本地产物
+./scripts/release.sh publish   # 提交并推送后，重新打包并创建 GitHub Release
 ```
