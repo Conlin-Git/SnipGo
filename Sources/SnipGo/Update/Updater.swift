@@ -43,21 +43,44 @@ final class Updater: ObservableObject {
 
     // MARK: - 检查
 
-    /// 检查更新；发现新版本时弹窗询问是否更新
-    func check() {
-        guard !isBusy else { return }
+    let schedule = UpdateSchedule(prefix: "SnipGo")
+
+    func start() {
+        schedule.start { [weak self] in self?.check(manual: false) }
+    }
+
+    private var activeCapture: Bool {
+        RecordingSession.isRecording || CaptureCoordinator.shared.isActive
+    }
+
+    func check(manual: Bool = true) {
+        guard !UpdateSchedule.hosted else { return }
+        guard !isBusy, !activeCapture, manual || NSApp.modalWindow == nil else {
+            if !manual { schedule.reschedule(minimum: 60) }
+            else if !isBusy { state = .failed("请先完成截图或录屏。") }
+            return
+        }
+        let previous = state
         state = .checking
         Task {
             do {
                 let release = try await fetchLatest()
+                guard !activeCapture, manual || NSApp.modalWindow == nil else {
+                    state = previous
+                    schedule.reschedule(minimum: 60)
+                    return
+                }
+                schedule.complete(success: true)
                 if Self.compare(release.version, Self.currentVersion) == .orderedDescending {
+                    guard schedule.shouldPrompt(release.version, manual: manual) else { state = .idle; return }
                     state = .available(release)
                     promptInstall(release)
                 } else {
                     state = .upToDate
                 }
             } catch {
-                state = .failed("检查更新失败：\(error.localizedDescription)")
+                schedule.complete(success: false)
+                state = manual ? .failed("检查更新失败：\(error.localizedDescription)") : previous
             }
         }
     }
@@ -71,21 +94,34 @@ final class Updater: ObservableObject {
         guard http.statusCode == 200 else {
             throw Self.error(http.statusCode == 404 ? "还没有发布任何版本" : "服务器返回 \(http.statusCode)")
         }
+        return try Self.parse(data)
+    }
+
+    static func parse(_ data: Data) throws -> Release {
         struct Payload: Decodable {
             struct Asset: Decodable {
                 let name: String
                 let browser_download_url: URL
             }
+            let draft: Bool, prerelease: Bool
             let tag_name: String
             let body: String?
             let html_url: URL
             let assets: [Asset]
         }
         let p = try JSONDecoder().decode(Payload.self, from: data)
-        guard let dmg = p.assets.first(where: { $0.name.lowercased().hasSuffix(".dmg") }) else {
-            throw Self.error("最新版本 \(p.tag_name) 没有提供安装包")
+        let version = String(p.tag_name.dropFirst())
+        let parts = version.split(separator: ".", omittingEmptySubsequences: false)
+        let file = "SnipGo-\(version).dmg"
+        let base = "https://github.com/Conlin-Git/SnipGo/releases/download/\(p.tag_name)/"
+        func asset(_ name: String) -> Payload.Asset? {
+            p.assets.first { $0.name == name && $0.browser_download_url.absoluteString == base + name }
         }
-        let version = p.tag_name.hasPrefix("v") ? String(p.tag_name.dropFirst()) : p.tag_name
+        guard !p.draft, !p.prerelease, p.tag_name.hasPrefix("v"), parts.count == 3,
+              parts.allSatisfy({ UInt32($0).map(String.init) == String($0) }),
+              let dmg = asset(file), asset(file + ".sig") != nil else {
+            throw Self.error("正式版缺少有效的安装包或签名。")
+        }
         return Release(version: version, notes: p.body ?? "", dmgURL: dmg.browser_download_url, pageURL: p.html_url)
     }
 
@@ -109,12 +145,14 @@ final class Updater: ObservableObject {
         info += "\n\n首次切换签名身份时，macOS 可能要求重新允许「屏幕与系统录音」。"
         alert.informativeText = info
         alert.addButton(withTitle: "立即更新")
-        alert.addButton(withTitle: "稍后")
+        alert.addButton(withTitle: "稍后提醒")
+        alert.addButton(withTitle: "跳过此版本")
         alert.addButton(withTitle: "查看发布页")
         NSApp.activate(ignoringOtherApps: true)
         switch alert.runModal() {
         case .alertFirstButtonReturn: download(release)
-        case .alertThirdButtonReturn: NSWorkspace.shared.open(release.pageURL)
+        case .alertThirdButtonReturn: schedule.skip(release.version); state = .idle
+        case NSApplication.ModalResponse(rawValue: 1003): NSWorkspace.shared.open(Self.releasesPage)
         default: break
         }
     }
@@ -131,7 +169,7 @@ final class Updater: ObservableObject {
         state = .idle
     }
     func download(_ release: Release) {
-        guard !isBusy else { return }
+        guard !isBusy, !UpdateSchedule.hosted, !activeCapture else { return }
         let id = UUID()
         downloadID = id
         state = .downloading(0)
@@ -190,6 +228,7 @@ final class Updater: ObservableObject {
                 let staged = try await Task.detached(priority: .userInitiated) {
                     try Self.extractApp(from: dmg, expectedBundleID: bundleID, expectedVersion: release.version)
                 }.value
+                guard !activeCapture else { throw Self.error("请先完成截图或录屏后再安装。") }
                 try Self.launchReplacer(staged: staged, target: target)
                 NSApp.terminate(nil)
             } catch {
@@ -212,7 +251,7 @@ final class Updater: ObservableObject {
         let info = NSDictionary(contentsOf: app.appendingPathComponent("Contents/Info.plist"))
         let id = info?["CFBundleIdentifier"] as? String
         let version = info?["CFBundleShortVersionString"] as? String
-        guard id != nil, id == expectedBundleID else { throw error("安装包里的应用不是 SnipGo（\(id ?? "未知")）") }
+        guard info?["OtohaHostProtocol"] == nil, id != nil, id == expectedBundleID else { throw error("安装包里的应用不是 SnipGo（\(id ?? "未知")）") }
         guard version == expectedVersion else { throw error("安装包版本（\(version ?? "未知")）与发布版本（\(expectedVersion)）不一致") }
 
         let staged = work.appendingPathComponent(app.lastPathComponent)

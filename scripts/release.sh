@@ -97,6 +97,11 @@ if [[ -n "$dmg" ]]; then
     codesign --verify --strict "-R=identifier \"$bundle_id.dmg\" and certificate leaf = H\"$identity\"" "$out/$file"
     hdiutil verify -quiet "$out/$file"
 fi
+if [[ "${otoha:-0}" == 1 ]] && ! $dmg_only; then
+    source scripts/hosted.sh
+    if [[ "$action" == verify ]]; then hosted_archive verify; else hosted_archive package; fi
+    assets+=("$out/Otoha-$name-$version.zip" "$out/Otoha-$name-$version.zip.sig")
+fi
 [[ ${#assets[@]} -gt 0 ]] || exit 2
 printf '已校验 %s\n' "${assets[@]}"
 if [[ "$action" == publish ]]; then

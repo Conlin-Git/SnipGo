@@ -13,6 +13,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     func applicationDidFinishLaunching(_ notification: Notification) {
         AppSettings.registerDefaults()
         setupMainMenu()
+        Updater.shared.start()
         setupStatusItem()
         registerHotKeys()
         installKeyMonitor()

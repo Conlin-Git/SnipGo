@@ -24,6 +24,7 @@ enum AppInfo {
 }
 
 struct AboutView: View {
+    @AppStorage("ConlinAutomaticUpdateChecks") private var automatic = true
     @ObservedObject private var updater = Updater.shared
 
     var body: some View {
@@ -40,8 +41,13 @@ struct AboutView: View {
                 .font(.system(size: 13))
                 .foregroundStyle(.secondary)
                 .padding(.top, 4)
-            updateRow
-                .padding(.top, 10)
+            if UpdateSchedule.hosted {
+                Text("请从音羽的工具设置中检查更新。").padding(.top, 10)
+            } else {
+                updateRow.padding(.top, 10)
+                Toggle("每天自动检查更新", isOn: $automatic)
+                    .onChange(of: automatic) { _, _ in updater.schedule.reschedule() }
+            }
             Text("macOS 菜单栏截图工具：截图 · 圈图标注 · 马赛克 · 滚动长图 · 钉图 · 录视频")
                 .font(.system(size: 13))
                 .foregroundStyle(.secondary)
