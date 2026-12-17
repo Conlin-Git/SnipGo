@@ -10,6 +10,47 @@ private final class TextTestWindow: NSWindow {
 
 final class AnnotationTextTests: XCTestCase {
     @MainActor
+    func testShiftOnSelectionEdges() {
+        let rect = CGRect(x: 10, y: 20, width: 80, height: 60)
+        for x in [rect.minX, rect.maxX] {
+            for y in [rect.minY, rect.maxY] {
+                let start = CGPoint(x: x, y: y)
+                for end in [CGPoint(x: x, y: rect.midY), CGPoint(x: rect.midX, y: y)] {
+                    XCTAssertEqual(SelectionView.snappedEndpoint(from: start, to: end, in: rect), end)
+                }
+            }
+        }
+        let diagonal = SelectionView.snappedEndpoint(from: CGPoint(x: 10, y: 20),
+                                                     to: CGPoint(x: 90, y: 80), in: rect)
+        XCTAssertEqual(diagonal.x, 70, accuracy: 1e-6)
+        XCTAssertEqual(diagonal.y, 80, accuracy: 1e-6)
+    }
+
+    @MainActor
+    func testP3TexturesAndPinZoom() throws {
+        _ = NSApplication.shared
+        let space = try XCTUnwrap(CGColorSpace(name: CGColorSpace.displayP3))
+        let ctx = try XCTUnwrap(CGContext(data: nil, width: 513, height: 257, bitsPerComponent: 8, bytesPerRow: 0,
+                                          space: space, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
+        ctx.setFillColor(red: 1, green: 0, blue: 0, alpha: 1)
+        ctx.fill(CGRect(x: 0, y: 0, width: 513, height: 257))
+        let image = try XCTUnwrap(ctx.makeImage())
+        let blur = try XCTUnwrap(AnnotationRenderer.makeBlur(from: image, radius: 18))
+        XCTAssertEqual(blur.width, 129)
+        XCTAssertEqual(blur.height, 65)
+        let mosaic = try XCTUnwrap(AnnotationRenderer.makeMosaic(from: image, blockPixels: 18))
+        for texture in [blur, mosaic] {
+            XCTAssertEqual(texture.colorSpace?.name as String?, CGColorSpace.displayP3 as String)
+        }
+        let frame = CGRect(x: 0, y: 0, width: 256, height: 128)
+        let pin = PinWindow(image: image, frame: frame, baseSize: frame.size, zoom: 1, lossless: true)
+        for level: CGFloat in [1, 1.99, 2, 3, 1.25] {
+            pin.setZoom(level)
+            XCTAssertEqual(pin.contentView?.layer?.magnificationFilter, level < 2 ? .linear : .nearest)
+        }
+    }
+
+    @MainActor
     func testHistoryAndPrefix() async {
         let canvas = CaptureCanvas(mode: .screenshot, windowRects: [])
         let step = Annotation(tool: .step, color: .red, width: 3, points: [.zero], number: 1)

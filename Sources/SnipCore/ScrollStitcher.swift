@@ -115,14 +115,16 @@ public final class ScrollStitcher: @unchecked Sendable {
             rejected += 1
             return .rejected
         }
-        rejected = 0
         if dy == 0 { return .unchanged }
 
         let end = H - bottom
         let previousFooter = stripRows == 0 ? bottom : fixedBottom
         let newRows = dy + previousFooter - bottom
         let add = min(newRows, heightLimit - totalHeight + previousFooter - bottom)
-        guard add > 0, end >= newRows else { return .rejected }
+        guard add > 0, end >= newRows else {
+            rejected += 1
+            return .rejected
+        }
         // 截到上限时只取新内容的开头，保持与上一段连续。
         let stripRect = CGRect(x: 0, y: end - newRows, width: frameWidth, height: add)
         guard let strip = frame.makeCGImage(in: stripRect) else { return .rejected }
@@ -131,6 +133,7 @@ public final class ScrollStitcher: @unchecked Sendable {
             else { return .rejected }
             footer = nextFooter
         } else { footer = nil }
+        rejected = 0
         if stripRows == 0 { initialFooter = bottom }
         fixedTop = top
         fixedBottom = bottom

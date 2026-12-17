@@ -76,7 +76,7 @@ final class PinWindow: NSPanel {
         pinView.pinWindow = self
         pinView.layer?.contents = image
         pinView.layer?.contentsGravity = .resize
-        pinView.layer?.magnificationFilter = .nearest
+        pinView.layer?.magnificationFilter = zoom >= 2 ? .nearest : .linear
         pinView.autoresizingMask = [.width, .height]
         contentView = pinView
     }
@@ -92,6 +92,7 @@ final class PinWindow: NSPanel {
         let ry = old.height > 0 ? (a.y - old.minY) / old.height : 0.5
         let origin = NSPoint(x: a.x - size.width * rx, y: a.y - size.height * ry)
         zoom = z
+        pinView.layer?.magnificationFilter = z >= 2 ? .nearest : .linear
         setFrame(NSRect(origin: origin, size: size), display: true)
         pinView.flashZoomLabel()
     }
@@ -227,7 +228,9 @@ final class PinView: NSView {
         let dy = event.scrollingDeltaY
         guard dy != 0 else { return }
         if event.modifierFlags.contains(.command), let window {
-            window.alphaValue = min(1, max(0.15, window.alphaValue + dy * 0.02))
+            guard event.momentumPhase.isEmpty else { return }
+            let step: CGFloat = event.hasPreciseScrollingDeltas ? 0.002 : 0.02
+            window.alphaValue = min(1, max(0.15, window.alphaValue + dy * step))
             return
         }
         let factor = exp(dy * (event.hasPreciseScrollingDeltas ? 0.01 : 0.08))

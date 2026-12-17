@@ -209,7 +209,7 @@ final class SelectionView: NSView {
         if cache?.revision != canvas.revision || cache?.frame != area {
             let scale = pixelScale
             guard let bitmap = CGContext(data: nil, width: Int(ceil(area.width * scale)), height: Int(ceil(area.height * scale)),
-                bitsPerComponent: 8, bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(),
+                bitsPerComponent: 8, bytesPerRow: 0, space: AnnotationRenderer.textureColorSpace(snapshot.image),
                 bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else {
                 for a in annotations { draw(a, in: ctx) }
                 return
@@ -554,6 +554,18 @@ final class SelectionView: NSView {
         showBars()
     }
 
+    static func snappedEndpoint(from start: CGPoint, to point: CGPoint, in rect: CGRect) -> CGPoint {
+        let dx = point.x - start.x, dy = point.y - start.y
+        let angle = (atan2(dy, dx) / (.pi / 4)).rounded() * (.pi / 4)
+        // 轴向射线与平行边没有交点，即使起点恰好落在这条边上。
+        let x = abs(cos(angle)) < 1e-6 ? 0 : cos(angle)
+        let y = abs(sin(angle)) < 1e-6 ? 0 : sin(angle)
+        let limitX = x == 0 ? .infinity : ((x > 0 ? rect.maxX : rect.minX) - start.x) / x
+        let limitY = y == 0 ? .infinity : ((y > 0 ? rect.maxY : rect.minY) - start.y) / y
+        let length = min(hypot(dx, dy), limitX, limitY)
+        return CGPoint(x: start.x + length * x, y: start.y + length * y)
+    }
+
     override func mouseDragged(with event: NSEvent) {
         // 拖到其他屏幕时事件仍发给本视图，坐标超出本屏 bounds，正好是全局坐标
         let p = convert(event.locationInWindow, from: nil)
@@ -605,12 +617,7 @@ final class SelectionView: NSView {
                     let side = min(abs(dx), abs(dy))
                     q = CGPoint(x: start.x + copysign(side, dx), y: start.y + copysign(side, dy))
                 } else {
-                    let angle = (atan2(dy, dx) / (.pi / 4)).rounded() * (.pi / 4)
-                    let x = cos(angle), y = sin(angle)
-                    let limitX = (x > 0 ? sel.maxX - start.x : start.x - sel.minX) / max(abs(x), 0.00001)
-                    let limitY = (y > 0 ? sel.maxY - start.y : start.y - sel.minY) / max(abs(y), 0.00001)
-                    let length = min(hypot(dx, dy), limitX, limitY)
-                    q = CGPoint(x: start.x + length * x, y: start.y + length * y)
+                    q = Self.snappedEndpoint(from: start, to: q, in: sel)
                 }
             }
             if c.tool.brush {

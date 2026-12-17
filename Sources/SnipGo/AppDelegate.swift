@@ -140,9 +140,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     @objc private func togglePause() { RecordingSession.current?.togglePause() }
 
-    @objc private func stopRecording() {
-        if NSApp.currentEvent?.modifierFlags.contains(.option) == true { togglePause() }
-        else { RecordingSession.stopCurrent() }
+    @objc private func stopRecording() { RecordingSession.stopCurrent() }
+
+    @objc private func recordingButtonClicked(_ sender: NSStatusBarButton) {
+        guard let event = NSApp.currentEvent else { return }
+        if event.type == .rightMouseUp || event.modifierFlags.contains(.control) {
+            rebuildMenu()
+            menu.popUp(positioning: nil, at: NSPoint(x: 0, y: sender.bounds.maxY), in: sender)
+        } else if event.modifierFlags.contains(.option) {
+            togglePause()
+        } else {
+            stopRecording()
+        }
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
@@ -199,16 +208,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             button.title = rec.status
             button.font = .monospacedDigitSystemFont(ofSize: 12, weight: .medium)
             button.toolTip = HotKeyAction.record.shortcut.map { "停止录制（\($0.displayString)）" } ?? "停止录制"
-            button.toolTip = (button.toolTip ?? "") + " · ⌥ 点按暂停或继续"
+            button.toolTip = (button.toolTip ?? "") + " · ⌥ 点按暂停或继续 · 右键打开菜单"
             statusItem.menu = nil
             button.target = self
-            button.action = #selector(stopRecording)
+            button.sendAction(on: [.leftMouseUp, .rightMouseUp])
+            button.action = #selector(recordingButtonClicked(_:))
         } else {
             let img = NSImage(systemSymbolName: "scissors", accessibilityDescription: "SnipGo")
             img?.isTemplate = true
             button.image = img
             button.title = ""
             button.toolTip = "SnipGo"
+            button.sendAction(on: .leftMouseUp)
             button.action = nil
             statusItem.menu = menu
         }

@@ -233,18 +233,29 @@ enum AnnotationRenderer {
         ctx.fillPath()
     }
 
+    static func textureColorSpace(_ image: CGImage) -> CGColorSpace {
+        if let space = image.colorSpace, space.model == .rgb { return space }
+        return CGColorSpace(name: CGColorSpace.sRGB)!
+    }
+
     private static let blurContext = CIContext(options: [.cacheIntermediates: false])
     static func makeBlur(from image: CGImage, radius: CGFloat) -> CGImage? {
-        let ci = CIImage(cgImage: image)
-        let result = ci.clampedToExtent().applyingGaussianBlur(sigma: Double(radius))
-        return blurContext.createCGImage(result, from: ci.extent)
+        // 先缩小再模糊，画笔和导出都按原图边界插值还原，避免缓存整张 5K 纹理。
+        let divisor: CGFloat = radius >= 8 ? 4 : 2
+        let width = ceil(CGFloat(image.width) / divisor)
+        let height = ceil(CGFloat(image.height) / divisor)
+        let scale = CGAffineTransform(scaleX: width / CGFloat(image.width), y: height / CGFloat(image.height))
+        let ci = CIImage(cgImage: image).transformed(by: scale, highQualityDownsample: true)
+        let result = ci.clampedToExtent().applyingGaussianBlur(sigma: Double(radius / divisor))
+        return blurContext.createCGImage(result, from: CGRect(x: 0, y: 0, width: width, height: height),
+                                         format: .RGBA8, colorSpace: textureColorSpace(image))
     }
 
     static func makeMosaic(from image: CGImage, blockPixels: CGFloat) -> CGImage? {
         let w = max(1, Int(ceil(CGFloat(image.width) / max(1, blockPixels))))
         let h = max(1, Int(ceil(CGFloat(image.height) / max(1, blockPixels))))
         guard let ctx = CGContext(data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: 0,
-                                  space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)
+                                  space: textureColorSpace(image), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)
         else { return nil }
         ctx.interpolationQuality = .high
         ctx.draw(image, in: CGRect(x: 0, y: 0, width: w, height: h))
