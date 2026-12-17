@@ -121,8 +121,19 @@ final class Updater: ObservableObject {
 
     // MARK: - 下载
 
+    private var downloadID = UUID()
+    func cancelDownload() {
+        guard case .downloading = state else { return }
+        downloadID = UUID()
+        progressObservation = nil
+        downloadTask?.cancel()
+        downloadTask = nil
+        state = .idle
+    }
     func download(_ release: Release) {
         guard !isBusy else { return }
+        let id = UUID()
+        downloadID = id
         state = .downloading(0)
         let task = URLSession.shared.downloadTask(with: release.dmgURL) { [weak self] location, response, error in
             // 临时文件在回调返回后会被删除，先移走
@@ -144,7 +155,10 @@ final class Updater: ObservableObject {
                 }
             }
             Task { @MainActor in
-                guard let self else { return }
+                guard let self, self.downloadID == id else {
+                    if let saved { try? FileManager.default.removeItem(at: saved.deletingLastPathComponent()) }
+                    return
+                }
                 self.progressObservation = nil
                 self.downloadTask = nil
                 if let saved {
@@ -157,7 +171,7 @@ final class Updater: ObservableObject {
         progressObservation = task.progress.observe(\.fractionCompleted) { [weak self] p, _ in
             let value = p.fractionCompleted
             Task { @MainActor in
-                if case .downloading = self?.state { self?.state = .downloading(value) }
+                if self?.downloadID == id, case .downloading = self?.state { self?.state = .downloading(value) }
             }
         }
         downloadTask = task
@@ -217,7 +231,13 @@ final class Updater: ObservableObject {
         let script = """
         #!/bin/sh
         PID="$1"; SRC="$2"; DST="$3"
-        while kill -0 "$PID" 2>/dev/null; do sleep 0.2; done
+        trap 'rm -f "$0"' EXIT
+        attempts=0
+        while kill -0 "$PID" 2>/dev/null; do
+          attempts=$((attempts + 1))
+          [ "$attempts" -lt 150 ] || exit 1
+          sleep 0.2
+        done
         TMP="$DST.updating"; OLD="$DST.old"
         rm -rf "$TMP" "$OLD"
         if ! /usr/bin/ditto "$SRC" "$TMP"; then rm -rf "$TMP"; open "$DST"; exit 1; fi

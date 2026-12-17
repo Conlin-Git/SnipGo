@@ -62,7 +62,11 @@ enum AppSettings {
         get { defaults.bool(forKey: SettingsKey.recordShowClicks) }
         set { defaults.set(newValue, forKey: SettingsKey.recordShowClicks) }
     }
-    static var filePrefix: String { defaults.string(forKey: SettingsKey.filePrefix) ?? "SnipGo_" }
+    static func safePrefix(_ raw: String) -> String {
+        let clean = raw.filter { $0 != "/" && $0 != ":" && !$0.isNewline && $0 != "\0" }
+        return String(clean.prefix(45).drop(while: { $0 == "." }))
+    }
+    static var filePrefix: String { safePrefix(defaults.string(forKey: SettingsKey.filePrefix) ?? "SnipGo_") }
     static var saveDirectory: URL {
         URL(fileURLWithPath: defaults.string(forKey: SettingsKey.saveDirectory) ?? defaultSaveDirectory, isDirectory: true)
     }

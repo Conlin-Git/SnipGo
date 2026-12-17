@@ -70,7 +70,9 @@ final class AnnotationTextEditor: NSScrollView, NSTextViewDelegate {
         DispatchQueue.main.async { [weak self] in self?.resizeToText() }
     }
 
-    private func resizeToText() {
+    deinit { NotificationCenter.default.removeObserver(self) }
+
+    func resizeToText() {
         guard let layout = input.layoutManager, let container = input.textContainer, let font = input.font else { return }
         layout.ensureLayout(for: container)
         let used = layout.usedRect(for: container)
@@ -101,6 +103,7 @@ final class AnnotationTextEditor: NSScrollView, NSTextViewDelegate {
         } else {
             result.points = [CGPoint(x: frame.minX + inset, y: frame.maxY - inset)]
         }
+        result.fontSize = input.font?.pointSize ?? annotation.fontSize
         result.text = input.string
         result.color = input.textColor ?? annotation.color
         return result

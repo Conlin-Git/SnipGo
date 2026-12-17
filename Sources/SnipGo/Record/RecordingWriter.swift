@@ -33,7 +33,10 @@ final class RecordingWriter: NSObject, SCStreamOutput, @unchecked Sendable {
     private var lastScreen: CVPixelBuffer?
     private var screenStatus: SCFrameStatus = .started
     private var lastPointer = RecordingPointer.State()
-    private var pointerTimer: DispatchSourceTimer?
+    private var releaseClick: DispatchWorkItem?
+    private var pauseStart: CMTime?
+    private var skipped = CMTime.zero
+    private var resumeTime: CMTime?
     private var failure: Error?
     private var closing = false
 
@@ -95,8 +98,24 @@ final class RecordingWriter: NSObject, SCStreamOutput, @unchecked Sendable {
         NSError(domain: "SnipGo.Recording", code: 1, userInfo: [NSLocalizedDescriptionKey: message])
     }
 
+    func pause(_ paused: Bool, at time: CMTime) {
+        queue.async { [self] in
+            guard !closing else { return }
+            if paused {
+                pauseStart = time
+                releaseClick?.cancel()
+                pointer?.update(nil)
+            } else if let start = pauseStart {
+                skipped = skipped + (time - start)
+                pauseStart = nil
+                resumeTime = time
+            }
+        }
+    }
+
     func stream(_ stream: SCStream, didOutputSampleBuffer sample: CMSampleBuffer, of type: SCStreamOutputType) {
         guard !closing, failure == nil, sample.isValid, sample.dataReadiness == .ready else { return }
+        guard pauseStart == nil, resumeTime.map({ sample.presentationTimeStamp >= $0 }) ?? true else { return }
         if type != .screen {
             appendAudio(sample, type: type)
             return
@@ -121,7 +140,7 @@ final class RecordingWriter: NSObject, SCStreamOutput, @unchecked Sendable {
             let bounds = CGRect(x: 0, y: 0, width: CVPixelBufferGetWidth(lastScreen), height: CVPixelBufferGetHeight(lastScreen))
             context.render(CIImage(color: .black), to: blank, bounds: bounds, colorSpace: colorSpace)
             self.lastScreen = blank
-            append(blank, at: sample.presentationTimeStamp, state: .init())
+            append(blank, at: sample.presentationTimeStamp - skipped, state: .init())
         case .suspended, .stopped:
             screenStatus = status
         default:
@@ -130,37 +149,57 @@ final class RecordingWriter: NSObject, SCStreamOutput, @unchecked Sendable {
     }
 
     func appendAudio(_ sample: CMSampleBuffer, type: SCStreamOutputType) {
-        guard !closing, failure == nil, let firstTime, sample.presentationTimeStamp >= firstTime,
+        guard !closing, pauseStart == nil, failure == nil, let firstTime, sample.presentationTimeStamp - skipped >= firstTime,
               let input = audio[type] else { return }
-        if input.isReadyForMoreMediaData, !input.append(sample) { fail() }
+        guard input.isReadyForMoreMediaData else { return }
+        var output = sample
+        if skipped > .zero {
+            do {
+                var timings = try sample.sampleTimingInfos()
+                for i in timings.indices {
+                    timings[i].presentationTimeStamp = timings[i].presentationTimeStamp - skipped
+                    if timings[i].decodeTimeStamp.isValid { timings[i].decodeTimeStamp = timings[i].decodeTimeStamp - skipped }
+                }
+                output = try CMSampleBuffer(copying: sample, withNewTiming: timings)
+            } catch { fail(error); return }
+        }
+        if !input.append(output) { fail() }
         else if writer.status == .failed { fail() }
     }
 
     func appendScreen(_ buffer: CVPixelBuffer, at time: CMTime) {
-        guard !closing, failure == nil else { return }
+        guard !closing, failure == nil, pauseStart == nil else { return }
+        let time = time - skipped
         if firstTime == nil {
             writer.startSession(atSourceTime: time)
             firstTime = time
-            if pointer != nil { startPointerTimer() }
         }
         lastScreen = buffer
-        append(buffer, at: time, state: pointer?.sample() ?? .init())
+        append(buffer, at: time, state: pointer?.state ?? .init())
     }
 
-    private func startPointerTimer() {
-        let timer = DispatchSource.makeTimerSource(queue: queue)
-        timer.schedule(deadline: .now() + frameInterval.seconds, repeating: frameInterval.seconds)
-        timer.setEventHandler { [weak self] in
-            guard let self, !closing, failure == nil, screenStatus == .complete || screenStatus == .started,
-                  let lastScreen, let lastTime, let pointer else { return }
-            let now = CMClockGetTime(CMClockGetHostTimeClock())
-            // 屏幕有连续新帧时沿用采集时间戳；静止时只为鼠标的变化补帧。
-            guard (now - lastTime).seconds >= frameInterval.seconds * 1.5 else { return }
-            let state = pointer.sample()
-            if state != lastPointer { append(lastScreen, at: now, state: state) }
+    func click(at point: CGPoint, released: Bool) {
+        queue.async { [self] in
+            guard !closing, pauseStart == nil, pointer != nil else { return }
+            releaseClick?.cancel()
+            if released {
+                let work = DispatchWorkItem { [weak self] in self?.drawClick(nil) }
+                releaseClick = work
+                queue.asyncAfter(deadline: .now() + 0.16, execute: work)
+            } else {
+                drawClick(point)
+            }
         }
-        pointerTimer = timer
-        timer.resume()
+    }
+
+    private func drawClick(_ point: CGPoint?) {
+        guard !closing, pauseStart == nil, failure == nil, let pointer else { return }
+        pointer.update(point)
+        guard screenStatus == .started || screenStatus == .complete,
+              let lastScreen, let lastTime, lastPointer != pointer.state else { return }
+        let now = CMClockGetTime(CMClockGetHostTimeClock()) - skipped
+        if point != nil && lastPointer.position != nil && (now - lastTime).seconds < frameInterval.seconds { return }
+        append(lastScreen, at: now, state: pointer.state)
     }
 
     private func append(_ buffer: CVPixelBuffer, at time: CMTime, state: RecordingPointer.State) {
@@ -195,7 +234,7 @@ final class RecordingWriter: NSObject, SCStreamOutput, @unchecked Sendable {
     func cancel() {
         queue.sync {
             self.closing = true
-            self.pointerTimer?.cancel()
+            self.releaseClick?.cancel()
             if self.writer.status == .writing { self.writer.cancelWriting() }
             self.lastScreen = nil
         }
@@ -205,13 +244,13 @@ final class RecordingWriter: NSObject, SCStreamOutput, @unchecked Sendable {
         try await withCheckedThrowingContinuation { (done: CheckedContinuation<Void, Error>) in
             queue.async { [self] in
                 closing = true
-                pointerTimer?.cancel()
+                releaseClick?.cancel()
                 guard failure == nil, let lastTime, let lastScreen else {
                     if writer.status == .writing { writer.cancelWriting() }
                     done.resume(throwing: failure ?? Self.error("未收到可保存的屏幕帧。"))
                     return
                 }
-                let end = max(stop, lastTime + frameInterval)
+                let end = max((pauseStart ?? stop) - skipped, lastTime + frameInterval)
                 // 一个静止画面可以持续几分钟，让最后一个画面确实覆盖到停止时刻。
                 if (end - lastTime).seconds > frameInterval.seconds * 2 {
                     append(lastScreen, at: end - frameInterval, state: lastPointer)

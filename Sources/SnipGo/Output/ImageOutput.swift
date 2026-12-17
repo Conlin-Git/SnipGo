@@ -18,7 +18,10 @@ final class CaptureFile: Sendable {
         self.preview = preview
     }
 
-    deinit { try? FileManager.default.removeItem(at: url) }
+    deinit {
+        ImageOutput.encoded.removeObject(forKey: url as NSURL)
+        try? FileManager.default.removeItem(at: url)
+    }
 }
 
 enum ImageOutput {
@@ -27,9 +30,23 @@ enum ImageOutput {
     private static let pngType = UTType.png.identifier as CFString
     private static let jpegType = UTType.jpeg.identifier as CFString
 
+    private static let sound = NSSound(contentsOfFile: soundPath, byReference: true) ?? NSSound(named: "Pop")
+    private static let stamp: DateFormatter = {
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "en_US_POSIX")
+        f.dateFormat = "yyyy-MM-dd_HH-mm-ss"
+        return f
+    }()
+    fileprivate static let encoded: NSCache<NSURL, NSData> = {
+        let cache = NSCache<NSURL, NSData>()
+        cache.totalCostLimit = 48 * 1024 * 1024
+        cache.countLimit = 3
+        return cache
+    }()
     static func playCaptureSound() {
         guard AppSettings.playSound else { return }
-        if let s = NSSound(contentsOfFile: soundPath, byReference: true) { s.play() } else { NSSound(named: "Pop")?.play() }
+        sound?.stop()
+        sound?.play()
     }
 
     /// 生成不重名的录屏文件 URL。
@@ -40,10 +57,7 @@ enum ImageOutput {
     }
 
     private static func uniqueURL(ext: String, directory: URL, prefix: String) -> URL {
-        let formatter = DateFormatter()
-        formatter.locale = Locale(identifier: "en_US_POSIX")
-        formatter.dateFormat = "yyyy-MM-dd_HH-mm-ss"
-        let base = prefix + formatter.string(from: Date())
+        let base = prefix + stamp.string(from: Date())
         var url = directory.appendingPathComponent("\(base).\(ext)")
         var number = 1
         while FileManager.default.fileExists(atPath: url.path) {
@@ -58,9 +72,12 @@ enum ImageOutput {
             let url = FileManager.default.temporaryDirectory.appendingPathComponent("SnipGo-\(UUID().uuidString).png")
             do {
                 let preview = try makePreview(image)
-                try write(image, pointSize: pointSize, jpg: false, to: url)
-                let size = try url.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0
-                return CaptureFile(url: url, byteCount: size, width: image.width, height: image.height, preview: preview)
+                let bytes = NSMutableData()
+                guard let destination = CGImageDestinationCreateWithData(bytes, pngType, 1, nil) else { throw CocoaError(.fileWriteUnknown) }
+                try encode(image, pointSize: pointSize, jpg: false, destination: destination)
+                try bytes.write(to: url, options: .withoutOverwriting)
+                encoded.setObject(bytes, forKey: url as NSURL, cost: bytes.length)
+                return CaptureFile(url: url, byteCount: bytes.length, width: image.width, height: image.height, preview: preview)
             } catch {
                 try? FileManager.default.removeItem(at: url)
                 throw error
@@ -97,7 +114,10 @@ enum ImageOutput {
 
     @MainActor
     static func copy(_ file: CaptureFile, to pasteboard: NSPasteboard = .general) async throws {
-        let data = try await run { try Data(contentsOf: file.url, options: .mappedIfSafe) }
+        let data = try await run {
+            if let bytes = encoded.object(forKey: file.url as NSURL) { return bytes as Data }
+            return try Data(contentsOf: file.url, options: .mappedIfSafe)
+        }
         try writeToPasteboard(data, to: pasteboard)
     }
 

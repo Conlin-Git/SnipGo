@@ -1,4 +1,5 @@
 import AppKit
+import UniformTypeIdentifiers
 
 struct RecentCaptureHistory {
     struct Entry {
@@ -17,7 +18,8 @@ struct RecentCaptureHistory {
     mutating func add(_ file: CaptureFile) -> Bool {
         guard file.byteCount <= byteLimit else { return false }
         entries.insert(Entry(file: file), at: 0)
-        while entries.count > 5 || entries.reduce(0, { $0 + $1.file.byteCount }) > byteLimit {
+        let limit = (UserDefaults.standard.object(forKey: "recentLimit") as? Int) ?? 5
+        while entries.count > min(20, max(1, limit)) || entries.reduce(0, { $0 + $1.file.byteCount }) > byteLimit {
             entries.removeLast()
         }
         return true
@@ -80,6 +82,13 @@ final class RecentCaptures: NSObject, NSTableViewDataSource, NSTableViewDelegate
         table.allowsMultipleSelection = true
         table.dataSource = self
         table.delegate = self
+        let menu = NSMenu()
+        for (i, title) in ["钉在桌面", "另存为…", "识别文字"].enumerated() {
+            let action = menu.addItem(withTitle: title, action: #selector(useCapture(_:)), keyEquivalent: "")
+            action.tag = i
+            action.target = self
+        }
+        table.menu = menu
         table.setDraggingSourceOperationMask(.copy, forLocal: false)
         let scroll = NSScrollView()
         scroll.documentView = table
@@ -114,6 +123,27 @@ final class RecentCaptures: NSObject, NSTableViewDataSource, NSTableViewDelegate
         dismissThumbnail()
         history.clear()
         refresh()
+    }
+
+    @objc private func useCapture(_ sender: NSMenuItem) {
+        guard entries.indices.contains(table.clickedRow) else { return }
+        let file = entries[table.clickedRow].file
+        if sender.tag == 1 {
+            let save = NSSavePanel()
+            save.nameFieldStringValue = "SnipGo.png"
+            save.allowedContentTypes = [.png]
+            save.begin { result in
+                guard result == .OK, let url = save.url else { return }
+                do { try Data(contentsOf: file.url, options: .mappedIfSafe).write(to: url, options: .atomic) }
+                catch { CaptureCoordinator.showError("无法另存截图", error) }
+            }
+            return
+        }
+        guard let source = CGImageSourceCreateWithURL(file.url as CFURL, nil),
+              let image = CGImageSourceCreateImageAtIndex(source, 0, nil) else { return }
+        if sender.tag == 2 { ImageTextWindow.show(image); return }
+        let size = NSImage(contentsOf: file.url)?.size ?? NSSize(width: image.width, height: image.height)
+        PinManager.pin(image, frame: NSRect(origin: NSEvent.mouseLocation, size: size), pointSize: size, lossless: true)
     }
 
     @objc private func copySelected() {

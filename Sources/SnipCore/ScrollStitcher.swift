@@ -10,6 +10,13 @@ public protocol StitchFrame {
     func withBGRA<R>(_ body: (UnsafePointer<UInt8>, Int) -> R) -> R
     /// 生成该帧的 CGImage（仅在帧被接受时调用）。
     func makeCGImage() -> CGImage?
+    func makeCGImage(in rect: CGRect) -> CGImage?
+}
+
+public extension StitchFrame {
+    func makeCGImage(in rect: CGRect) -> CGImage? {
+        makeCGImage()?.cropping(to: rect)?.copyPixels()
+    }
 }
 
 /// 滚动长图拼接器。非线程安全：所有调用须在同一串行队列上。
@@ -42,6 +49,9 @@ public final class ScrollStitcher: @unchecked Sendable {
     private var footer: CGImage?
     private var last: Features?
     private var stripRows = 0
+    private var looseStrips = 0
+    private var rejected = 0
+    private var initialFooter = 0
 
     /// 行匹配阈值：各列块平均亮度差的均值
     private let rowThreshold: Float = 1.5
@@ -56,7 +66,7 @@ public final class ScrollStitcher: @unchecked Sendable {
     /// 当前拼接结果的总高度（像素）。
     public var totalHeight: Int {
         guard let head else { return 0 }
-        return head.height + stripRows
+        return head.height - initialFooter + stripRows + fixedBottom
     }
 
     public var isEmpty: Bool { head == nil }
@@ -71,15 +81,13 @@ public final class ScrollStitcher: @unchecked Sendable {
 
         let feats = Self.extract(frame, detailThreshold: detailThreshold)
         guard let prev = last, head != nil else {
-            guard let img = frame.makeCGImage() else { return .rejected }
             // 预算计入条带与完整合成画布，以及首帧里与吸底条带重复的行。
             let rowBytes = ((frame.width * 4 + 63) / 64) * 64
             let duplicateRows = min(frame.height, maxHeight) / 3
             let height = min(maxHeight, max(1, (pixelBudget / rowBytes - duplicateRows) / 2))
             let firstRows = min(frame.height, height)
-            let region = firstRows == frame.height
-                ? img : img.cropping(to: CGRect(x: 0, y: 0, width: frame.width, height: firstRows))
-            guard let first = region?.copyPixels() else { return .rejected }
+            let region = CGRect(x: 0, y: 0, width: frame.width, height: firstRows)
+            guard let first = frame.makeCGImage(in: region) else { return .rejected }
             head = first
             frameWidth = frame.width
             frameHeight = frame.height
@@ -98,26 +106,59 @@ public final class ScrollStitcher: @unchecked Sendable {
             (top, bottom) = detectFixed(prev, feats)
         }
 
-        guard let dy = findOffset(prev, feats, top: top, bottom: bottom) else { return .rejected }
+        if rejected >= 2 && stripRows > 0 {
+            let candidate = detectFixed(prev, feats)
+            top = candidate.0
+            bottom = candidate.1
+        }
+        guard let dy = findOffset(prev, feats, top: top, bottom: bottom) else {
+            rejected += 1
+            return .rejected
+        }
+        rejected = 0
         if dy == 0 { return .unchanged }
 
-        guard let img = frame.makeCGImage() else { return .rejected }
         let end = H - bottom
-        let add = min(dy, heightLimit - totalHeight)
+        let previousFooter = stripRows == 0 ? bottom : fixedBottom
+        let newRows = dy + previousFooter - bottom
+        let add = min(newRows, heightLimit - totalHeight + previousFooter - bottom)
+        guard add > 0, end >= newRows else { return .rejected }
         // 截到上限时只取新内容的开头，保持与上一段连续。
-        let stripRect = CGRect(x: 0, y: end - dy, width: frameWidth, height: add)
-        guard let strip = img.cropping(to: stripRect)?.copyPixels() else { return .rejected }
+        let stripRect = CGRect(x: 0, y: end - newRows, width: frameWidth, height: add)
+        guard let strip = frame.makeCGImage(in: stripRect) else { return .rejected }
         if bottom > 0 {
-            guard let nextFooter = img.cropping(to: CGRect(x: 0, y: end, width: frameWidth, height: bottom))?.copyPixels()
+            guard let nextFooter = frame.makeCGImage(in: CGRect(x: 0, y: end, width: frameWidth, height: bottom))
             else { return .rejected }
             footer = nextFooter
-        }
+        } else { footer = nil }
+        if stripRows == 0 { initialFooter = bottom }
         fixedTop = top
         fixedBottom = bottom
         strips.append(strip)
         stripRows += add
+        looseStrips += 1
+        if looseStrips == 24 {
+            compactTail()
+            looseStrips = 0
+        }
         last = feats
         return totalHeight == heightLimit ? .limitReached : .appended(add)
+    }
+
+    private func compactTail() {
+        let tail = strips.suffix(looseStrips)
+        var y = tail.reduce(0) { $0 + $1.height }
+        guard let space = head?.colorSpace, y * frameWidth < 16_000_000,
+              let ctx = CGContext(data: nil, width: frameWidth, height: y, bitsPerComponent: 8, bytesPerRow: 0,
+                space: space, bitmapInfo: CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue)
+        else { return }
+        ctx.interpolationQuality = .none
+        ctx.setBlendMode(.copy)
+        for image in tail {
+            y -= image.height
+            ctx.draw(image, in: CGRect(x: 0, y: y, width: frameWidth, height: image.height))
+        }
+        if let image = ctx.makeImage() { strips.replaceSubrange(tail.indices, with: [image]) }
     }
 
     // MARK: - 合成
@@ -150,7 +191,7 @@ public final class ScrollStitcher: @unchecked Sendable {
         if stripRows == 0 {
             draw(head)
         } else {
-            let headRows = frameHeight - fixedBottom
+            let headRows = frameHeight - initialFooter
             if let top = head.cropping(to: CGRect(x: 0, y: 0, width: frameWidth, height: headRows)) {
                 draw(top)
             }
@@ -168,11 +209,13 @@ public final class ScrollStitcher: @unchecked Sendable {
         var values = [Float](repeating: 0, count: H * B)
         var detail = [Bool](repeating: false, count: H)
         let step = W > 800 ? 3 : 2
+        let samplesPerRow = (W + step - 1) / step
+        let columns = (0..<samplesPerRow).map { $0 * step * B / W }
+        var counts = [Float](repeating: 0, count: B)
+        for column in columns { counts[column] += 1 }
         frame.withBGRA { base, bpr in
             for y in 0..<H {
                 let row = base + y * bpr
-                var sums = [Float](repeating: 0, count: B)
-                var counts = [Int](repeating: 0, count: B)
                 var prevL: Int = -1
                 var edge = 0
                 var samples = 0
@@ -180,16 +223,14 @@ public final class ScrollStitcher: @unchecked Sendable {
                 while x < W {
                     let p = row + x * 4
                     let l = (Int(p[2]) * 77 + Int(p[1]) * 150 + Int(p[0]) * 29) >> 8
-                    let b = min(B - 1, x * B / W)
-                    sums[b] += Float(l)
-                    counts[b] += 1
+                    values[y * B + columns[samples]] += Float(l)
                     if prevL >= 0 { edge += abs(l - prevL) }
                     prevL = l
                     samples += 1
                     x += step
                 }
                 for b in 0..<B {
-                    values[y * B + b] = counts[b] > 0 ? sums[b] / Float(counts[b]) : 0
+                    if counts[b] > 0 { values[y * B + b] /= counts[b] }
                 }
                 detail[y] = samples > 1 && Float(edge) / Float(samples - 1) > detailThreshold
             }
@@ -200,14 +241,18 @@ public final class ScrollStitcher: @unchecked Sendable {
     @inline(__always)
     func rowDiff(_ a: Features, _ ia: Int, _ b: Features, _ ib: Int) -> Float {
         let B = Features.blocks
-        var s: Float = 0
-        a.values.withUnsafeBufferPointer { av in
-            b.values.withUnsafeBufferPointer { bv in
-                let oa = ia * B, ob = ib * B
-                for k in 0..<B { s += abs(av[oa + k] - bv[ob + k]) }
+        var sum = SIMD8<Float>.zero
+        a.values.withUnsafeBytes { av in
+            b.values.withUnsafeBytes { bv in
+                for k in stride(from: 0, to: B, by: 8) {
+                    let x = av.loadUnaligned(fromByteOffset: (ia * B + k) * 4, as: SIMD8<Float>.self)
+                    let y = bv.loadUnaligned(fromByteOffset: (ib * B + k) * 4, as: SIMD8<Float>.self)
+                    let d = x - y
+                    sum += d.replacing(with: -d, where: d .< .zero)
+                }
             }
         }
-        return s / Float(B)
+        return sum.sum() / Float(B)
     }
 
     /// 首尾连续相同且含内容的行 → 吸顶 / 吸底区域
@@ -242,16 +287,21 @@ public final class ScrollStitcher: @unchecked Sendable {
             var allowed = max(2, overlap / 50)
             if let b = best, b.mis < allowed { allowed = b.mis }
             var mismatched = 0, score = 0
-            var i = start
-            while i < end - dy {
-                let j = i + dy
-                if rowDiff(prev, j, cur, i) < rowThreshold {
-                    if prev.detail[j] { score += 1 }
-                } else {
-                    mismatched += 1
-                    if mismatched > allowed { break }
+            // Sample every fourth row first. Discard a candidate only when its full
+            // mismatch budget is exhausted, preserving exact offsets for fine text.
+            for phase in 0..<4 {
+                var i = start + phase
+                while i < end - dy {
+                    let j = i + dy
+                    if rowDiff(prev, j, cur, i) < rowThreshold {
+                        if prev.detail[j] { score += 1 }
+                    } else {
+                        mismatched += 1
+                        if mismatched > allowed { break }
+                    }
+                    i += 4
                 }
-                i += 1
+                if mismatched > allowed { break }
             }
             guard mismatched <= allowed else { continue }
             if score == 0 {
@@ -297,6 +347,24 @@ public struct PixelBufferFrame: StitchFrame {
     }
 
     public func makeCGImage() -> CGImage? { makeImage(buffer) }
+
+    public func makeCGImage(in rect: CGRect) -> CGImage? {
+        guard rect == rect.integral, !rect.isEmpty,
+              CGRect(x: 0, y: 0, width: width, height: height).contains(rect),
+              CVPixelBufferGetPixelFormatType(buffer) == kCVPixelFormatType_32BGRA else { return nil }
+        let w = Int(rect.width), h = Int(rect.height)
+        let space = CVImageBufferGetColorSpace(buffer)?.takeUnretainedValue() ?? CGColorSpace(name: CGColorSpace.sRGB)!
+        let info = CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue
+        guard let ctx = CGContext(data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: 0,
+                                  space: space, bitmapInfo: info), let dest = ctx.data else { return nil }
+        withBGRA { src, stride in
+            for row in 0..<h {
+                let source = src + (Int(rect.minY) + row) * stride + Int(rect.minX) * 4
+                memcpy(dest + row * ctx.bytesPerRow, source, w * 4)
+            }
+        }
+        return ctx.makeImage()
+    }
 }
 
 /// 单测 / 通用：CGImage 帧

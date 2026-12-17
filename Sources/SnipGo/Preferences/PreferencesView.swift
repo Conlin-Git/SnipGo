@@ -10,6 +10,11 @@ struct PreferencesView: View {
     @AppStorage(SettingsKey.recordMicrophone) private var recordMicrophone = false
     @AppStorage(SettingsKey.recordShowCursor) private var recordShowCursor = true
     @AppStorage(SettingsKey.recordShowClicks) private var recordShowClicks = true
+    @AppStorage("shortcutConflicts") private var conflicts = ""
+    @AppStorage("recentLimit") private var recentLimit = 5
+    @AppStorage("preventDoubleClose") private var protectPins = false
+    @AppStorage("pixelLabels") private var pixels = false
+    @AppStorage("recordCountdown") private var countdown = false
     @AppStorage(SettingsKey.filePrefix) private var filePrefix = "SnipGo_"
     @AppStorage(SettingsKey.saveDirectory) private var saveDirectory = AppSettings.defaultSaveDirectory
     @State private var launchAtLogin = SMAppService.mainApp.status == .enabled
@@ -24,7 +29,8 @@ struct PreferencesView: View {
 
     var body: some View {
         // 参考样式：右对齐的标签列 + 左对齐的内容列，分组之间留出较大间距
-        Grid(alignment: .topLeading, horizontalSpacing: 12, verticalSpacing: 26) {
+        ScrollView {
+        Grid(alignment: .topLeading, horizontalSpacing: 12, verticalSpacing: 18) {
             row("启动:") {
                 VStack(alignment: .leading, spacing: 4) {
                     Toggle("开机自动运行 SnipGo", isOn: $launchAtLogin)
@@ -36,7 +42,12 @@ struct PreferencesView: View {
             }
 
             row("截图:") {
-                Toggle("截图完成时播放提示音", isOn: $playSound)
+                VStack(alignment: .leading, spacing: 5) {
+                    Toggle("截图完成时播放提示音", isOn: $playSound)
+                    Toggle("选区尺寸显示物理像素", isOn: $pixels)
+                    Toggle("禁用双击关闭钉图", isOn: $protectPins)
+                    Stepper("最近截图最多保留 \(recentLimit) 张", value: $recentLimit, in: 1...20)
+                }
             }
 
             row("普通截图存储格式:") {
@@ -54,7 +65,8 @@ struct PreferencesView: View {
                     Toggle("录制系统声音", isOn: $recordSystemAudio)
                     Toggle("录制麦克风", isOn: $recordMicrophone)
                     Toggle("显示鼠标指针", isOn: $recordShowCursor)
-                    Toggle("按下时显示实心圆", isOn: $recordShowClicks)
+                    Toggle("点击时显示描边圆环", isOn: $recordShowClicks)
+                    Toggle("录制前倒计时 3 秒", isOn: $countdown)
                     Picker("输出分辨率", selection: $recordResolution) {
                         ForEach(RecordingResolution.allCases, id: \.self) { resolution in
                             Text(resolution.title).tag(resolution)
@@ -75,6 +87,7 @@ struct PreferencesView: View {
 
             row("录屏快捷键:") {
                 VStack(alignment: .leading, spacing: 6) {
+                    if !conflicts.isEmpty { Text("快捷键被占用：" + conflicts).foregroundStyle(.red) }
                     ShortcutRecorderView(action: .record).frame(width: 200, height: 28)
                     Text("录制中再按一次即停止").font(.callout).foregroundStyle(.secondary)
                     Text("设置方法：点击上方输入框，直接按下新的组合键即可保存。\n组合键需包含 ⌘、⌃、⌥ 之一（如 ⌘⇧1），也可单独使用 F1–F12（fn+F1…F12）。\n按 Delete 清除，按 Esc 取消。")
@@ -87,6 +100,7 @@ struct PreferencesView: View {
             row("文件名前缀:") {
                 VStack(alignment: .leading, spacing: 6) {
                     TextField("", text: $filePrefix)
+                        .onChange(of: filePrefix) { _, value in filePrefix = AppSettings.safePrefix(value) }
                         .textFieldStyle(.roundedBorder)
                         .frame(width: 220)
                     Text("预览：\(previewName)").font(.callout).foregroundStyle(.secondary)
@@ -115,6 +129,7 @@ struct PreferencesView: View {
         .padding(.top, 36)
         .padding(.bottom, 40)
         .frame(width: 640, alignment: .topLeading)
+        }.frame(width: 650, height: min(680, (NSScreen.main?.visibleFrame.height ?? 820) - 135))
     }
 
     @ViewBuilder

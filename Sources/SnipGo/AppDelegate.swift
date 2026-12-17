@@ -34,6 +34,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 self?.registerHotKeys()
             }
         }
+        nc.addObserver(forName: .recordingTick, object: nil, queue: .main) { [weak self] note in
+            MainActor.assumeIsolated {
+                if let recording = note.object as? RecordingSession { self?.statusItem?.button?.title = recording.status }
+            }
+        }
         nc.addObserver(forName: .recordingStateChanged, object: nil, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated {
                 self?.updateGlobalEscape()
@@ -74,6 +79,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
            !center.register(id: 3, shortcut: shortcut, handler: { [weak self] in self?.showRecent() }) {
             failed.append("最近截图 \(shortcut.displayString)")
         }
+        UserDefaults.standard.set(failed.joined(separator: "、"), forKey: "shortcutConflicts")
         if !failed.isEmpty {
             NSLog("SnipGo: 快捷键注册失败（可能被占用）: \(failed.joined(separator: ", "))")
         }
@@ -132,7 +138,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
-    @objc private func stopRecording() { RecordingSession.stopCurrent() }
+    @objc private func togglePause() { RecordingSession.current?.togglePause() }
+
+    @objc private func stopRecording() {
+        if NSApp.currentEvent?.modifierFlags.contains(.option) == true { togglePause() }
+        else { RecordingSession.stopCurrent() }
+    }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         Permissions.prepareForSettingsRelaunch()
@@ -140,6 +151,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) { RecentCaptures.shared.clear() }
+
+    @objc private func restorePins() { PinManager.restoreMouse() }
 
     @objc private func showRecent() {
         guard !CaptureCoordinator.shared.isActive else { return }
@@ -183,9 +196,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             img?.isTemplate = true
             button.image = img
             button.imagePosition = .imageLeading
-            button.title = " " + RecordingSession.format(rec.elapsed)
+            button.title = rec.status
             button.font = .monospacedDigitSystemFont(ofSize: 12, weight: .medium)
             button.toolTip = HotKeyAction.record.shortcut.map { "停止录制（\($0.displayString)）" } ?? "停止录制"
+            button.toolTip = (button.toolTip ?? "") + " · ⌥ 点按暂停或继续"
             statusItem.menu = nil
             button.target = self
             button.action = #selector(stopRecording)
@@ -209,6 +223,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             stop.image = NSImage(systemSymbolName: "stop.circle.fill", accessibilityDescription: nil)
             applyShortcut(.record, to: stop)
             menu.addItem(stop)
+            let pause = menu.addItem(withTitle: RecordingSession.current?.paused == true ? "继续录制" : "暂停录制",
+                                     action: #selector(togglePause), keyEquivalent: "")
+            pause.target = self
             menu.addItem(.separator())
         }
 
@@ -234,6 +251,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let recent = menu.addItem(withTitle: "最近截图…", action: #selector(showRecent), keyEquivalent: "")
         recent.target = self
         applyShortcut(.recent, to: recent)
+        menu.addItem(withTitle: "恢复钉图鼠标操作", action: #selector(restorePins), keyEquivalent: "").target = self
         let folder = NSMenuItem(title: "打开保存目录", action: #selector(openSaveFolder), keyEquivalent: "")
         folder.target = self
         menu.addItem(folder)

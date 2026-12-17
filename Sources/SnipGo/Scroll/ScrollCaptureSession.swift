@@ -39,7 +39,6 @@ final class ScrollFrameProcessor: NSObject, SCStreamOutput, SCStreamDelegate, @u
     private var previewPending = false
     var onError: ((Error) -> Void)?
 
-    private let ciContext = CIContext(options: [.cacheIntermediates: false])
     private var stitcher: ScrollStitcher?
     private var lastPreview = Date.distantPast
     private var reachedLimit = false
@@ -56,10 +55,10 @@ final class ScrollFrameProcessor: NSObject, SCStreamOutput, SCStreamDelegate, @u
               SCFrameStatus(rawValue: raw) == .complete,
               let pb = sampleBuffer.imageBuffer else { return }
 
-        let ctx = ciContext
-        let frame = PixelBufferFrame(buffer: pb) { buf in
-            let rect = CGRect(x: 0, y: 0, width: CVPixelBufferGetWidth(buf), height: CVPixelBufferGetHeight(buf))
-            return ctx.createCGImage(CIImage(cvPixelBuffer: buf), from: rect)
+        guard CVPixelBufferGetPixelFormatType(pb) == kCVPixelFormatType_32BGRA else { return }
+        let frame = PixelBufferFrame(buffer: pb) { buffer in
+            let rect = CGRect(x: 0, y: 0, width: CVPixelBufferGetWidth(buffer), height: CVPixelBufferGetHeight(buffer))
+            return CIContext().createCGImage(CIImage(cvPixelBuffer: buffer), from: rect)
         }
         process(frame)
     }
@@ -155,8 +154,12 @@ final class ScrollCaptureSession {
         processor.onPreview = { [weak self] total, footer, image in self?.updatePreview(total: total, footer: footer, preview: image) }
         processor.onError = { [weak self] error in
             guard let self, !self.finished, !self.reachedLimit else { return }
-            CaptureCoordinator.showError("长截图中断", error)
-            self.finish(.copy)
+            let alert = NSAlert()
+            alert.messageText = "长截图中断，如何处理已截取的内容？"
+            alert.informativeText = error.localizedDescription
+            for title in ["保存", "复制", "放弃"] { alert.addButton(withTitle: title) }
+            let response = alert.runModal()
+            self.finish(response == .alertFirstButtonReturn ? .save : response == .alertSecondButtonReturn ? .copy : .cancel)
         }
         Task { @MainActor in
             do {

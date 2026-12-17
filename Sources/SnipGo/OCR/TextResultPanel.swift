@@ -64,16 +64,17 @@ final class TextPanelModel: ObservableObject {
     @Published private(set) var hint: String?
 
     @Published private(set) var isReadingTable = false
-    private let image: CGImage
+    private var image: CGImage?
     private var didReadTable = false
 
     func toggleTable() {
         viewingTable.toggle()
-        guard viewingTable, !didReadTable else { return }
+        guard viewingTable, !didReadTable, let image else { return }
         didReadTable = true
         isReadingTable = true
         Task {
             if let cells = await TextRecognizer.documentTable(image) { table = cells }
+            self.image = nil
             isReadingTable = false
         }
     }
@@ -82,7 +83,7 @@ final class TextPanelModel: ObservableObject {
     private var hintTask: Task<Void, Never>?
 
     init(image: CGImage, translate: Bool) {
-        self.image = image
+        if #available(macOS 26, *) { self.image = image }
         mode = translate ? .translate : .recognize
         target = TranslateLanguages.defaultTarget(forSource: nil)
         Task { await recognize(image) }
@@ -280,7 +281,14 @@ struct TextCardView: View {
     }
 
     private var tablePreview: some View {
-        ScrollView([.horizontal, .vertical]) {
+        var widths: [Int: CGFloat] = [:]
+        for row in model.table {
+            for (index, value) in row.enumerated() {
+                let width = (value as NSString).size(withAttributes: [.font: NSFont.systemFont(ofSize: 14)]).width
+                widths[index] = max(widths[index] ?? 64, min(260, ceil(width) + 20))
+            }
+        }
+        return ScrollView([.horizontal, .vertical]) {
             LazyVStack(alignment: .leading, spacing: 1) {
                 ForEach(model.table.indices, id: \.self) { row in
                     HStack(spacing: 1) {
@@ -288,7 +296,7 @@ struct TextCardView: View {
                             TextField("", text: $model.table[row][column])
                                 .textFieldStyle(.plain)
                                 .padding(4)
-                                .frame(width: 96, alignment: .leading)
+                                .frame(width: widths[column], alignment: .leading)
                                 .background(Color.secondary.opacity(0.09))
                                 .accessibilityLabel("第\(row + 1)行第\(column + 1)列")
                         }
@@ -482,5 +490,32 @@ private struct CopyButtonLabel: View {
                 hovering = inside
                 (inside && enabled ? NSCursor.pointingHand : NSCursor.arrow).set()
             }
+    }
+}
+
+@MainActor
+enum ImageTextWindow {
+    private static var panels: [UUID: NSPanel] = [:]
+    static func show(_ image: CGImage, translate: Bool = false) {
+        let id = UUID()
+        let card = TextResultCard(image: image, anchor: .zero, translate: translate)
+        let panel = NSPanel(contentRect: card.bounds, styleMask: [.titled, .utilityWindow, .closable],
+                            backing: .buffered, defer: false)
+        panel.title = translate ? "翻译" : "识别文字"
+        panel.isReleasedWhenClosed = false
+        panel.hidesOnDeactivate = false
+        panel.level = NSWindow.Level(rawValue: NSWindow.Level.screenSaver.rawValue - 1)
+        panel.contentView = card
+        panel.center()
+        panels[id] = panel
+        card.onClose = { [weak panel] in panel?.close() }
+        panel.delegate = TextPanelCloser.shared
+        panel.makeKeyAndOrderFront(nil)
+    }
+    private final class TextPanelCloser: NSObject, NSWindowDelegate {
+        static let shared = TextPanelCloser()
+        func windowWillClose(_ notification: Notification) {
+            panels = panels.filter { $0.value !== notification.object as? NSPanel }
+        }
     }
 }

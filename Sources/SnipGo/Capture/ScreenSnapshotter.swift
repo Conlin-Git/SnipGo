@@ -42,23 +42,29 @@ enum ScreenSnapshotter {
         return out
     }
 
-    static func captureAll() async throws -> [ScreenSnapshot] {
+    @MainActor static func captureAll() async throws -> [ScreenSnapshot] {
         let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
-        var result: [ScreenSnapshot] = []
-        for screen in NSScreen.screens {
-            guard let id = displayID(of: screen),
-                  let display = content.displays.first(where: { $0.displayID == id }) else { continue }
-            let scale = screen.backingScaleFactor
-            let cfg = SCStreamConfiguration()
-            cfg.width = Int(screen.frame.width * scale)
-            cfg.height = Int(screen.frame.height * scale)
-            cfg.showsCursor = false
-            cfg.captureResolution = .best
-            let filter = SCContentFilter(display: display, excludingWindows: [])
-            let image = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: cfg)
-            result.append(ScreenSnapshot(screen: screen, display: display, image: image))
+        let screens = NSScreen.screens
+        return try await withThrowingTaskGroup(of: (Int, ScreenSnapshot).self) { group in
+            for (index, screen) in screens.enumerated() {
+                guard let id = displayID(of: screen),
+                      let display = content.displays.first(where: { $0.displayID == id }) else { continue }
+                let scale = screen.backingScaleFactor
+                let cfg = SCStreamConfiguration()
+                cfg.width = Int(screen.frame.width * scale)
+                cfg.height = Int(screen.frame.height * scale)
+                cfg.showsCursor = false
+                cfg.captureResolution = .best
+                let filter = SCContentFilter(display: display, excludingWindows: [])
+                group.addTask {
+                    let image = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: cfg)
+                    return (index, ScreenSnapshot(screen: screen, display: display, image: image))
+                }
+            }
+            var result: [(Int, ScreenSnapshot)] = []
+            for try await item in group { result.append(item) }
+            return result.sorted { $0.0 < $1.0 }.map(\.1)
         }
-        return result
     }
 
     /// 本应用的 SCRunningApplication，用于把自己的窗口排除在采集之外

@@ -34,6 +34,8 @@ enum PinManager {
         windows.removeAll { $0 === w }
     }
 
+    static func restoreMouse() { windows.forEach { $0.ignoresMouseEvents = false } }
+
     static func closeAll() {
         for w in windows { w.orderOut(nil) }
         windows.removeAll()
@@ -72,6 +74,9 @@ final class PinWindow: NSPanel {
         hidesOnDeactivate = false
         animationBehavior = .none
         pinView.pinWindow = self
+        pinView.layer?.contents = image
+        pinView.layer?.contentsGravity = .resize
+        pinView.layer?.magnificationFilter = .nearest
         pinView.autoresizingMask = [.width, .height]
         contentView = pinView
     }
@@ -157,11 +162,17 @@ final class PinView: NSView {
     weak var pinWindow: PinWindow?
     private let zoomLabel = NSTextField(labelWithString: "")
     private var hideLabelWork: DispatchWorkItem?
-    private var isHovering = false { didSet { needsDisplay = true } }
+    private var isHovering = false { didSet { updateBorder() } }
+    private func updateBorder() {
+        layer?.borderWidth = isHovering ? 2 : 1
+        layer?.borderColor = (isHovering ? NSColor.controlAccentColor : NSColor(white: 0.5, alpha: 0.5)).cgColor
+    }
 
     override init(frame: NSRect) {
         super.init(frame: frame)
         wantsLayer = true
+        layerContentsRedrawPolicy = .never
+        updateBorder()
         zoomLabel.font = .monospacedDigitSystemFont(ofSize: 12, weight: .semibold)
         zoomLabel.textColor = .white
         zoomLabel.alignment = .center
@@ -188,16 +199,6 @@ final class PinView: NSView {
     override func mouseEntered(with event: NSEvent) { isHovering = true }
     override func mouseExited(with event: NSEvent) { isHovering = false }
 
-    override func draw(_ dirtyRect: NSRect) {
-        guard let w = pinWindow, let ctx = NSGraphicsContext.current?.cgContext else { return }
-        ctx.interpolationQuality = w.zoom >= 2 ? .none : .high
-        ctx.draw(w.image, in: bounds)
-        let border = NSBezierPath(rect: bounds.insetBy(dx: 0.5, dy: 0.5))
-        border.lineWidth = isHovering ? 2 : 1
-        (isHovering ? NSColor.controlAccentColor : NSColor(white: 0.5, alpha: 0.5)).setStroke()
-        border.stroke()
-    }
-
     func flashZoomLabel() {
         guard let w = pinWindow else { return }
         zoomLabel.stringValue = "\(Int((w.zoom * 100).rounded()))%"
@@ -215,7 +216,7 @@ final class PinView: NSView {
 
     override func mouseDown(with event: NSEvent) {
         window?.makeKey()
-        if event.clickCount == 2 {
+        if event.clickCount == 2 && !UserDefaults.standard.bool(forKey: "preventDoubleClose") {
             pinWindow?.closePin()
             return
         }
@@ -225,6 +226,10 @@ final class PinView: NSView {
     override func scrollWheel(with event: NSEvent) {
         let dy = event.scrollingDeltaY
         guard dy != 0 else { return }
+        if event.modifierFlags.contains(.command), let window {
+            window.alphaValue = min(1, max(0.15, window.alphaValue + dy * 0.02))
+            return
+        }
         let factor = exp(dy * (event.hasPreciseScrollingDeltas ? 0.01 : 0.08))
         pinWindow?.zoom(by: factor, anchor: NSEvent.mouseLocation)
     }
@@ -268,6 +273,14 @@ final class PinView: NSView {
         }
         menu.addItem(item("复制", #selector(menuCopy), "c"))
         menu.addItem(item("保存", #selector(menuSave), "s"))
+        menu.addItem(item("识别文字", #selector(menuOCR)))
+        menu.addItem(item("翻译", #selector(menuTranslate)))
+        menu.addItem(item("鼠标穿透（从菜单栏恢复）", #selector(menuPassThrough)))
+        for percent in [100, 75, 50, 25] {
+            let opacity = item("不透明度 \(percent)%", #selector(menuOpacity(_:)))
+            opacity.tag = percent
+            menu.addItem(opacity)
+        }
         menu.addItem(.separator())
         menu.addItem(item("放大", #selector(menuZoomIn), "="))
         menu.addItem(item("缩小", #selector(menuZoomOut), "-"))
@@ -278,6 +291,10 @@ final class PinView: NSView {
         return menu
     }
 
+    @objc private func menuPassThrough() { pinWindow?.ignoresMouseEvents = true }
+    @objc private func menuOpacity(_ item: NSMenuItem) { pinWindow?.alphaValue = CGFloat(item.tag) / 100 }
+    @objc private func menuOCR() { if let pinWindow { ImageTextWindow.show(pinWindow.image) } }
+    @objc private func menuTranslate() { if let pinWindow { ImageTextWindow.show(pinWindow.image, translate: true) } }
     @objc private func menuCopy() { pinWindow?.copyImage() }
     @objc private func menuSave() { pinWindow?.saveImage() }
     @objc private func menuZoomIn() { pinWindow?.zoom(by: 1.25) }

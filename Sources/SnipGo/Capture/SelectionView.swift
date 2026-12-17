@@ -60,6 +60,20 @@ final class SelectionView: NSView {
 
     private(set) var isScrolling = false
     private var mosaicImage: CGImage?
+    private var blurImage: CGImage?
+    private var cache: (revision: Int, frame: CGRect, image: CGImage)?
+    private final class Lens: NSView {
+        weak var owner: SelectionView?
+        override func hitTest(_ point: NSPoint) -> NSView? { nil }
+        override func draw(_ dirtyRect: NSRect) {
+            guard let owner, let point = owner.canvas.cursor, let ctx = NSGraphicsContext.current?.cgContext else { return }
+            owner.drawMagnifier(at: point, in: ctx)
+        }
+    }
+    private let lens = Lens(frame: .zero)
+    private lazy var sampleContext = CGContext(data: nil, width: Self.magGrid, height: Self.magGrid,
+        bitsPerComponent: 8, bytesPerRow: Self.magGrid * 4, space: CGColorSpace(name: CGColorSpace.sRGB)!,
+        bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)
 
     private enum Drag {
         case none
@@ -92,6 +106,10 @@ final class SelectionView: NSView {
         self.canvas = canvas
         super.init(frame: .zero)
         canvas.add(self)
+        lens.owner = self
+        lens.isHidden = true
+        lens.wantsLayer = true
+        addSubview(lens)
     }
 
     required init?(coder: NSCoder) { fatalError() }
@@ -111,7 +129,12 @@ final class SelectionView: NSView {
         bounds.width > 0 ? CGFloat(snapshot.image.width) / bounds.width : snapshot.screen.backingScaleFactor
     }
 
-    private func ensureMosaic() -> CGImage? {
+    private func texture(_ tool: AnnotationTool) -> CGImage? {
+        if tool == .blur {
+            if blurImage == nil { blurImage = AnnotationRenderer.makeBlur(from: snapshot.image, radius: 9 * pixelScale) }
+            return blurImage
+        }
+        guard tool == .mosaic else { return nil }
         if mosaicImage == nil {
             mosaicImage = AnnotationRenderer.makeMosaic(from: snapshot.image, blockPixels: 9 * pixelScale)
         }
@@ -119,7 +142,7 @@ final class SelectionView: NSView {
     }
 
     private func draw(_ a: Annotation, in ctx: CGContext) {
-        AnnotationRenderer.draw(a, in: ctx, mosaic: a.tool == .mosaic ? ensureMosaic() : nil, imageRect: bounds)
+        AnnotationRenderer.draw(a, in: ctx, mosaic: texture(a.tool), imageRect: bounds)
     }
 
     // MARK: - 绘制
@@ -139,7 +162,14 @@ final class SelectionView: NSView {
         if let sel = selection, !isScrolling {
             ctx.saveGState()
             ctx.clip(to: sel)
-            for a in canvas.visibleAnnotations { draw(a, in: ctx) }
+            if dirtyRect.intersects(sel) { drawCommitted(in: ctx, selection: sel) }
+            if let i = canvas.selectedIndex, annotations.indices.contains(i), canvas.movingAnnotation == nil {
+                ctx.saveGState()
+                ctx.setStrokeColor(accent.cgColor)
+                ctx.setLineDash(phase: 0, lengths: [4, 3])
+                ctx.stroke(annotations[i].hitPath.boundingBoxOfPath.insetBy(dx: -2, dy: -2))
+                ctx.restoreGState()
+            }
             if let current { draw(current, in: ctx) }
             ctx.restoreGState()
         }
@@ -167,7 +197,33 @@ final class SelectionView: NSView {
 
         if let message = canvas.message, (canvas.barOwner ?? self) === self { drawBanner(message) }
 
-        if let p = canvas.cursor { drawMagnifier(at: p, in: ctx) }
+    }
+
+    private func drawCommitted(in ctx: CGContext, selection: CGRect) {
+        let area = selection.intersection(bounds)
+        guard !annotations.isEmpty, !area.isEmpty else { cache = nil; return }
+        guard canvas.movingAnnotation == nil, canvas.editingTextIndex == nil else {
+            for a in canvas.visibleAnnotations { draw(a, in: ctx) }
+            return
+        }
+        if cache?.revision != canvas.revision || cache?.frame != area {
+            let scale = pixelScale
+            guard let bitmap = CGContext(data: nil, width: Int(ceil(area.width * scale)), height: Int(ceil(area.height * scale)),
+                bitsPerComponent: 8, bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(),
+                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else {
+                for a in annotations { draw(a, in: ctx) }
+                return
+            }
+            bitmap.scaleBy(x: scale, y: scale)
+            bitmap.translateBy(x: -area.minX, y: -area.minY)
+            for a in annotations { draw(a, in: bitmap) }
+            if let image = bitmap.makeImage() { cache = (canvas.revision, area, image) }
+        }
+        if let cache, cache.revision == canvas.revision && cache.frame == area {
+            ctx.draw(cache.image, in: area)
+        } else {
+            for a in annotations { draw(a, in: ctx) }
+        }
     }
 
     private func handleRects(_ r: CGRect) -> [CGRect] {
@@ -190,7 +246,9 @@ final class SelectionView: NSView {
     }
 
     private func drawSizeLabel(_ sel: CGRect) {
-        let text = "\(Int(sel.width.rounded())) × \(Int(sel.height.rounded())) pt"
+        let pixels = UserDefaults.standard.bool(forKey: "pixelLabels")
+        let scale = pixels ? canvas.views(intersecting: sel).map(\.pixelScale).max() ?? pixelScale : 1
+        let text = "\(Int((sel.width * scale).rounded())) × \(Int((sel.height * scale).rounded())) " + (pixels ? "px" : "pt")
         let attrs: [NSAttributedString.Key: Any] = [
             .font: NSFont.monospacedDigitSystemFont(ofSize: 12, weight: .semibold),
             .foregroundColor: mode == .record ? NSColor.white : NSColor(white: 0.1, alpha: 1),
@@ -246,9 +304,12 @@ final class SelectionView: NSView {
         return CGRect(x: x, y: y, width: w, height: h)
     }
 
-    func invalidateMagnifier(at p: CGPoint) {
-        guard let f = magnifierFrame(at: p) else { return }
-        setNeedsDisplay(f.insetBy(dx: -4, dy: -4))
+    func updateMagnifier() {
+        guard let p = canvas.cursor, let f = magnifierFrame(at: p) else { lens.isHidden = true; return }
+        lens.frame = f.insetBy(dx: -5, dy: -5)
+        lens.setBoundsOrigin(lens.frame.origin)
+        lens.isHidden = false
+        lens.needsDisplay = true
     }
 
     /// 取鼠标所在像素周围 17×17 的区域（sRGB）和中心像素颜色
@@ -261,9 +322,8 @@ final class SelectionView: NSView {
         let want = CGRect(x: px - half, y: py - half, width: n, height: n)
         let crop = want.intersection(CGRect(x: 0, y: 0, width: img.width, height: img.height))
         guard !crop.isNull, let part = img.cropping(to: crop),
-              let ctx = CGContext(data: nil, width: n, height: n, bitsPerComponent: 8, bytesPerRow: n * 4,
-                                  space: CGColorSpace(name: CGColorSpace.sRGB)!,
-                                  bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return nil }
+              let ctx = sampleContext else { return nil }
+        ctx.clear(CGRect(x: 0, y: 0, width: n, height: n))
         ctx.interpolationQuality = .none
         // 位图上下文左下角为原点；裁剪区域贴边时按偏移放置，保持中心像素位置不变
         let dx = crop.minX - want.minX, dyTop = crop.minY - want.minY
@@ -356,7 +416,7 @@ final class SelectionView: NSView {
             if canvas.hasPendingText { return }
             if tool == nil, let h = handleIndex(at: p, in: sel) {
                 Self.resizeCursor(forHandle: h).set()
-            } else if mode == .screenshot, sel.contains(p), canvas.annotationIndex(at: p) != nil {
+            } else if mode == .screenshot, tool == nil, sel.contains(p), canvas.annotationIndex(at: p) != nil {
                 NSCursor.openHand.set()
             } else if tool != nil, sel.contains(p) {
                 (tool == .text ? NSCursor.iBeam : NSCursor.crosshair).set()
@@ -383,7 +443,12 @@ final class SelectionView: NSView {
             NSMenu.popUpContextMenu(menu, with: event, for: self)
             return
         }
-        delegate?.selectionView(self, perform: .cancel)
+        if canvas.hasPendingText || tool != nil || canvas.selectedIndex != nil {
+            canvas.selectedIndex = nil
+            setTool(nil)
+        } else if !annotations.isEmpty {
+            canvas.flash("已保留标注，按 Esc 取消截图")
+        } else { delegate?.selectionView(self, perform: .cancel) }
     }
 
     @objc private func removeStep(_ sender: NSMenuItem) {
@@ -404,6 +469,7 @@ final class SelectionView: NSView {
         let p = convert(event.locationInWindow, from: nil)
         didDrag = false
 
+        canvas.selectedIndex = nil
         let finishedText = canvas.hasPendingText
         if finishedText { canvas.commitPendingText() }
 
@@ -425,7 +491,8 @@ final class SelectionView: NSView {
                 hideBars()
                 return
             }
-            if mode == .screenshot, sel.contains(p), let index = canvas.annotationIndex(at: p) {
+            if mode == .screenshot, tool == nil, sel.contains(p), let index = canvas.annotationIndex(at: p) {
+                canvas.selectedIndex = index
                 let original = annotations[index]
                 drag = .movingAnnotation(index: index, start: p, original: original, extent: original.hitPath.boundingBoxOfPath)
                 NSCursor.closedHand.set()
@@ -442,7 +509,7 @@ final class SelectionView: NSView {
                     return
                 }
                 let size = AppSettings.annotationSize
-                let width = tool == .mosaic ? AnnotationPalette.mosaicWidths[size] : AnnotationPalette.lineWidths[size]
+                let width = [.mosaic, .blur, .highlighter].contains(tool) ? AnnotationPalette.mosaicWidths[size] : AnnotationPalette.lineWidths[size]
                 current = Annotation(tool: tool, color: AnnotationPalette.color(AppSettings.annotationColorIndex),
                                      width: width, points: [p, p])
                 drag = .drawing
@@ -531,15 +598,28 @@ final class SelectionView: NSView {
         case .drawing:
             didDrag = true
             guard var c = current, let sel = selection else { return }
-            let q = CGPoint(x: min(max(p.x, sel.minX), sel.maxX), y: min(max(p.y, sel.minY), sel.maxY))
-            if c.tool == .pen || c.tool == .mosaic {
+            var q = CGPoint(x: min(max(p.x, sel.minX), sel.maxX), y: min(max(p.y, sel.minY), sel.maxY))
+            if event.modifierFlags.contains(.shift), !c.tool.brush, let start = c.points.first {
+                let dx = q.x - start.x, dy = q.y - start.y
+                if [.rect, .ellipse].contains(c.tool) {
+                    let side = min(abs(dx), abs(dy))
+                    q = CGPoint(x: start.x + copysign(side, dx), y: start.y + copysign(side, dy))
+                } else {
+                    let angle = (atan2(dy, dx) / (.pi / 4)).rounded() * (.pi / 4)
+                    let x = cos(angle), y = sin(angle)
+                    let limitX = (x > 0 ? sel.maxX - start.x : start.x - sel.minX) / max(abs(x), 0.00001)
+                    let limitY = (y > 0 ? sel.maxY - start.y : start.y - sel.minY) / max(abs(y), 0.00001)
+                    let length = min(hypot(dx, dy), limitX, limitY)
+                    q = CGPoint(x: start.x + length * x, y: start.y + length * y)
+                }
+            }
+            if c.tool.brush {
                 if let last = c.points.last, hypot(last.x - q.x, last.y - q.y) >= 1.5 { c.points.append(q) }
             } else {
                 c.points[c.points.count - 1] = q
             }
             current = c
         }
-        needsDisplay = true
     }
 
     override func mouseUp(with event: NSEvent) {
@@ -563,7 +643,7 @@ final class SelectionView: NSView {
             if let c = current, c.isMeaningful { canvas.changeAnnotations { $0.append(c) } }
             current = nil
         case .movingAnnotation(let index, let start, let original, _):
-            if !didDrag, original.tool == .text {
+            if !didDrag, original.tool == .text, !event.modifierFlags.contains(.option) {
                 drag = .none
                 beginText(at: start, editing: index)
                 return
@@ -631,6 +711,15 @@ final class SelectionView: NSView {
         if mode == .screenshot, noCmd, event.charactersIgnoringModifiers?.lowercased() == "c", copyColorUnderCursor() {
             return
         }
+        if mode == .screenshot, noCmd, !canvas.hasPendingText, !isScrolling, selection != nil, case .none = drag {
+            if event.keyCode == 51 || event.keyCode == 117 { canvas.deleteSelected(); showBars(); return }
+            let keys: [String: AnnotationTool] = ["r": .rect, "o": .ellipse, "l": .line, "a": .arrow, "p": .pen,
+                "h": .highlighter, "m": .mosaic, "b": .blur, "t": .text, "n": .step]
+            if let selected = keys[event.charactersIgnoringModifiers?.lowercased() ?? ""] {
+                setTool(tool == selected ? nil : selected)
+                return
+            }
+        }
         switch Int(event.keyCode) {
         case 53: // Esc：有结果卡片时先关闭卡片
             if textCard != nil { closeTextCard() } else { delegate?.selectionView(self, perform: .cancel) }
@@ -658,9 +747,9 @@ final class SelectionView: NSView {
     /// 按下 ⇧ 切换取色器的 HEX / RGB 显示
     override func flagsChanged(with event: NSEvent) {
         let shift = event.modifierFlags.contains(.shift)
-        if shift, !shiftDown, mode == .screenshot, let c = canvas.cursor {
+        if shift, !shiftDown, showsMagnifier {
             CaptureCanvas.colorAsHex.toggle()
-            canvas.views.forEach { $0.invalidateMagnifier(at: c) }
+            canvas.views.forEach { $0.updateMagnifier() }
         }
         shiftDown = shift
         super.flagsChanged(with: event)
@@ -689,7 +778,10 @@ final class SelectionView: NSView {
             return super.performKeyEquivalent(with: event)
         }
         switch event.charactersIgnoringModifiers?.lowercased() {
-        case "z": undo(); return true
+        case "z":
+            guard case .none = drag else { return true }
+            if event.modifierFlags.contains(.shift) { canvas.redoAnnotationChange(); showBars() } else { undo() }
+            return true
         case "c" where mode == .screenshot: delegate?.selectionView(self, perform: .copy); return true
         case "s" where mode == .screenshot: delegate?.selectionView(self, perform: .save); return true
         default: return super.performKeyEquivalent(with: event)
@@ -896,6 +988,10 @@ final class SelectionView: NSView {
             canvas.views.forEach { $0.textEditor?.input.textColor = AnnotationPalette.color(i) }
         case .size(let i):
             AppSettings.annotationSize = i
+            for view in canvas.views {
+                view.textEditor?.input.font = .systemFont(ofSize: AnnotationPalette.fontSizes[i], weight: .semibold)
+                view.textEditor?.resizeToText()
+            }
             styleBar?.refresh(showColors: tool?.usesColor ?? true)
             layoutBars()
         case .recognizeText, .translate:
@@ -911,6 +1007,7 @@ final class SelectionView: NSView {
 
     private func setTool(_ t: AnnotationTool?) {
         canvas.commitPendingText()
+        canvas.selectedIndex = nil
         tool = t
         showBars()
     }
@@ -984,6 +1081,17 @@ final class SelectionView: NSView {
         textEditor = editor
         canvas.editingTextIndex = index
         hideBars()
+        if let owner = canvas.barOwner, owner.toolbar != nil {
+            if owner.styleBar == nil {
+                let bar = StyleBarView(frame: .zero)
+                bar.onCommand = { [weak owner] in owner?.handle($0) }
+                owner.addSubview(bar)
+                owner.styleBar = bar
+            }
+            owner.styleBar?.refresh(showColors: true)
+            owner.styleBar?.isHidden = false
+            owner.layoutBars()
+        }
         addSubview(editor)
         if !window.isKeyWindow { window.makeKeyAndOrderFront(nil) }
         window.makeFirstResponder(editor.input)
@@ -998,7 +1106,7 @@ final class SelectionView: NSView {
             if let index {
                 if !result.isMeaningful {
                     canvas.changeAnnotations { $0.remove(at: index) }
-                } else if annotations[index].text != result.text || annotations[index].color != result.color {
+                } else if annotations[index].text != result.text || annotations[index].color != result.color || annotations[index].fontSize != result.fontSize {
                     canvas.changeAnnotations { $0[index] = result }
                 }
             } else if result.isMeaningful {
@@ -1049,12 +1157,12 @@ final class SelectionView: NSView {
         ctx.interpolationQuality = .high
         ctx.setShouldAntialias(true)
         for a in canvas.visibleAnnotations {
-            if a.tool == .mosaic {
+            if a.tool == .mosaic || a.tool == .blur {
                 // 马赛克底图按屏生成，逐屏裁剪绘制
                 for v in parts {
                     ctx.saveGState()
                     ctx.clip(to: v.bounds)
-                    AnnotationRenderer.draw(a, in: ctx, mosaic: v.ensureMosaic(), imageRect: v.bounds)
+                    AnnotationRenderer.draw(a, in: ctx, mosaic: v.texture(a.tool), imageRect: v.bounds)
                     ctx.restoreGState()
                 }
             } else {

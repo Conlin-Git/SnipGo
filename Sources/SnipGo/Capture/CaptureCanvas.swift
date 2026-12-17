@@ -15,10 +15,15 @@ final class CaptureCanvas {
     var hoverRect: CGRect? { didSet { if oldValue != hoverRect { redraw() } } }
     var tool: AnnotationTool? { didSet { redraw() } }
     private var undoHistory: [[Annotation]] = []
+    private var redoHistory: [[Annotation]] = []
+    var selectedIndex: Int? { didSet { if oldValue != selectedIndex { redraw() } } }
+    private(set) var revision = 0
     private var hitPaths: [CGPath]?
     private(set) var annotations: [Annotation] = [] {
         didSet {
             hitPaths = nil
+            selectedIndex = nil
+            revision &+= 1
             views.forEach { $0.closeTextCard() }
             redraw()
         }
@@ -40,6 +45,8 @@ final class CaptureCanvas {
 
     func changeAnnotations(_ change: (inout [Annotation]) -> Void) {
         undoHistory.append(annotations)
+        if undoHistory.count > 50 { undoHistory.removeFirst() }
+        redoHistory.removeAll()
         change(&annotations)
     }
 
@@ -47,10 +54,34 @@ final class CaptureCanvas {
 
     func undoAnnotationChange() {
         guard movingAnnotation == nil, editingTextIndex == nil, let previous = undoHistory.popLast() else { return }
+        redoHistory.append(annotations)
         annotations = previous
     }
 
-    var current: Annotation? { didSet { redraw() } }
+    func redoAnnotationChange() {
+        guard movingAnnotation == nil, editingTextIndex == nil, let next = redoHistory.popLast() else { return }
+        undoHistory.append(annotations)
+        annotations = next
+    }
+
+    func deleteSelected() {
+        guard let index = selectedIndex, annotations.indices.contains(index), movingAnnotation == nil, editingTextIndex == nil else { return }
+        changeAnnotations { list in
+            list.remove(at: index)
+            var number = 1
+            for i in list.indices where list[i].tool == .step {
+                list[i].number = number
+                number += 1
+            }
+        }
+    }
+
+    var current: Annotation? {
+        didSet {
+            let area = selection ?? unionRect
+            for view in views where view.bounds.intersects(area) { view.setNeedsDisplay(area) }
+        }
+    }
 
     /// 正在新建 / 调整选区（此时也显示取色放大镜）
     var isAdjusting = false { didSet { if oldValue != isAdjusting { redraw() } } }
@@ -58,10 +89,7 @@ final class CaptureCanvas {
     var cursor: CGPoint? {
         didSet {
             guard oldValue != cursor else { return }
-            for v in views {
-                if let o = oldValue { v.invalidateMagnifier(at: o) }
-                if let c = cursor { v.invalidateMagnifier(at: c) }
-            }
+            views.forEach { $0.updateMagnifier() }
         }
     }
     /// 取色器显示格式：true = HEX，false = RGB（本次运行内记住）
@@ -81,7 +109,7 @@ final class CaptureCanvas {
 
     func detachViews() { views.removeAll() }
 
-    func redraw() { views.forEach { $0.needsDisplay = true } }
+    func redraw() { views.forEach { $0.updateMagnifier(); $0.needsDisplay = true } }
 
     /// 所有屏幕的外接矩形，供选区跨屏移动和调整
     var unionRect: CGRect { views.reduce(CGRect.null) { $0.union($1.bounds) } }

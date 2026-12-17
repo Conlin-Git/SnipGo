@@ -2,7 +2,7 @@ import AVFoundation
 
 enum RecordingAudio {
     /// 播放器通常只播放第一条音轨。混合系统声音和麦克风后，原样封装已编码的视频。
-    static func mixTracks(in url: URL) async throws {
+    static func mixTracks(in url: URL, progress: @escaping @Sendable (Int) -> Void = { _ in }) async throws {
         let asset = AVURLAsset(url: url)
         let tracks = try await asset.loadTracks(withMediaType: .audio)
         guard tracks.count > 1 else { return }
@@ -27,6 +27,12 @@ enum RecordingAudio {
             throw RecordingWriter.error("无法创建混音文件。")
         }
         encoder.audioMix = mix
+        let monitor = Task {
+            for await state in encoder.states(updateInterval: 0.25) {
+                if case .exporting(let value) = state { progress(max(1, Int(value.fractionCompleted * 90))) }
+            }
+        }
+        defer { monitor.cancel() }
         try await encoder.export(to: mergedAudio, as: .m4a)
         let mux = AVMutableComposition()
         let soundAsset = AVURLAsset(url: mergedAudio)
@@ -40,6 +46,7 @@ enum RecordingAudio {
         guard let passthrough = AVAssetExportSession(asset: mux, presetName: AVAssetExportPresetPassthrough) else {
             throw RecordingWriter.error("无法封装混音后的视频。")
         }
+        progress(95)
         try await passthrough.export(to: mergedMovie, as: .mp4)
         _ = try FileManager.default.replaceItemAt(url, withItemAt: mergedMovie)
     }

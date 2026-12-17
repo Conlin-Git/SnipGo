@@ -31,10 +31,12 @@ final class CaptureCoordinator: SelectionViewDelegate {
 
         snapshotTask = Task { @MainActor in
             do {
-                let snapshots = try await ScreenSnapshotter.captureAll()
+                async let captured = ScreenSnapshotter.captureAll()
+                let windows = ScreenSnapshotter.orderedWindowRects()
+                let snapshots = try await captured
                 guard !Task.isCancelled else { return }
                 guard !snapshots.isEmpty else { throw NSError(domain: "SnipGo", code: 1, userInfo: [NSLocalizedDescriptionKey: "没有可用的显示器"]) }
-                self.present(snapshots)
+                self.present(snapshots, windows: windows)
             } catch {
                 guard !Task.isCancelled else { return }
                 self.isActive = false
@@ -43,11 +45,11 @@ final class CaptureCoordinator: SelectionViewDelegate {
         }
     }
 
-    private func present(_ snapshots: [ScreenSnapshot]) {
+    private func present(_ snapshots: [ScreenSnapshot], windows: [CGRect]) {
         let mouse = NSEvent.mouseLocation
         var keyWindow: OverlayWindow?
         // 所有屏幕共享一个画布：选区可跨屏移动，跨屏选区导出为一张图
-        let canvas = CaptureCanvas(mode: mode, windowRects: ScreenSnapshotter.orderedWindowRects())
+        let canvas = CaptureCanvas(mode: mode, windowRects: windows)
         self.canvas = canvas
         for snap in snapshots {
             let w = OverlayWindow(screen: snap.screen)

@@ -3,6 +3,25 @@ import XCTest
 @testable import SnipGo
 
 final class RecordingWriterTests: XCTestCase {
+    func testPauseExcludesWallTime() async throws {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("\(UUID()).mp4")
+        defer { try? FileManager.default.removeItem(at: url) }
+        let recorder = try RecordingWriter(url: url, width: 320, height: 160, fps: 30, color: .rec709,
+                                           pointer: nil, systemAudio: false, microphone: false) { XCTFail($0.localizedDescription) }
+        var image: CVPixelBuffer?
+        XCTAssertEqual(CVPixelBufferCreate(nil, 320, 160, kCVPixelFormatType_32BGRA, nil, &image), kCVReturnSuccess)
+        let buffer = try XCTUnwrap(image)
+        func time(_ seconds: Int64) -> CMTime { CMTime(value: seconds, timescale: 1) }
+        recorder.queue.sync { recorder.appendScreen(buffer, at: time(1)) }
+        recorder.pause(true, at: time(2))
+        recorder.queue.sync { recorder.appendScreen(buffer, at: time(4)) }
+        recorder.pause(false, at: time(6))
+        recorder.queue.sync { recorder.appendScreen(buffer, at: time(7)) }
+        try await recorder.finish(at: time(8))
+        let duration = try await AVURLAsset(url: url).load(.duration)
+        XCTAssertEqual(duration.seconds, 3, accuracy: 0.005)
+    }
+
     func testResolutionFitsLandscapeAndPortraitWithoutUpscaling() {
         let landscape = CGSize(width: 5120, height: 2880)
         let portrait = CGSize(width: 2880, height: 5120)

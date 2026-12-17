@@ -1,8 +1,27 @@
 import CoreGraphics
+import CoreVideo
 import XCTest
 @testable import SnipCore
 
 final class ScrollStitcherTests: XCTestCase {
+    func testPixelBufferStripIsIndependentAndTopDown() throws {
+        var pb: CVPixelBuffer?
+        XCTAssertEqual(CVPixelBufferCreate(nil, 32, 16, kCVPixelFormatType_32BGRA, nil, &pb), kCVReturnSuccess)
+        let buffer = try XCTUnwrap(pb)
+        CVPixelBufferLockBaseAddress(buffer, [])
+        let bytes = try XCTUnwrap(CVPixelBufferGetBaseAddress(buffer))
+        for y in 0..<16 { memset(bytes + y * CVPixelBufferGetBytesPerRow(buffer), Int32(y), 32 * 4) }
+        CVPixelBufferUnlockBaseAddress(buffer, [])
+        let frame = PixelBufferFrame(buffer: buffer) { _ in XCTFail("unexpected full frame conversion"); return nil }
+        let strip = try XCTUnwrap(frame.makeCGImage(in: CGRect(x: 3, y: 5, width: 10, height: 2)))
+        CVPixelBufferLockBaseAddress(buffer, [])
+        memset(bytes, 0, CVPixelBufferGetDataSize(buffer))
+        CVPixelBufferUnlockBaseAddress(buffer, [])
+        let data = try XCTUnwrap(strip.dataProvider?.data) as Data
+        XCTAssertEqual(data[0], 5)
+        XCTAssertEqual(data[strip.bytesPerRow], 6)
+    }
+
     let W = 400
 
     // 伪随机，保证可复现

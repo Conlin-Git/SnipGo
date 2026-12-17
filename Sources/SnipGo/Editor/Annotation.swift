@@ -3,7 +3,7 @@ import CoreImage
 import CoreText
 
 enum AnnotationTool: Int, CaseIterable {
-    case rect, ellipse, line, arrow, pen, mosaic, text, step
+    case rect, ellipse, line, arrow, pen, highlighter, mosaic, blur, text, step
 
     var symbol: String {
         switch self {
@@ -11,6 +11,8 @@ enum AnnotationTool: Int, CaseIterable {
         case .ellipse: return "circle"
         case .line: return "line.diagonal"
         case .arrow: return "arrow.up.left"
+        case .highlighter: return "highlighter"
+        case .blur: return "drop.halffull"
         case .pen: return "pencil"
         case .mosaic: return "squareshape.split.3x3"
         case .step: return "1.circle"
@@ -24,6 +26,8 @@ enum AnnotationTool: Int, CaseIterable {
         case .ellipse: return "椭圆"
         case .line: return "直线"
         case .arrow: return "箭头"
+        case .highlighter: return "荧光笔"
+        case .blur: return "高斯模糊"
         case .pen: return "画笔"
         case .mosaic: return "马赛克"
         case .step: return "步骤编号"
@@ -32,7 +36,8 @@ enum AnnotationTool: Int, CaseIterable {
     }
 
     /// 是否使用颜色
-    var usesColor: Bool { self != .mosaic }
+    var usesColor: Bool { self != .mosaic && self != .blur }
+    var brush: Bool { [.pen, .highlighter, .blur, .mosaic].contains(self) }
 }
 
 struct Annotation {
@@ -54,7 +59,7 @@ struct Annotation {
     var isMeaningful: Bool {
         switch tool {
         case .step: return !points.isEmpty
-        case .pen, .mosaic: return points.count > 1
+        case .pen, .mosaic, .blur, .highlighter: return points.count > 1
         case .text: return !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         default:
             guard let a = points.first, let b = points.last else { return false }
@@ -76,7 +81,7 @@ struct Annotation {
             return CGPath(ellipseIn: CGRect(x: a.x - radius, y: a.y - radius, width: 2 * radius, height: 2 * radius), transform: nil)
         case .rect: path = CGPath(rect: box, transform: nil)
         case .ellipse: path = CGPath(ellipseIn: box, transform: nil)
-        case .pen, .mosaic: path = AnnotationRenderer.smoothPath(points)
+        case .pen, .mosaic, .blur, .highlighter: path = AnnotationRenderer.smoothPath(points)
         case .line, .arrow:
             let line = CGMutablePath()
             line.move(to: a)
@@ -136,16 +141,17 @@ enum AnnotationRenderer {
             ctx.strokePath()
         case .arrow:
             drawArrow(from: p0, to: p1, width: a.width, in: ctx)
-        case .pen:
+        case .pen, .highlighter:
+            if a.tool == .highlighter { ctx.setAlpha(0.36) }
             ctx.addPath(smoothPath(a.points))
             ctx.strokePath()
-        case .mosaic:
+        case .mosaic, .blur:
             guard let mosaic else { return }
             ctx.addPath(smoothPath(a.points))
             ctx.setLineWidth(a.width)
             ctx.replacePathWithStrokedPath()
             ctx.clip()
-            ctx.interpolationQuality = .none
+            ctx.interpolationQuality = a.tool == .blur ? .high : .none
             ctx.draw(mosaic, in: imageRect)
         case .step:
             drawStep(a, at: p0, in: ctx)
@@ -227,16 +233,21 @@ enum AnnotationRenderer {
         ctx.fillPath()
     }
 
-    /// 生成整张截图的马赛克底图
-    static func makeMosaic(from image: CGImage, blockPixels: CGFloat) -> CGImage? {
+    private static let blurContext = CIContext(options: [.cacheIntermediates: false])
+    static func makeBlur(from image: CGImage, radius: CGFloat) -> CGImage? {
         let ci = CIImage(cgImage: image)
-        let out = ci.clampedToExtent()
-            .applyingFilter("CIPixellate", parameters: [
-                kCIInputScaleKey: blockPixels,
-                kCIInputCenterKey: CIVector(x: 0, y: 0),
-            ])
-            .cropped(to: ci.extent)
-        let ctx = CIContext(options: [.useSoftwareRenderer: false])
-        return ctx.createCGImage(out, from: ci.extent, format: .RGBA8, colorSpace: image.colorSpace ?? CGColorSpace(name: CGColorSpace.sRGB)!)
+        let result = ci.clampedToExtent().applyingGaussianBlur(sigma: Double(radius))
+        return blurContext.createCGImage(result, from: ci.extent)
+    }
+
+    static func makeMosaic(from image: CGImage, blockPixels: CGFloat) -> CGImage? {
+        let w = max(1, Int(ceil(CGFloat(image.width) / max(1, blockPixels))))
+        let h = max(1, Int(ceil(CGFloat(image.height) / max(1, blockPixels))))
+        guard let ctx = CGContext(data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: 0,
+                                  space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)
+        else { return nil }
+        ctx.interpolationQuality = .high
+        ctx.draw(image, in: CGRect(x: 0, y: 0, width: w, height: h))
+        return ctx.makeImage()
     }
 }

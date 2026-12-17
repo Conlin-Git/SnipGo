@@ -10,6 +10,22 @@ private final class TextTestWindow: NSWindow {
 
 final class AnnotationTextTests: XCTestCase {
     @MainActor
+    func testHistoryAndPrefix() async {
+        let canvas = CaptureCanvas(mode: .screenshot, windowRects: [])
+        let step = Annotation(tool: .step, color: .red, width: 3, points: [.zero], number: 1)
+        for _ in 0..<52 { canvas.changeAnnotations { $0.append(step) } }
+        for _ in 0..<52 { canvas.undoAnnotationChange() }
+        XCTAssertEqual(canvas.annotations.count, 2)
+        canvas.redoAnnotationChange()
+        XCTAssertEqual(canvas.annotations.count, 3)
+        canvas.selectedIndex = 1
+        canvas.deleteSelected()
+        canvas.redoAnnotationChange()
+        XCTAssertEqual(canvas.annotations.map(\.number), [1, 2])
+        XCTAssertEqual(AppSettings.safePrefix("../A/:B"), "AB")
+    }
+
+    @MainActor
     func testMultilineEditingAndDragging() async throws {
         _ = NSApplication.shared
         let content = try await SCShareableContent.currentProcess

@@ -3,6 +3,7 @@ import AVFoundation
 import ScreenCaptureKit
 
 extension Notification.Name {
+    static let recordingTick = Notification.Name("SnipGo.recordingTick")
     static let recordingStateChanged = Notification.Name("SnipGo.recordingStateChanged")
 }
 
@@ -14,7 +15,27 @@ final class RecordingSession: NSObject, SCStreamDelegate {
 
     private let snapshot: ScreenSnapshot
     private let rect: CGRect          // 屏幕本地坐标
-    private let outputURL: URL
+    private var outputURL: URL?
+    private var monitors = [Any]()
+    private var pauseDate: Date?
+    private var excluded: TimeInterval = 0
+    private var countdown = 0
+    private var progress = 0
+    var paused: Bool { pauseDate != nil }
+    var status: String {
+        if isSaving { return progress == 0 ? "正在保存录屏…" : "正在混音 \(progress)%" }
+        if countdown > 0 { return " \(countdown)…" }
+        return (paused ? " 已暂停 " : " ") + Self.format(elapsed)
+    }
+    func togglePause() {
+        guard startDate != nil, !stopping else { return }
+        if let pauseDate {
+            excluded += Date().timeIntervalSince(pauseDate)
+            self.pauseDate = nil
+        } else { pauseDate = Date() }
+        recorder?.pause(paused, at: CMClockGetTime(CMClockGetHostTimeClock()))
+        tick()
+    }
     private var boundaries: [RecordingBoundary] = []
     private var stream: SCStream?
     private let rawURL: URL
@@ -57,12 +78,13 @@ final class RecordingSession: NSObject, SCStreamDelegate {
     private init(snapshot: ScreenSnapshot, rect: CGRect) {
         self.snapshot = snapshot
         self.rect = rect
-        self.outputURL = ImageOutput.uniqueURL(ext: "mp4")
-        self.rawURL = outputURL.deletingLastPathComponent().appendingPathComponent(".snipgo-\(UUID().uuidString).mp4")
+        let directory = AppSettings.saveDirectory
+        try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        self.rawURL = directory.appendingPathComponent(".snipgo-\(UUID().uuidString).mp4")
         super.init()
     }
 
-    var elapsed: TimeInterval { startDate.map { Date().timeIntervalSince($0) } ?? 0 }
+    var elapsed: TimeInterval { startDate.map { (pauseDate ?? Date()).timeIntervalSince($0) - excluded } ?? 0 }
 
     static func format(_ t: TimeInterval) -> String {
         let s = Int(t)
@@ -78,10 +100,31 @@ final class RecordingSession: NSObject, SCStreamDelegate {
         guard !stopping else { complete(saved: false); return }
         var useMic = AppSettings.recordMicrophone
         if useMic, !(await Permissions.ensureMicrophone()) {
+            let alert = NSAlert()
+            alert.messageText = "无法使用麦克风"
+            alert.informativeText = "请在系统设置中允许 SnipGo 访问麦克风，或继续录制且不使用麦克风。"
+            alert.addButton(withTitle: "不使用麦克风继续")
+            alert.addButton(withTitle: "前往系统设置")
+            alert.addButton(withTitle: "取消")
+            let choice = alert.runModal()
+            if choice == .alertSecondButtonReturn {
+                NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone")!)
+            }
+            guard choice == .alertFirstButtonReturn else { complete(saved: false); return }
             useMic = false
         }
 
         guard !stopping else { complete(saved: false); return }
+        if UserDefaults.standard.bool(forKey: "recordCountdown") {
+            for seconds in [3, 2, 1] {
+                guard !stopping else { complete(saved: false); return }
+                countdown = seconds
+                tick()
+                try await Task.sleep(for: .seconds(1))
+            }
+            countdown = 0
+            guard !stopping else { complete(saved: false); return }
+        }
         let screens = NSScreen.screens
         guard screens.contains(where: { ScreenSnapshotter.displayID(of: $0) == snapshot.display.displayID }) else {
             throw NSError(domain: "SnipGo", code: 4, userInfo: [NSLocalizedDescriptionKey: "录制屏幕已断开，请重新选择屏幕。"])
@@ -102,12 +145,12 @@ final class RecordingSession: NSObject, SCStreamDelegate {
         var pointer: RecordingPointer?
         if AppSettings.recordShowClicks {
             let region = rect.offsetBy(dx: snapshot.screen.frame.minX, dy: snapshot.screen.frame.minY)
-            pointer = RecordingPointer(region: region, showsHand: AppSettings.recordShowCursor)
+            pointer = RecordingPointer(region: region)
         }
         let color: RecordingColor = snapshot.screen.colorSpace?.cgColorSpace?.isWideGamutRGB == true ? .displayP3 : .rec709
         cfg.colorSpaceName = color.name
         cfg.pixelFormat = kCVPixelFormatType_32BGRA
-        cfg.showsCursor = pointer == nil && AppSettings.recordShowCursor
+        cfg.showsCursor = AppSettings.recordShowCursor
         cfg.showMouseClicks = false
         cfg.queueDepth = 6
         cfg.captureResolution = .best
@@ -132,14 +175,32 @@ final class RecordingSession: NSObject, SCStreamDelegate {
         guard Self.current === self else { try? await s.stopCapture(); return }
         startDate = Date()
         if stopping { finishRecording(); return }
-        timer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in
+        if pointer != nil {
+            let mask: NSEvent.EventTypeMask = [.leftMouseDown, .leftMouseUp, .rightMouseDown, .rightMouseUp,
+                .otherMouseDown, .otherMouseUp, .leftMouseDragged, .rightMouseDragged, .otherMouseDragged]
+            let handle: (NSEvent) -> Void = { [weak recorder] event in
+                let up = [NSEvent.EventType.leftMouseUp, .rightMouseUp, .otherMouseUp].contains(event.type)
+                recorder?.click(at: NSEvent.mouseLocation, released: up)
+            }
+            if let global = NSEvent.addGlobalMonitorForEvents(matching: mask, handler: handle) { monitors.append(global) }
+            if let local = NSEvent.addLocalMonitorForEvents(matching: mask, handler: { handle($0); return $0 }) { monitors.append(local) }
+        }
+        NotificationCenter.default.addObserver(self, selector: #selector(screenChanged),
+            name: NSApplication.didChangeScreenParametersNotification, object: nil)
+        timer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated { self?.tick() }
         }
         tick()
     }
 
+    @objc private func screenChanged() {
+        if !NSScreen.screens.contains(where: { ScreenSnapshotter.displayID(of: $0) == snapshot.display.displayID }) {
+            requestStop(error: RecordingWriter.error("录制的显示器已断开。"))
+        }
+    }
+
     private func tick() {
-        NotificationCenter.default.post(name: .recordingStateChanged, object: nil)
+        NotificationCenter.default.post(name: .recordingTick, object: self)
     }
 
     func stop() { requestStop(error: nil) }
@@ -157,7 +218,10 @@ final class RecordingSession: NSObject, SCStreamDelegate {
     private func finishRecording() {
         guard !isSaving, let stream, let recorder else { return }
         isSaving = true
-        tick()
+        monitors.forEach(NSEvent.removeMonitor)
+        monitors.removeAll()
+        NotificationCenter.default.removeObserver(self)
+        NotificationCenter.default.post(name: .recordingStateChanged, object: nil)
         let end = stopTime ?? CMClockGetTime(CMClockGetHostTimeClock())
         Task {
             if !streamEnded {
@@ -174,10 +238,23 @@ final class RecordingSession: NSObject, SCStreamDelegate {
             }
             var mixError: Error?
             if mixAudio {
-                do { try await RecordingAudio.mixTracks(in: rawURL) } catch { mixError = error }
+                do { try await RecordingAudio.mixTracks(in: rawURL) { [self] value in
+                    Task { @MainActor in
+                        guard Self.current === self else { return }
+                        self.progress = value
+                        self.tick()
+                    }
+                } } catch { mixError = error }
             }
             do {
-                try FileManager.default.moveItem(at: rawURL, to: outputURL)
+                while true {
+                    let target = ImageOutput.uniqueURL(ext: "mp4")
+                    do {
+                        try FileManager.default.moveItem(at: rawURL, to: target)
+                        outputURL = target
+                        break
+                    } catch let error as CocoaError where error.code == .fileWriteFileExists { continue }
+                }
                 complete(saved: true)
                 if let error = mixError { CaptureCoordinator.showError("混音失败，已保存独立音轨", error) }
                 else if let error = stopError { CaptureCoordinator.showError("录制中断，已保存收到的画面", error) }
@@ -214,7 +291,7 @@ final class RecordingSession: NSObject, SCStreamDelegate {
         recorder = nil
         Self.current = nil
         NotificationCenter.default.post(name: .recordingStateChanged, object: nil)
-        if saved {
+        if saved, let outputURL {
             ImageOutput.playCaptureSound()
             NSWorkspace.shared.activateFileViewerSelecting([outputURL])
         }

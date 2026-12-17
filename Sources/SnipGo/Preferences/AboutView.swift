@@ -95,6 +95,7 @@ struct AboutView: View {
                 ProgressView().controlSize(.small)
                 Text("正在检查更新…").foregroundStyle(.secondary)
             case .downloading(let p):
+                Button("取消") { updater.cancelDownload() }
                 ProgressView(value: p).frame(width: 140)
                 Text("正在下载 \(Int(p * 100))%").foregroundStyle(.secondary).monospacedDigit()
             case .installing:
