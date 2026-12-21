@@ -58,9 +58,12 @@ public final class ScrollStitcher: @unchecked Sendable {
     /// 行“有内容”阈值：相邻采样点亮度差均值
     private let detailThreshold: Float = 1.2
 
-    public init(maxHeight: Int = 50_000, pixelBudget: Int = 128 * 1_024 * 1_024) {
+    public init(maxHeight: Int = 50_000, pixelBudget: Int? = nil) {
         self.maxHeight = max(1, maxHeight)
-        self.pixelBudget = max(1, pixelBudget)
+        // 4K/5K 选区仅首帧和合成画布就可能占满原来的 128 MiB。
+        // 默认按物理内存的 1/32 估算，最多使用 512 MiB，显式预算仍为硬上限。
+        let automaticBudget = min(512 * 1_024 * 1_024, Int(ProcessInfo.processInfo.physicalMemory / 32))
+        self.pixelBudget = max(1, pixelBudget ?? automaticBudget)
     }
 
     /// 当前拼接结果的总高度（像素）。
@@ -111,7 +114,9 @@ public final class ScrollStitcher: @unchecked Sendable {
             top = candidate.0
             bottom = candidate.1
         }
-        guard let dy = findOffset(prev, feats, top: top, bottom: bottom) else {
+        let offset = findOffset(prev, feats, top: top, bottom: bottom)
+            ?? contentOffset(prev, feats, top: top, bottom: bottom)
+        guard let dy = offset else {
             rejected += 1
             return .rejected
         }
@@ -324,6 +329,64 @@ public final class ScrollStitcher: @unchecked Sendable {
         }
         if ambiguous.first == 0 { return 0 }
         return nil
+    }
+
+    /// 选区内含固定侧栏、悬浮控件或滚动条时，整行不一定能对齐。
+    /// 只用在原位置发生变化、且上下有亮度细节的列块独立核对位移。
+    private func contentOffset(_ prev: Features, _ cur: Features, top: Int, bottom: Int) -> Int? {
+        let blocks = Features.blocks
+        let end = cur.rows - bottom
+        let band = end - top
+        guard band >= 24 else { return nil }
+        let a = prev.values, b = cur.values
+        let radius = 2 * blocks
+        var changed = [Int]()
+        for y in (top + 2)..<(end - 2) {
+            // 略去最外侧列块，避免滚动条本身提供位移。
+            for x in 1..<(blocks - 1) {
+                let i = y * blocks + x
+                guard abs(b[i] - a[i]) >= 4,
+                      max(abs(b[i] - b[i - radius]), abs(b[i] - b[i + radius])) >= 4 else { continue }
+                changed.append(i)
+            }
+        }
+        guard changed.count >= 12 else { return nil }
+        // 分段取样限制大选区的搜索成本。段内错开位置，避免等距采样总落在同一列。
+        let count = min(192, changed.count)
+        let probes = (0..<count).map { k in
+            let start = k * changed.count / count
+            let end = (k + 1) * changed.count / count
+            return changed[start + k % (end - start)]
+        }
+        // 反向也参与比较，防止回滚时拼上重复内容。
+        let maxShift = band - max(8, band / 8)
+        var bestShift = 0, bestCount = 0
+        for dy in -maxShift...maxShift where dy != 0 {
+            let lo = (top + 2 + max(0, -dy)) * blocks
+            let hi = (end - 2 - max(0, dy)) * blocks
+            var available = 0, matches = 0, columns: UInt32 = 0
+            var first = end, last = top
+            for i in probes {
+                if i < lo { continue }
+                if i >= hi { break }
+                available += 1
+                let j = i + dy * blocks
+                guard abs(b[i] - a[j]) <= 2,
+                      abs(b[i - radius] - a[j - radius]) <= 2,
+                      abs(b[i + radius] - a[j + radius]) <= 2 else { continue }
+                matches += 1
+                columns |= 1 << (i % blocks)
+                first = min(first, i / blocks)
+                last = i / blocks
+            }
+            // 至少六成样本同向移动，且分布在多列、跨越重叠画面的 1/5。
+            // 按整帧计算跨度，避免局部动画两端的静止背景被误当成吸顶和吸底栏。
+            guard matches > bestCount, matches >= 12, matches * 5 >= available * 3,
+                  columns.nonzeroBitCount >= 3, last - first >= (cur.rows - abs(dy)) / 5 else { continue }
+            bestShift = dy
+            bestCount = matches
+        }
+        return bestShift > 0 ? bestShift : nil
     }
 }
 
