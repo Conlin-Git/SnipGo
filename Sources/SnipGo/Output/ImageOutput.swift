@@ -1,5 +1,6 @@
 import AppKit
 import ImageIO
+import SnipCore
 import UniformTypeIdentifiers
 
 /// 供剪贴板、另存和拖出共享的原尺寸 PNG。由历史记录和在途操作管理生命周期。
@@ -29,9 +30,19 @@ final class CaptureFile: Sendable {
         return CaptureFile(url: url, byteCount: bytes, width: width, height: height, preview: preview)
     }
 
+    /// 未标注的底图和标注记录，与图片放在一起、同名区分；没有标注过的截图没有这两个文件
+    var editBase: URL { sidecar("png") }
+    var editRecord: URL { sidecar("json") }
+    /// 图中的文字，供历史搜索
+    var textIndex: URL { sidecar("txt") }
+    private func sidecar(_ type: String) -> URL {
+        let id = url.deletingPathExtension().lastPathComponent.replacingOccurrences(of: ImageOutput.storePrefix, with: "")
+        return url.deletingLastPathComponent().appendingPathComponent("\(ImageOutput.editPrefix)\(id).\(type)")
+    }
+
     deinit {
         ImageOutput.encoded.removeObject(forKey: url as NSURL)
-        try? FileManager.default.removeItem(at: url)
+        for file in [url, editBase, editRecord, textIndex] { try? FileManager.default.removeItem(at: file) }
     }
 }
 
@@ -40,6 +51,7 @@ enum ImageOutput {
     private static let queue = DispatchQueue(label: "snipgo.image-output", qos: .userInitiated)
     private static let pngType = UTType.png.identifier as CFString
     private static let jpegType = UTType.jpeg.identifier as CFString
+    private static let heicType = UTType.heic.identifier as CFString
 
     private static let sound = NSSound(contentsOfFile: soundPath, byReference: true) ?? NSSound(named: "Pop")
     private static let stamp: DateFormatter = {
@@ -56,7 +68,7 @@ enum ImageOutput {
     }()
     /// 最近截图的存放目录。应用启动时改到「应用支持」下，退出后仍保留。
     static var storeDirectory = FileManager.default.temporaryDirectory
-    private static let storePrefix = "SnipGo-"
+    static let storePrefix = "SnipGo-", editPrefix = "SnipGoEdit-"
 
     static func useApplicationSupport() {
         guard let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first else { return }
@@ -82,9 +94,53 @@ enum ImageOutput {
                 if kept.count < limit, let file = CaptureFile.load(url) { kept.append((file, time)) }
                 else { try? files.removeItem(at: url) }
             }
+            // 清掉没有对应截图的编辑记录
+            let used = Set(kept.flatMap { [$0.file.editBase, $0.file.editRecord, $0.file.textIndex].map(\.lastPathComponent) })
+            for url in try files.contentsOfDirectory(at: directory, includingPropertiesForKeys: [.creationDateKey])
+            where url.lastPathComponent.hasPrefix(editPrefix) && !used.contains(url.lastPathComponent) {
+                if let time = try? url.resourceValues(forKeys: [.creationDateKey]).creationDate, time < date { try? files.removeItem(at: url) }
+            }
             return kept
         }
         return result ?? []
+    }
+
+    /// 存下底图和标注，供「继续编辑」使用。记录最后写，存在就说明底图完整。
+    static func attach(_ edit: EditSource, to file: CaptureFile) async {
+        do {
+            try await run {
+                try write(edit.base, pointSize: edit.record.size, format: .png, to: file.editBase)
+                try JSONEncoder().encode(edit.record).write(to: file.editRecord, options: .atomic)
+            }
+        } catch { NSLog("SnipGo: 无法保存编辑记录：%@", error.localizedDescription) }
+    }
+
+    /// 识别图中文字并存下来；已经识别过的直接读取
+    static func indexText(of file: CaptureFile) async -> String {
+        if let saved = try? String(contentsOf: file.textIndex, encoding: .utf8) { return saved }
+        guard let source = CGImageSourceCreateWithURL(file.url as CFURL, nil), let image = CGImageSourceCreateImageAtIndex(source, 0, nil),
+              let fragments = try? await TextRecognizer.recognize(image) else { return "" }
+        let text = TextLayout.compose(fragments)
+        try? text.write(to: file.textIndex, atomically: true, encoding: .utf8)
+        return text
+    }
+
+    /// 读回可以继续编辑的底图和标注；没有记录时直接编辑成图
+    static func editable(_ file: CaptureFile) async -> EditSource? {
+        try? await run {
+            func image(_ url: URL) throws -> (CGImage, CGSize) {
+                guard let source = CGImageSourceCreateWithURL(url as CFURL, nil),
+                      let image = CGImageSourceCreateImageAtIndex(source, 0, [kCGImageSourceShouldCacheImmediately: true] as CFDictionary)
+                else { throw CocoaError(.fileReadCorruptFile) }
+                let info = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any]
+                let dpi = (info?[kCGImagePropertyDPIWidth] as? Double).flatMap { $0 > 0 ? $0 : nil } ?? 72
+                return (image, CGSize(width: Double(image.width) * 72 / dpi, height: Double(image.height) * 72 / dpi))
+            }
+            if let data = try? Data(contentsOf: file.editRecord), let record = try? JSONDecoder().decode(EditRecord.self, from: data),
+               let base = try? image(file.editBase) { return EditSource(base: base.0, record: record) }
+            let (flat, size) = try image(file.url)
+            return EditSource(base: flat, record: EditRecord(size: size, annotations: [], backdrop: nil))
+        }
     }
 
     static func playCaptureSound() {
@@ -95,7 +151,7 @@ enum ImageOutput {
 
     /// 生成不重名的录屏文件 URL。
     static func uniqueURL(ext: String) -> URL {
-        let directory = AppSettings.saveDirectory
+        let directory = AppSettings.outputDirectory
         try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         return uniqueURL(ext: ext, directory: directory, prefix: AppSettings.filePrefix)
     }
@@ -119,7 +175,7 @@ enum ImageOutput {
                 let preview = try makePreview(image)
                 let bytes = NSMutableData()
                 guard let destination = CGImageDestinationCreateWithData(bytes, pngType, 1, nil) else { throw CocoaError(.fileWriteUnknown) }
-                try encode(image, pointSize: pointSize, jpg: false, destination: destination)
+                try encode(image, pointSize: pointSize, format: .png, destination: destination)
                 try bytes.write(to: url, options: .withoutOverwriting)
                 encoded.setObject(bytes, forKey: url as NSURL, cost: bytes.length)
                 return CaptureFile(url: url, byteCount: bytes.length, width: image.width, height: image.height, preview: preview)
@@ -132,21 +188,21 @@ enum ImageOutput {
 
     /// 先写同目录临时文件，完成后才公布最终文件名。
     static func save(_ image: CGImage, pointSize: NSSize, prepared: CaptureFile?,
-                     directory: URL = AppSettings.saveDirectory,
-                     jpg: Bool = AppSettings.imageFormat == "jpg") async throws -> URL {
+                     directory: URL = AppSettings.outputDirectory,
+                     format: ImageFormat = AppSettings.imageFormat) async throws -> URL {
         let prefix = AppSettings.filePrefix
         return try await run {
             let files = FileManager.default
             try files.createDirectory(at: directory, withIntermediateDirectories: true)
             let staging = directory.appendingPathComponent(".SnipGo-\(UUID().uuidString).tmp")
             defer { try? files.removeItem(at: staging) }
-            if !jpg, let prepared {
+            if format == .png, let prepared {
                 try files.copyItem(at: prepared.url, to: staging)
             } else {
-                try write(image, pointSize: pointSize, jpg: jpg, to: staging)
+                try write(image, pointSize: pointSize, format: format, to: staging)
             }
             while true {
-                let target = uniqueURL(ext: jpg ? "jpg" : "png", directory: directory, prefix: prefix)
+                let target = uniqueURL(ext: format.rawValue, directory: directory, prefix: prefix)
                 do {
                     try files.moveItem(at: staging, to: target)
                     return target
@@ -177,7 +233,7 @@ enum ImageOutput {
             let bytes = NSMutableData()
             guard let destination = CGImageDestinationCreateWithData(bytes, pngType, 1, nil)
             else { throw CocoaError(.fileWriteUnknown) }
-            try encode(image, pointSize: pointSize, jpg: false, destination: destination)
+            try encode(image, pointSize: pointSize, format: .png, destination: destination)
             return bytes as Data
         }
         try writeToPasteboard(data, to: .general)
@@ -199,13 +255,13 @@ enum ImageOutput {
         }
     }
 
-    private static func write(_ image: CGImage, pointSize: NSSize, jpg: Bool, to url: URL) throws {
-        guard let destination = CGImageDestinationCreateWithURL(url as CFURL, jpg ? jpegType : pngType, 1, nil)
+    private static func write(_ image: CGImage, pointSize: NSSize, format: ImageFormat, to url: URL) throws {
+        guard let destination = CGImageDestinationCreateWithURL(url as CFURL, [.png: pngType, .jpg: jpegType, .heic: heicType][format]!, 1, nil)
         else { throw CocoaError(.fileWriteUnknown, userInfo: [NSURLErrorKey: url]) }
-        try encode(image, pointSize: pointSize, jpg: jpg, destination: destination)
+        try encode(image, pointSize: pointSize, format: format, destination: destination)
     }
 
-    private static func encode(_ image: CGImage, pointSize: NSSize, jpg: Bool,
+    private static func encode(_ image: CGImage, pointSize: NSSize, format: ImageFormat,
                                destination: CGImageDestination) throws {
         var properties: [CFString: Any] = [:]
         if pointSize.width > 0, pointSize.height > 0 {
@@ -213,8 +269,8 @@ enum ImageOutput {
             properties[kCGImagePropertyDPIHeight] = 72 * CGFloat(image.height) / pointSize.height
         }
         var output = image
-        if jpg {
-            properties[kCGImageDestinationLossyCompressionQuality] = 0.92
+        if format != .png { properties[kCGImageDestinationLossyCompressionQuality] = 0.92 }
+        if format == .jpg {
             guard let opaque = flattened(image) else { throw CocoaError(.fileWriteUnknown) }
             output = opaque
         }

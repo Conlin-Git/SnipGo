@@ -16,8 +16,15 @@ struct PreferencesView: View {
     @AppStorage("pixelLabels") private var pixels = false
     @AppStorage("recordCountdown") private var countdown = false
     @AppStorage(SettingsKey.saveOnCopy) private var saveOnCopy = false
+    @AppStorage(SettingsKey.saveAt1x) private var saveAt1x = false
+    @AppStorage(SettingsKey.recognizeCopies) private var recognizeCopies = false
+    @AppStorage(SettingsKey.dateFolders) private var dateFolders = DateFolders.none
     @AppStorage(SettingsKey.keepRecent) private var keepRecent = true
     @AppStorage(SettingsKey.windowStyle) private var windowStyle = WindowStyle.shadow
+    @AppStorage(SettingsKey.recordFormat) private var recordFormat = "mp4"
+    @AppStorage(SettingsKey.recordShowKeys) private var recordShowKeys = false
+    @AppStorage(SettingsKey.recordCamera) private var recordCamera = false
+    @AppStorage(SettingsKey.recordOpensEditor) private var recordOpensEditor = true
     @AppStorage(SettingsKey.filePrefix) private var filePrefix = "SnipGo_"
     @AppStorage(SettingsKey.saveDirectory) private var saveDirectory = AppSettings.defaultSaveDirectory
     @State private var launchAtLogin = SMAppService.mainApp.status == .enabled
@@ -27,7 +34,7 @@ struct PreferencesView: View {
         let f = DateFormatter()
         f.locale = Locale(identifier: "en_US_POSIX")
         f.dateFormat = "yyyy-MM-dd_HH-mm-ss"
-        return "\(filePrefix)\(f.string(from: Date())).\(imageFormat)"
+        return "\(filePrefix.replacingOccurrences(of: "{app}", with: "Safari"))\(f.string(from: Date())).\(imageFormat)"
     }
 
     var body: some View {
@@ -48,9 +55,11 @@ struct PreferencesView: View {
                 VStack(alignment: .leading, spacing: 5) {
                     Toggle("截图完成时播放提示音", isOn: $playSound)
                     Toggle("复制的同时保存到文件", isOn: $saveOnCopy)
+                    Toggle("复制和保存时缩小到 1 倍（文件更小，Retina 屏上略模糊）", isOn: $saveAt1x)
+                    Toggle("「截图识字」识别后直接复制，不打开卡片", isOn: $recognizeCopies)
                     Toggle("选区尺寸显示物理像素", isOn: $pixels)
                     Toggle("禁用双击关闭钉图", isOn: $protectPins)
-                    Stepper("最近截图最多保留 \(recentLimit) 张", value: $recentLimit, in: 1...20)
+                    Stepper("最近截图最多保留 \(recentLimit) 张", value: $recentLimit, in: 1...RecentCaptureHistory.maximum)
                     Toggle("退出后保留最近截图", isOn: $keepRecent)
                     Picker("单击窗口截图", selection: $windowStyle) {
                         ForEach(WindowStyle.allCases, id: \.self) { Text($0.title).tag($0) }
@@ -64,6 +73,7 @@ struct PreferencesView: View {
                 Picker("", selection: $imageFormat) {
                     Text("jpg").tag("jpg")
                     Text("png").tag("png")
+                    Text("heic").tag("heic")
                 }
                 .labelsHidden()
                 .pickerStyle(.radioGroup)
@@ -76,7 +86,17 @@ struct PreferencesView: View {
                     Toggle("录制麦克风", isOn: $recordMicrophone)
                     Toggle("显示鼠标指针", isOn: $recordShowCursor)
                     Toggle("点击时显示描边圆环", isOn: $recordShowClicks)
+                    Toggle("显示快捷键按键（需要辅助功能权限）", isOn: $recordShowKeys)
+                        .onChange(of: recordShowKeys) { _, on in if on { KeystrokeOverlay.requestAccess() } }
+                    Toggle("显示摄像头画面", isOn: $recordCamera)
                     Toggle("录制前倒计时 3 秒", isOn: $countdown)
+                    Toggle("录完打开剪辑窗口", isOn: $recordOpensEditor)
+                    Picker("录制格式", selection: $recordFormat) {
+                        Text("MP4 视频").tag("mp4")
+                        Text("GIF 动图").tag("gif")
+                    }
+                    .fixedSize()
+                    .help("GIF 没有声音，宽度最多 960 像素")
                     Picker("输出分辨率", selection: $recordResolution) {
                         ForEach(RecordingResolution.allCases, id: \.self) { resolution in
                             Text(resolution.title).tag(resolution)
@@ -110,7 +130,7 @@ struct PreferencesView: View {
                         .onChange(of: filePrefix) { _, value in filePrefix = AppSettings.safePrefix(value) }
                         .textFieldStyle(.roundedBorder)
                         .frame(width: 220)
-                    Text("预览：\(previewName)").font(.callout).foregroundStyle(.secondary)
+                    Text("预览：\(previewName)\n{app} 会换成截图时最前面的应用名").font(.callout).foregroundStyle(.secondary)
                 }
             }
 
@@ -127,6 +147,10 @@ struct PreferencesView: View {
                         }
                     }
                     .controlSize(.large)
+                    Picker("按日期建子文件夹", selection: $dateFolders) {
+                        ForEach(DateFolders.allCases, id: \.self) { Text($0.title).tag($0) }
+                    }
+                    .fixedSize()
                 }
             }
         }

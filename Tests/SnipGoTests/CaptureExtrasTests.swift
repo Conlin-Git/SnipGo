@@ -130,20 +130,20 @@ final class CaptureExtrasTests: XCTestCase {
     func testClipboardContentPrefersImageThenText() throws {
         let pasteboard = NSPasteboard.withUniqueName()
         defer { pasteboard.releaseGlobally() }
-        XCTAssertNil(ClipboardPin.content(of: pasteboard))
+        XCTAssertNil(ClipboardPin.contents(of: pasteboard).first)
 
         pasteboard.clearContents()
         pasteboard.setString("  \n", forType: .string)
-        XCTAssertNil(ClipboardPin.content(of: pasteboard))
+        XCTAssertNil(ClipboardPin.contents(of: pasteboard).first)
 
         pasteboard.clearContents()
         pasteboard.setString("第一行\n第二行", forType: .string)
-        let note = try XCTUnwrap(ClipboardPin.content(of: pasteboard))
+        let note = try XCTUnwrap(ClipboardPin.contents(of: pasteboard).first)
         XCTAssertEqual(CGFloat(note.image.width), ceil(note.size.width * 2))
         XCTAssertGreaterThan(note.size.height, 50)
         pasteboard.clearContents()
         pasteboard.setString(String(repeating: "很长的文字 ", count: 3000), forType: .string)
-        let long = try XCTUnwrap(ClipboardPin.content(of: pasteboard))
+        let long = try XCTUnwrap(ClipboardPin.contents(of: pasteboard).first)
         XCTAssertLessThanOrEqual(long.size.width, 488)
 
         // 2 倍图按 pt 尺寸显示，保留全部像素
@@ -152,7 +152,7 @@ final class CaptureExtrasTests: XCTestCase {
         let png = try XCTUnwrap(rep.representation(using: .png, properties: [:]))
         pasteboard.clearContents()
         pasteboard.setData(png, forType: .png)
-        let image = try XCTUnwrap(ClipboardPin.content(of: pasteboard))
+        let image = try XCTUnwrap(ClipboardPin.contents(of: pasteboard).first)
         XCTAssertEqual(image.image.width, 64)
         XCTAssertEqual(image.size.width, 32, accuracy: 0.1)
 
@@ -165,10 +165,10 @@ final class CaptureExtrasTests: XCTestCase {
         try Data("hi".utf8).write(to: document)
         pasteboard.clearContents()
         pasteboard.writeObjects([picture as NSURL])
-        XCTAssertEqual(try XCTUnwrap(ClipboardPin.content(of: pasteboard)).image.width, 64)
+        XCTAssertEqual(try XCTUnwrap(ClipboardPin.contents(of: pasteboard).first).image.width, 64)
         pasteboard.clearContents()
         pasteboard.writeObjects([document as NSURL])
-        XCTAssertNil(ClipboardPin.content(of: pasteboard))
+        XCTAssertNil(ClipboardPin.contents(of: pasteboard).first)
     }
 
     // MARK: 工具

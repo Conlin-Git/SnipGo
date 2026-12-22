@@ -157,8 +157,7 @@ final class ShortcutRecorderTests: XCTestCase {
 final class TextCardDismissTests: XCTestCase {
     func testClosingCardKeepsSelection() async throws {
         _ = NSApplication.shared
-        let content = try await SCShareableContent.currentProcess
-        let snapshot = ScreenSnapshot(screen: try XCTUnwrap(NSScreen.main), display: try XCTUnwrap(content.displays.first),
+        let snapshot = ScreenSnapshot(screen: try XCTUnwrap(NSScreen.main),
                                       image: try XCTUnwrap(CGContext(data: nil, width: 1000, height: 800, bitsPerComponent: 8, bytesPerRow: 0,
                                           space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue)?.makeImage()))
         let canvas = CaptureCanvas(mode: .screenshot)

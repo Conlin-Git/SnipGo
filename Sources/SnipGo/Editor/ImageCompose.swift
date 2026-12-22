@@ -1,0 +1,97 @@
+import CoreImage
+import Vision
+
+/// 抠出主体、拼接多张图
+enum ImageCompose {
+    /// 去掉背景，只留画面里的主体，并裁到主体大小；没有识别到主体时返回 nil
+    static func cutout(_ image: CGImage) async throws -> CGImage? {
+        try await Task.detached(priority: .userInitiated) {
+            let request = VNGenerateForegroundInstanceMaskRequest()
+            let handler = VNImageRequestHandler(cgImage: image, options: [:])
+            try handler.perform([request])
+            guard let result = request.results?.first, !result.allInstances.isEmpty else { return nil }
+            let buffer = try result.generateMaskedImage(ofInstances: result.allInstances, from: handler, croppedToInstancesExtent: true)
+            let ci = CIImage(cvPixelBuffer: buffer)
+            return CIContext().createCGImage(ci, from: ci.extent, format: .RGBA8, colorSpace: AnnotationRenderer.textureColorSpace(image))
+        }.value
+    }
+
+    /// 用四周的颜色把区域填平：纯色背景看不出痕迹，渐变也能接上。area 为像素坐标，左上角为原点。
+    static func fill(_ image: CGImage, area: CGRect) -> CGImage? {
+        let full = CGRect(x: 0, y: 0, width: image.width, height: image.height)
+        let inner = area.integral.intersection(full)
+        guard inner.width >= 1, inner.height >= 1 else { return nil }
+        let outer = inner.insetBy(dx: -2, dy: -2).intersection(full)
+        let space = AnnotationRenderer.textureColorSpace(image), info = CGImageAlphaInfo.premultipliedLast.rawValue
+        guard let part = image.cropping(to: outer),
+              let source = CGContext(data: nil, width: part.width, height: part.height, bitsPerComponent: 8, bytesPerRow: part.width * 4, space: space, bitmapInfo: info),
+              let output = CGContext(data: nil, width: Int(inner.width), height: Int(inner.height), bitsPerComponent: 8, bytesPerRow: Int(inner.width) * 4, space: space, bitmapInfo: info)
+        else { return nil }
+        source.draw(part, in: CGRect(x: 0, y: 0, width: part.width, height: part.height))
+        guard let from = source.data?.assumingMemoryBound(to: UInt8.self), let to = output.data?.assumingMemoryBound(to: UInt8.self) else { return nil }
+        let w = Int(inner.width), h = Int(inner.height), W = part.width, H = part.height
+        let left = Int(inner.minX - outer.minX), top = Int(inner.minY - outer.minY)
+        typealias Color = SIMD4<Float>
+        func pixel(_ x: Int, _ y: Int) -> Color {
+            let i = (min(max(y, 0), H - 1) * W + min(max(x, 0), W - 1)) * 4
+            return Color(Float(from[i]), Float(from[i + 1]), Float(from[i + 2]), Float(from[i + 3]))
+        }
+        // 边上可能正好穿过文字或线条：每一点取附近的中位数，零星的杂色不会拖成条纹
+        func edge(_ count: Int, _ at: (Int) -> Color) -> [Color] {
+            let raw = (0..<count).map(at), reach = max(4, min(40, count / 6)), step = max(1, reach / 6)
+            return (0..<count).map { i in
+                let near = stride(from: max(0, i - reach), through: min(count - 1, i + reach), by: step).map { raw[$0] }
+                func median(_ c: Int) -> Float { near.map { $0[c] }.sorted()[near.count / 2] }
+                return Color(median(0), median(1), median(2), median(3))
+            }
+        }
+        // 贴着图片边缘的那一侧没有可取的颜色，用对面的代替
+        let hasTop = top > 0, hasBottom = top + h < H, hasLeft = left > 0, hasRight = left + w < W
+        guard hasTop || hasBottom || hasLeft || hasRight else { return nil }
+        let up = hasTop ? edge(w) { pixel(left + $0, 0) } : nil, down = hasBottom ? edge(w) { pixel(left + $0, H - 1) } : nil
+        let west = hasLeft ? edge(h) { pixel(0, top + $0) } : nil, east = hasRight ? edge(h) { pixel(W - 1, top + $0) } : nil
+        for y in 0..<h {
+            let v = (Float(y) + 1) / Float(h + 1)
+            for x in 0..<w {
+                let u = (Float(x) + 1) / Float(w + 1)
+                // 离哪条边近就更像哪条边
+                var sum = Color.zero, weight: Float = 0
+                for (colors, index, distance) in [(up, x, v * Float(h)), (down, x, (1 - v) * Float(h)), (west, y, u * Float(w)), (east, y, (1 - u) * Float(w))] {
+                    guard let colors else { continue }
+                    let k = 1 / max(distance, 0.5)
+                    sum += colors[index] * k
+                    weight += k
+                }
+                let c = sum / weight, i = (y * w + x) * 4
+                for n in 0..<4 { to[i + n] = UInt8(min(255, max(0, c[n].rounded()))) }
+            }
+        }
+        return output.makeImage()
+    }
+
+    /// 依次拼成一张。宽度（横向时为高度）不同时按最小的对齐，只缩小不放大。
+    static func join(_ images: [CGImage], vertical: Bool) -> CGImage? {
+        guard images.count > 1, let side = images.map({ vertical ? $0.width : $0.height }).min(), side > 0 else { return nil }
+        let sizes = images.map { image -> (w: Int, h: Int) in
+            vertical ? (side, max(1, Int((Double(image.height) * Double(side) / Double(image.width)).rounded())))
+                : (max(1, Int((Double(image.width) * Double(side) / Double(image.height)).rounded())), side)
+        }
+        let width = vertical ? side : sizes.map(\.w).reduce(0, +), height = vertical ? sizes.map(\.h).reduce(0, +) : side
+        guard width <= 60_000, height <= 60_000, width * height <= 400_000_000,
+              let ctx = CGContext(data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: 0,
+                                  space: AnnotationRenderer.textureColorSpace(images[0]), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)
+        else { return nil }
+        ctx.interpolationQuality = .high
+        var x = 0, y = height
+        for (image, size) in zip(images, sizes) {
+            if vertical {
+                y -= size.h
+                ctx.draw(image, in: CGRect(x: 0, y: y, width: size.w, height: size.h))
+            } else {
+                ctx.draw(image, in: CGRect(x: x, y: 0, width: size.w, height: size.h))
+                x += size.w
+            }
+        }
+        return ctx.makeImage()
+    }
+}

@@ -4,14 +4,20 @@ import ScreenCaptureKit
 /// 某块屏幕被冻结时的快照
 struct ScreenSnapshot {
     let screen: NSScreen
-    let display: SCDisplay
+    /// 实时采集（长截图、录屏）用的显示器；重新编辑历史截图时没有
+    var display: SCDisplay?
     let image: CGImage
+    /// 图像所在的位置（全局坐标）；nil 为铺满整块屏幕。重新编辑历史截图时只占屏幕中间一块
+    var area: CGRect?
+    /// 显示尺寸与原始尺寸之比，图太大时缩小显示，导出仍为原尺寸
+    var zoom: CGFloat = 1
 }
 
 /// 屏幕上的一个普通窗口（全局 Cocoa 坐标）
 struct CapturableWindow {
     let id: CGWindowID
     let rect: CGRect
+    var pid: pid_t = 0
 }
 
 enum ScreenSnapshotter {
@@ -38,13 +44,13 @@ enum ScreenSnapshotter {
         var out: [CapturableWindow] = []
         for info in list {
             guard (info[kCGWindowLayer as String] as? Int) == 0,
-                  (info[kCGWindowOwnerPID as String] as? Int32) != me,
+                  let pid = info[kCGWindowOwnerPID as String] as? Int32, pid != me,
                   let id = info[kCGWindowNumber as String] as? CGWindowID,
                   let alpha = info[kCGWindowAlpha as String] as? Double, alpha > 0.01,
                   let bounds = info[kCGWindowBounds as String] as? NSDictionary,
                   let r = CGRect(dictionaryRepresentation: bounds),
                   r.width >= 40, r.height >= 40 else { continue }
-            out.append(CapturableWindow(id: id, rect: cocoaRect(fromCG: r)))
+            out.append(CapturableWindow(id: id, rect: cocoaRect(fromCG: r), pid: pid))
         }
         return out
     }

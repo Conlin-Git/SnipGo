@@ -134,9 +134,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         case .scroll: capture.start(mode: .screenshot, intent: .scroll)
         case .recognize: capture.start(mode: .screenshot, intent: .recognize)
         case .pinClipboard: if !capture.isActive { ClipboardPin.pin() }
+        case .livePin: capture.start(mode: .screenshot, intent: .livePin)
         case .recent: showRecent()
+        case .editLast: RecentCaptures.shared.editLast()
         case .record: toggleRecording()
         }
+    }
+
+    /// snipgo://capture 等，供 Raycast、快捷指令和脚本调用。名称与 HotKeyAction 一致，不接受参数。
+    func application(_ application: NSApplication, open urls: [URL]) {
+        for action in urls.compactMap(Self.action(for:)) { perform(action) }
+    }
+
+    static func action(for url: URL) -> HotKeyAction? {
+        guard url.scheme?.lowercased() == "snipgo", let name = url.host()?.lowercased() else { return nil }
+        return HotKeyAction.allCases.first { $0.rawValue.lowercased() == name }
     }
 
     @objc private func performMenuAction(_ item: NSMenuItem) {
@@ -289,6 +301,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         addAction(.scroll, symbol: "rectangle.expand.vertical")
         addAction(.recognize, symbol: "text.viewfinder")
         addAction(.pinClipboard, symbol: "pin")
+        addAction(.livePin, symbol: "macwindow.on.rectangle")
 
         if !RecordingSession.isRecording {
             let rec = NSMenuItem(title: "新建录屏", action: #selector(toggleRecording), keyEquivalent: "")
@@ -302,6 +315,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let recent = menu.addItem(withTitle: "最近截图…", action: #selector(showRecent), keyEquivalent: "")
         recent.target = self
         applyShortcut(.recent, to: recent)
+        addAction(.editLast, symbol: "")
         menu.addItem(withTitle: "恢复钉图鼠标操作", action: #selector(restorePins), keyEquivalent: "").target = self
         let folder = NSMenuItem(title: "打开保存目录", action: #selector(openSaveFolder), keyEquivalent: "")
         folder.target = self

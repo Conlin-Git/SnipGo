@@ -89,3 +89,16 @@ enum WindowShape {
         return ctx.makeImage().map { ($0, size) }
     }
 }
+
+extension CGImage {
+    /// 四角之一完全透明，说明是按窗口轮廓裁过的图
+    var hasTransparentCorner: Bool {
+        guard ![.none, .noneSkipFirst, .noneSkipLast].contains(alphaInfo), let corner = cropping(to: CGRect(x: 0, y: 0, width: 1, height: 1)) else { return false }
+        var pixel = [UInt8](repeating: 255, count: 1)
+        guard let ctx = CGContext(data: &pixel, width: 1, height: 1, bitsPerComponent: 8, bytesPerRow: 1, space: CGColorSpaceCreateDeviceGray(),
+                                  bitmapInfo: CGImageAlphaInfo.alphaOnly.rawValue) else { return false }
+        ctx.clear(CGRect(x: 0, y: 0, width: 1, height: 1))
+        ctx.draw(corner, in: CGRect(x: 0, y: 0, width: 1, height: 1))
+        return ctx.data?.load(as: UInt8.self) == 0
+    }
+}

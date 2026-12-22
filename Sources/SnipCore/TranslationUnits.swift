@@ -1,5 +1,21 @@
 import Foundation
 
+/// 一段文字在图中的位置（像素，左上角为原点，y 向下）
+public struct TextBounds: Equatable, Sendable {
+    public var minX, minY, maxX, maxY: Double
+
+    public init(minX: Double, minY: Double, maxX: Double, maxY: Double) {
+        self.minX = minX
+        self.minY = minY
+        self.maxX = maxX
+        self.maxY = maxY
+    }
+
+    public func union(_ other: TextBounds) -> TextBounds {
+        TextBounds(minX: min(minX, other.minX), minY: min(minY, other.minY), maxX: max(maxX, other.maxX), maxY: max(maxY, other.maxY))
+    }
+}
+
 /// 识别出的文字，以及翻译时的拆分方式。
 /// 显示和复制用 text；翻译用 units：一句话折成的多行合并成一段，标题、菜单项、按钮各自独立，避免拼成一句翻错。
 public struct RecognizedText: Equatable, Sendable {
@@ -8,10 +24,16 @@ public struct RecognizedText: Equatable, Sendable {
     public struct Unit: Equatable, Sendable {
         public var lead: String
         public var text: String
+        /// 这段文字在图中占的每一行；文字增删过行、对不上位置时为空
+        public var lines: [TextBounds]
+        /// 原文的平均半角字宽（像素），约为字号的一半；不知道位置时为 0
+        public var charWidth: Double
 
-        public init(lead: String, text: String) {
+        public init(lead: String, text: String, lines: [TextBounds] = [], charWidth: Double = 0) {
             self.lead = lead
             self.text = text
+            self.lines = lines
+            self.charWidth = charWidth
         }
     }
 
@@ -20,13 +42,15 @@ public struct RecognizedText: Equatable, Sendable {
         var cell: Int
     }
 
-    public static let empty = RecognizedText(text: "", lines: [], cells: [], blocks: [])
+    public static let empty = RecognizedText(text: "", lines: [], cells: [], bounds: [], blocks: [])
 
     public let text: String
     /// text 中的非空行
     let lines: [String]
     /// 每一行里互不相关的标签（如导航栏的各个入口），按从左到右排列
     let cells: [[String]]
+    /// 与 cells 一一对应的位置
+    let bounds: [[TextBounds]]
     let blocks: [[Piece]]
 
     /// 当前文字的翻译单元。改过个别行时沿用识别时的拆分；增删过行就只按文字判断。
@@ -43,7 +67,15 @@ public struct RecognizedText: Equatable, Sendable {
             guard let start = block.first?.line, !parts.isEmpty else { continue }
             let text = TextLayout.reflow(parts.joined(separator: "\n"))
             guard !text.isEmpty else { continue }
-            result.append(Unit(lead: Self.lead(from: previous, to: start, blankBefore: blankBefore), text: text))
+            let places = block.compactMap { piece -> TextBounds? in
+                if now[piece.line] == lines[piece.line] { return bounds[piece.line][piece.cell] }
+                let row = bounds[piece.line]
+                return piece.cell == 0 ? row.dropFirst().reduce(row[0]) { $0.union($1) } : nil
+            }
+            let length = parts.map(TextLayout.visualLength).reduce(0, +)
+            let width = places.map { $0.maxX - $0.minX }.reduce(0, +)
+            result.append(Unit(lead: Self.lead(from: previous, to: start, blankBefore: blankBefore), text: text, lines: places,
+                               charWidth: width / Double(max(length, 1))))
             previous = start
         }
         return result
@@ -103,15 +135,20 @@ extension TextLayout {
     public static func analyze(_ fragments: [TextFragment]) -> RecognizedText {
         let rows = composedRows(fragments)
         var cells: [[String]] = []
+        var bounds: [[TextBounds]] = []
         var boxes: [Box] = []
         for (line, row) in rows.enumerated() {
             let groups = splitCells(row.fragments)
             cells.append(groups.map(joinLine))
+            bounds.append(groups.map { group in
+                TextBounds(minX: group.map(\.minX).min()!, minY: group.map(\.minY).min()!,
+                           maxX: group.map(\.maxX).max()!, maxY: group.map(\.maxY).max()!)
+            })
             for (cell, group) in groups.enumerated() {
                 boxes.append(Box(group, text: joinLine(group), column: row.column, piece: .init(line: line, cell: cell)))
             }
         }
-        return RecognizedText(text: text(of: rows), lines: rows.map(\.text), cells: cells,
+        return RecognizedText(text: text(of: rows), lines: rows.map(\.text), cells: cells, bounds: bounds,
                               blocks: sentenceBlocks(boxes).map { $0.map(\.piece) })
     }
 
@@ -209,7 +246,7 @@ extension TextLayout {
     }
 
     /// 半角宽度：中日韩文字算 2，其他算 1
-    static func visualLength(_ text: String) -> Int { text.reduce(0) { $0 + (isCJK($1) ? 2 : 1) } }
+    public static func visualLength(_ text: String) -> Int { text.reduce(0) { $0 + (isCJK($1) ? 2 : 1) } }
 
     static func firstWordLength(_ text: String) -> Int {
         guard let first = text.first else { return 0 }

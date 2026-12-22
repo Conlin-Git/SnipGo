@@ -1,0 +1,58 @@
+import XCTest
+@testable import SnipCore
+
+final class SensitiveTextTests: XCTestCase {
+    private func found(_ text: String) -> [String] { SensitiveText.matches(in: text).map { "\($0.kind.rawValue):\(text[$0.range])" } }
+
+    func testFindsCommonSecrets() {
+        XCTAssertEqual(found("联系人 13800138000 或 +86 139-1234-5678"), ["phone:13800138000", "phone:+86 139-1234-5678"])
+        XCTAssertEqual(found("座机 010-62345678，分机 8001"), ["phone:010-62345678"])
+        XCTAssertEqual(found("Call (415) 555-2671 or +44 20 7946 0958"), ["phone:(415) 555-2671", "phone:+44 20 7946 0958"])
+        XCTAssertEqual(found("身份证 11010519491231002X"), ["idCard:11010519491231002X"])
+        XCTAssertEqual(found("SSN 078-05-1120"), ["idCard:078-05-1120"])
+        XCTAssertEqual(found("发到 zhang.san+work@mail.example.com 。"), ["email:zhang.san+work@mail.example.com"])
+        XCTAssertEqual(found("卡号 6222 0212 3456 7890 123"), ["bankCard:6222 0212 3456 7890 123"])
+        XCTAssertEqual(found("card 4111111111111111"), ["bankCard:4111111111111111"])
+        XCTAssertEqual(found("export KEY=ghp_abcdefghijklmnopqrstuvwxyz0123456789"), ["secret:ghp_abcdefghijklmnopqrstuvwxyz0123456789"])
+        XCTAssertEqual(found("AKIAIOSFODNN7EXAMPLE"), ["secret:AKIAIOSFODNN7EXAMPLE"])
+        XCTAssertEqual(found("密码：hunter2!x"), ["secret:hunter2!x"], "只遮住值，保留标签")
+        XCTAssertEqual(found("password = \"s3cret-value\""), ["secret:s3cret-value"])
+    }
+
+    func testLeavesOrdinaryNumbersAlone() {
+        for text in ["订单号 4111111111111112", "2026-12-22 11:52:47", "版本 1.4.0 (26)", "共 12345678 条", "密码：请输入登录密码",
+                     "192.168.1.100", "价格 1380 元", "3.13800138000", "11111111111111111111", "0.6222021234567890"] {
+            XCTAssertEqual(found(text), [], text)
+        }
+    }
+
+    func testNumberSplitAcrossFragments() {
+        func piece(_ text: String, _ x0: Double, _ x1: Double, _ y: Double = 10) -> TextFragment {
+            TextFragment(text: text, minX: x0, minY: y, maxX: x1, maxY: y + 20)
+        }
+        let card = [piece("卡号", 0, 40), piece("6222", 50, 90), piece("0212", 100, 140), piece("3456", 150, 190), piece("7890", 200, 240)]
+        let hits = SensitiveText.hits(in: card)
+        XCTAssertEqual(hits.map(\.kind), [.bankCard])
+        XCTAssertEqual(hits.first?.pieces.map(\.fragment), [1, 2, 3, 4])
+        XCTAssertEqual(hits.first?.pieces.map(\.characters), Array(repeating: 0..<4, count: 4))
+        // 表格里相隔很远的四列四位数不是卡号
+        XCTAssertEqual(SensitiveText.hits(in: [piece("1234", 0, 40), piece("5678", 200, 240), piece("9012", 400, 440), piece("3456", 600, 640)]), [])
+        // 标签和值隔得远仍然成对
+        let form = SensitiveText.hits(in: [piece("Password:", 0, 90), piece("tiger-42", 300, 380)])
+        XCTAssertEqual(form.map(\.pieces), [[.init(fragment: 1, characters: 0..<8)]])
+    }
+
+    func testUnitsKnowWhereTheyAre() {
+        let fragments = [
+            TextFragment(text: "Save", minX: 10, minY: 10, maxX: 60, maxY: 30), TextFragment(text: "Cancel", minX: 200, minY: 10, maxX: 270, maxY: 30),
+            TextFragment(text: "This update fixes a memory leak that could occur when the", minX: 10, minY: 100, maxX: 600, maxY: 124),
+            TextFragment(text: "window was resized repeatedly.", minX: 10, minY: 134, maxX: 320, maxY: 158),
+        ]
+        let result = TextLayout.analyze(fragments)
+        let units = result.units(for: result.text)
+        XCTAssertEqual(units.map(\.lines.count), [1, 1, 2])
+        XCTAssertEqual(units[1].lines, [TextBounds(minX: 200, minY: 10, maxX: 270, maxY: 30)])
+        XCTAssertEqual(units[2].lines.last, TextBounds(minX: 10, minY: 134, maxX: 320, maxY: 158))
+        XCTAssertTrue(result.units(for: "Save").allSatisfy(\.lines.isEmpty), "增删过行就不知道位置，不能盖回原图")
+    }
+}

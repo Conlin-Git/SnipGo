@@ -69,13 +69,12 @@ final class AnnotationTextTests: XCTestCase {
     @MainActor
     func testMultilineEditingAndDragging() async throws {
         _ = NSApplication.shared
-        let content = try await SCShareableContent.currentProcess
-        guard let screen = NSScreen.main, let display = content.displays.first else { throw XCTSkip("需要显示器") }
+        guard let screen = NSScreen.main else { throw XCTSkip("需要显示器") }
         let bitmap = try XCTUnwrap(CGContext(data: nil, width: 500, height: 400, bitsPerComponent: 8, bytesPerRow: 0,
                                              space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
         let canvas = CaptureCanvas(mode: .screenshot)
         defer { canvas.detachViews() }
-        let snapshot = ScreenSnapshot(screen: screen, display: display, image: try XCTUnwrap(bitmap.makeImage()))
+        let snapshot = ScreenSnapshot(screen: screen, image: try XCTUnwrap(bitmap.makeImage()))
         let view = SelectionView(snapshot: snapshot, canvas: canvas)
         let window = TextTestWindow(contentRect: CGRect(x: 0, y: 0, width: 500, height: 400), styleMask: .borderless, backing: .buffered, defer: false)
         window.contentView = view

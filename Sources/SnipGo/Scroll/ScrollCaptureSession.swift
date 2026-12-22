@@ -127,6 +127,12 @@ final class ScrollCaptureSession {
     private var reachedLimit = false
 
     private var hud: FloatingPanel?
+    private var toolbar: ToolbarView?
+    private lazy var autoScroller: AutoScroller = {
+        let scroller = AutoScroller(viewHeight: selection.height, environment: AutoScroller.live(in: globalSelection))
+        scroller.onStop = { [weak self] in self?.autoScrollStopped($0) }
+        return scroller
+    }()
     private var previewPanel: FloatingPanel?
     private var missedFrames = 0
     private var displayedHeight = 0
@@ -175,7 +181,8 @@ final class ScrollCaptureSession {
     }
 
     private func startStream() async throws {
-        let filter = try await ScreenSnapshotter.filterExcludingSelf(display: snapshot.display)
+        guard let display = snapshot.display else { throw CocoaError(.fileReadUnknown, userInfo: [NSLocalizedDescriptionKey: "没有可采集的显示器。"]) }
+        let filter = try await ScreenSnapshotter.filterExcludingSelf(display: display)
         guard !finished else { return }
         let scale = filter.pointPixelScale > 0 ? CGFloat(filter.pointPixelScale) : pixelScale
         guard let region = ScrollCaptureRegion(selection: selection, screenSize: snapshot.screen.frame.size, scale: scale)
@@ -201,17 +208,47 @@ final class ScrollCaptureSession {
 
     private func updateStatus(_ result: ScrollStitcher.Result, total: Int) {
         guard !finished, !reachedLimit else { return }
+        autoScroller.totalHeight = total
         switch result {
         case .limitReached:
             reachedLimit = true
+            autoScroller.reachedLimit = true
             stopStream()
             showHint("已到上限（\(total) 像素），已停止采集。可保存本段，再开始下一段。")
         case .rejected:
             missedFrames += 1
+            autoScroller.missedFrames = missedFrames
             if missedFrames == 4 { showHint("请稍向上回滚，回到上一段内容") }
         default:
             missedFrames = 0
+            autoScroller.missedFrames = 0
             hintPanel?.orderOut(nil)
+        }
+    }
+
+    // MARK: - 自动滚动
+
+    private func toggleAutoScroll() {
+        if autoScroller.isRunning { autoScroller.stop(); return }
+        guard !reachedLimit else { return }
+        guard AutoScroller.requestAccess() else {
+            showHint("自动滚动需要「辅助功能」权限。请在系统设置中允许 SnipGo 后再试，也可以继续手动滚动。")
+            AutoScroller.openAccessSettings()
+            return
+        }
+        AutoScroller.movePointer(into: globalSelection)
+        toolbar?.setAutoScrolling(true)
+        autoScroller.start()
+        showHint("正在自动滚动 · 鼠标移出选区可暂停")
+    }
+
+    private func autoScrollStopped(_ reason: AutoScroller.Stop) {
+        toolbar?.setAutoScrolling(false)
+        guard !finished else { return }
+        switch reason {
+        case .bottom: showHint("已滚动到底，可以保存或复制")
+        case .lost: showHint("画面没有接上，请稍向上回滚，再继续滚动")
+        case .user, .limit: break
         }
     }
 
@@ -260,6 +297,7 @@ final class ScrollCaptureSession {
     func finish(_ action: ScrollFinishAction) {
         guard !finished else { return }
         finished = true
+        autoScroller.stop()
         stopStream()
         processor.stopAndCompose(action != .cancel) { [weak self] img in
             guard let self else { return }
@@ -272,6 +310,7 @@ final class ScrollCaptureSession {
     func cancel() {
         guard !finished else { return }
         finished = true
+        autoScroller.stop()
         stopStream()
         processor.stopAndCompose(false) { _ in }
         closePanels()
@@ -297,9 +336,11 @@ final class ScrollCaptureSession {
             case .pin: self.finish(.pin)
             case .save: self.finish(.save)
             case .copy: self.finish(.copy)
+            case .autoScroll: self.toggleAutoScroll()
             default: break
             }
         }
+        self.toolbar = toolbar
         let size = toolbar.frame.size
         var origin = NSPoint(x: g.midX - size.width / 2, y: g.minY - size.height - 12)
         if origin.y < screen.minY + 6 { origin.y = g.maxY + 12 }

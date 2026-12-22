@@ -16,6 +16,8 @@ private final class AnnotationInputView: NSTextView {
 final class AnnotationTextEditor: NSScrollView, NSTextViewDelegate {
     let input: NSTextView = AnnotationInputView(usingTextLayoutManager: false)
     private let annotation: Annotation
+    /// 有无底色，编辑过程中可以切换
+    var variant: Int
     var onFinish: ((Bool) -> Void)?
     private let area: CGRect
     private let topLeft: CGPoint
@@ -25,6 +27,7 @@ final class AnnotationTextEditor: NSScrollView, NSTextViewDelegate {
 
     init(annotation: Annotation, at point: CGPoint, in area: CGRect, isNew: Bool) {
         self.annotation = annotation
+        variant = annotation.variant
         self.area = area
         let font = NSFont.systemFont(ofSize: annotation.fontSize, weight: .semibold)
         minimumWidth = ceil(("zhongwen" as NSString).size(withAttributes: [.font: font]).width) + 6
@@ -105,6 +108,7 @@ final class AnnotationTextEditor: NSScrollView, NSTextViewDelegate {
         }
         result.fontSize = input.font?.pointSize ?? annotation.fontSize
         result.text = input.string
+        result.variant = variant
         result.color = input.textColor ?? annotation.color
         return result
     }

@@ -137,6 +137,10 @@ final class RecordControlBar: NSVisualEffectView {
             i.state = on ? .on : .off
             menu.addItem(i)
         }
+        menu.addItem(NSMenuItem.sectionHeader(title: "格式"))
+        toggle("MP4 视频", !AppSettings.recordsGIF, #selector(selectMP4))
+        toggle("GIF 动图", AppSettings.recordsGIF, #selector(selectGIF))
+        menu.addItem(.separator())
         menu.addItem(NSMenuItem.sectionHeader(title: "输出分辨率"))
         for resolution in RecordingResolution.allCases {
             let item = NSMenuItem(title: resolution.title, action: #selector(selectResolution(_:)), keyEquivalent: "")
@@ -153,6 +157,8 @@ final class RecordControlBar: NSVisualEffectView {
         menu.addItem(NSMenuItem.sectionHeader(title: "选项"))
         toggle("显示鼠标指针", AppSettings.recordShowCursor, #selector(toggleCursor))
         toggle("点击时显示描边圆环", AppSettings.recordShowClicks, #selector(toggleClicks))
+        toggle("显示快捷键按键", AppSettings.recordShowKeys, #selector(toggleKeys))
+        toggle("显示摄像头画面", AppSettings.recordCamera, #selector(toggleCamera))
         menu.addItem(.separator())
         menu.addItem(NSMenuItem.sectionHeader(title: "存储位置"))
         let path = NSMenuItem(title: (AppSettings.saveDirectory.path as NSString).abbreviatingWithTildeInPath, action: nil, keyEquivalent: "")
@@ -166,6 +172,13 @@ final class RecordControlBar: NSVisualEffectView {
         AppSettings.recordResolution = resolution
     }
 
+    @objc private func selectMP4() { AppSettings.recordsGIF = false }
+    @objc private func selectGIF() { AppSettings.recordsGIF = true }
+    @objc private func toggleCamera() { AppSettings.recordCamera.toggle() }
+    @objc private func toggleKeys() {
+        AppSettings.recordShowKeys.toggle()
+        if AppSettings.recordShowKeys { KeystrokeOverlay.requestAccess() }
+    }
     @objc private func toggleMic() { AppSettings.recordMicrophone.toggle() }
     @objc private func toggleAudio() { AppSettings.recordSystemAudio.toggle() }
     @objc private func toggleClicks() { AppSettings.recordShowClicks.toggle() }

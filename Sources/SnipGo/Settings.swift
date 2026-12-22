@@ -3,12 +3,19 @@ import Carbon.HIToolbox
 
 enum SettingsKey {
     static let playSound = "playSound"
-    static let imageFormat = "imageFormat"            // "png" | "jpg"
+    static let imageFormat = "imageFormat"            // ImageFormat
+    static let saveAt1x = "saveAt1x"                  // 复制和保存时缩小到 1 倍
+    static let dateFolders = "dateFolders"            // DateFolders
+    static let recognizeCopies = "recognizeCopies"    // 截图识字后直接复制，不打开卡片
     static let recordResolution = "recordResolution"
     static let recordSystemAudio = "recordSystemAudio"
     static let recordMicrophone = "recordMicrophone"
     static let recordShowCursor = "recordShowCursor"
     static let recordShowClicks = "recordShowClicks"
+    static let recordFormat = "recordFormat"          // "mp4" | "gif"
+    static let recordShowKeys = "recordShowKeys"
+    static let recordCamera = "recordCamera"
+    static let recordOpensEditor = "recordOpensEditor"   // 录完打开剪辑窗口，关闭则在访达中选中文件
     static let filePrefix = "filePrefix"
     static let saveDirectory = "saveDirectory"
     static let saveDirectoryConfirmed = "saveDirectoryConfirmed"   // 已完成首次保存位置引导
@@ -22,6 +29,9 @@ enum SettingsKey {
     static let windowStyle = "windowStyle"
     static let captureDelay = "captureDelay"          // 延时截图秒数
     static let lastSelection = "lastSelection"        // 上次截图的选区（全局坐标）
+    static let picksElements = "picksElements"        // 选区前高亮控件而不是窗口
+    static let backdrop = "backdrop"                  // 上次使用的背景美化参数
+    static let translationCovers = "translationCovers"   // 译文直接盖在原图上
     static let translateTarget = "translateTarget"   // 上次手动选择的翻译目标语言
 }
 
@@ -37,6 +47,8 @@ enum AppSettings {
             SettingsKey.recordMicrophone: false,
             SettingsKey.recordShowCursor: true,
             SettingsKey.recordShowClicks: true,
+            SettingsKey.recordFormat: "mp4",
+            SettingsKey.recordOpensEditor: true,
             SettingsKey.filePrefix: "SnipGo_",
             SettingsKey.saveDirectory: defaultSaveDirectory,
             SettingsKey.keepRecent: true,
@@ -54,7 +66,9 @@ enum AppSettings {
     }
 
     static var playSound: Bool { defaults.bool(forKey: SettingsKey.playSound) }
-    static var imageFormat: String { defaults.string(forKey: SettingsKey.imageFormat) ?? "png" }
+    static var imageFormat: ImageFormat { ImageFormat(rawValue: defaults.string(forKey: SettingsKey.imageFormat) ?? "") ?? .png }
+    static var saveAt1x: Bool { defaults.bool(forKey: SettingsKey.saveAt1x) }
+    static var recognizeCopies: Bool { defaults.bool(forKey: SettingsKey.recognizeCopies) }
     static var recordResolution: RecordingResolution {
         get { RecordingResolution(rawValue: defaults.string(forKey: SettingsKey.recordResolution) ?? "") ?? .original }
         set { defaults.set(newValue.rawValue, forKey: SettingsKey.recordResolution) }
@@ -72,11 +86,36 @@ enum AppSettings {
         get { defaults.bool(forKey: SettingsKey.recordShowClicks) }
         set { defaults.set(newValue, forKey: SettingsKey.recordShowClicks) }
     }
+    static var recordsGIF: Bool {
+        get { defaults.string(forKey: SettingsKey.recordFormat) == "gif" }
+        set { defaults.set(newValue ? "gif" : "mp4", forKey: SettingsKey.recordFormat) }
+    }
+    static var recordShowKeys: Bool {
+        get { defaults.bool(forKey: SettingsKey.recordShowKeys) }
+        set { defaults.set(newValue, forKey: SettingsKey.recordShowKeys) }
+    }
+    static var recordCamera: Bool {
+        get { defaults.bool(forKey: SettingsKey.recordCamera) }
+        set { defaults.set(newValue, forKey: SettingsKey.recordCamera) }
+    }
+    static var recordOpensEditor: Bool { defaults.bool(forKey: SettingsKey.recordOpensEditor) }
     static func safePrefix(_ raw: String) -> String {
         let clean = raw.filter { $0 != "/" && $0 != ":" && !$0.isNewline && $0 != "\0" }
         return String(clean.prefix(45).drop(while: { $0 == "." }))
     }
-    static var filePrefix: String { safePrefix(defaults.string(forKey: SettingsKey.filePrefix) ?? "SnipGo_") }
+    /// 文件名前缀；{app} 换成截图时最前面的应用名
+    static var filePrefix: String {
+        let raw = defaults.string(forKey: SettingsKey.filePrefix) ?? "SnipGo_"
+        return safePrefix(raw.replacingOccurrences(of: "{app}", with: captureApp ?? "SnipGo"))
+    }
+    /// 开始截图或录屏时最前面的应用，只在主线程写入
+    nonisolated(unsafe) static var captureApp: String?
+    /// 实际写入的文件夹：保存位置下按日期建的子文件夹
+    static var outputDirectory: URL {
+        let kind = DateFolders(rawValue: defaults.string(forKey: SettingsKey.dateFolders) ?? "") ?? .none
+        guard let name = kind.folder(for: Date()) else { return saveDirectory }
+        return saveDirectory.appendingPathComponent(name, isDirectory: true)
+    }
     static var saveDirectory: URL {
         URL(fileURLWithPath: defaults.string(forKey: SettingsKey.saveDirectory) ?? defaultSaveDirectory, isDirectory: true)
     }
@@ -102,9 +141,48 @@ enum AppSettings {
         get { defaults.string(forKey: SettingsKey.annotationCustomColor).flatMap(AnnotationPalette.color(hex:)) ?? NSColor(srgbRed: 0, green: 0.78, blue: 0.75, alpha: 1) }
         set { defaults.set(AnnotationPalette.hex(newValue), forKey: SettingsKey.annotationCustomColor) }
     }
+    static var picksElements: Bool {
+        get { defaults.bool(forKey: SettingsKey.picksElements) }
+        set { defaults.set(newValue, forKey: SettingsKey.picksElements) }
+    }
+    /// 每种标注工具上次用的画法
+    static func annotationVariant(_ tool: AnnotationTool) -> Int {
+        let saved = defaults.integer(forKey: "annotationVariant.\(tool.rawValue)")
+        return tool.variants.indices.contains(saved) ? saved : 0
+    }
+    static func setAnnotationVariant(_ variant: Int, for tool: AnnotationTool) {
+        defaults.set(variant, forKey: "annotationVariant.\(tool.rawValue)")
+    }
+    static var translationCovers: Bool {
+        get { defaults.bool(forKey: SettingsKey.translationCovers) }
+        set { defaults.set(newValue, forKey: SettingsKey.translationCovers) }
+    }
     static var annotationSize: Int {
         get { defaults.integer(forKey: SettingsKey.annotationSize) }
         set { defaults.set(newValue, forKey: SettingsKey.annotationSize) }
+    }
+}
+
+enum ImageFormat: String, CaseIterable {
+    case jpg, png, heic
+}
+
+/// 保存位置下按日期分的子文件夹
+enum DateFolders: String, CaseIterable {
+    case none, month, day
+
+    var title: String {
+        switch self {
+        case .none: return "不分"
+        case .month: return "按月"
+        case .day: return "按天"
+        }
+    }
+
+    func folder(for date: Date) -> String? {
+        let c = Calendar(identifier: .gregorian).dateComponents([.year, .month, .day], from: date)
+        guard self != .none, let y = c.year, let m = c.month, let d = c.day else { return nil }
+        return self == .month ? String(format: "%04d-%02d", y, m) : String(format: "%04d-%02d-%02d", y, m, d)
     }
 }
 
@@ -118,7 +196,9 @@ enum HotKeyAction: String, CaseIterable {
     case scroll
     case recognize
     case pinClipboard
+    case livePin
     case recent
+    case editLast
     case record
 
     var defaultsKey: String {
@@ -139,7 +219,9 @@ enum HotKeyAction: String, CaseIterable {
         case .scroll: return "长截图"
         case .recognize: return "截图识字"
         case .pinClipboard: return "钉住剪贴板内容"
+        case .livePin: return "实时贴窗"
         case .recent: return "最近截图"
+        case .editLast: return "编辑最近一张"
         case .record: return "录屏"
         }
     }
@@ -259,6 +341,8 @@ enum AnnotationPalette {
     static let fontSizes: [CGFloat] = [16, 22, 32]
     static let mosaicWidths: [CGFloat] = [14, 26, 42]
     static let stepFontSizes: [CGFloat] = [18, 22, 26]
+    static let stampSizes: [CGFloat] = [28, 44, 72]
+    static let magnifierZooms: [CGFloat] = [1.5, 2, 3]
 
     /// 紧跟在预设颜色后面的一格是自定义颜色
     static var customIndex: Int { colors.count }
@@ -273,8 +357,10 @@ enum AnnotationPalette {
         switch tool {
         case .text: return fontSizes
         case .step: return stepFontSizes
+        case .stamp: return stampSizes
         case .mosaic, .blur, .highlighter: return mosaicWidths
-        case .rect, .ellipse, .line, .arrow, .pen: return lineWidths
+        case .magnifier: return magnifierZooms
+        case .rect, .ellipse, .line, .arrow, .pen, .ruler, .spotlight: return lineWidths
         }
     }
 

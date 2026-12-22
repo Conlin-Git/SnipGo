@@ -7,12 +7,10 @@ final class RecordingSelectionTests: XCTestCase {
     @MainActor
     func testDraggingBetweenOffsetDisplays() async throws {
         _ = NSApplication.shared
-        let content = try await SCShareableContent.currentProcess
         let screen = try XCTUnwrap(NSScreen.main)
-        let display = try XCTUnwrap(content.displays.first)
         let bitmap = try XCTUnwrap(CGContext(data: nil, width: 500, height: 400, bitsPerComponent: 8, bytesPerRow: 0,
                                              space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue))
-        let snapshot = ScreenSnapshot(screen: screen, display: display, image: try XCTUnwrap(bitmap.makeImage()))
+        let snapshot = ScreenSnapshot(screen: screen, image: try XCTUnwrap(bitmap.makeImage()))
         let canvas = CaptureCanvas(mode: .record)
         defer { canvas.detachViews() }
 

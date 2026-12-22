@@ -134,10 +134,9 @@ final class AnnotationStyleTests: XCTestCase {
 
     @MainActor
     private func makeView(windows: [CapturableWindow]) async throws -> (NSWindow, SelectionView, CaptureCanvas) {
-        let content = try await SCShareableContent.currentProcess
         let bitmap = try XCTUnwrap(CGContext(data: nil, width: 500, height: 400, bitsPerComponent: 8, bytesPerRow: 0,
                                              space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue))
-        let snapshot = ScreenSnapshot(screen: try XCTUnwrap(NSScreen.main), display: try XCTUnwrap(content.displays.first),
+        let snapshot = ScreenSnapshot(screen: try XCTUnwrap(NSScreen.main),
                                       image: try XCTUnwrap(bitmap.makeImage()))
         let canvas = CaptureCanvas(mode: .screenshot, windows: windows)
         let window = StyleTestWindow(contentRect: CGRect(x: 0, y: 0, width: 500, height: 400), styleMask: .borderless, backing: .buffered, defer: false)

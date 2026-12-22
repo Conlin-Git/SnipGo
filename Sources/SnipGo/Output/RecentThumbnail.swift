@@ -5,7 +5,7 @@ final class RecentThumbnailPanel: NSPanel {
     override var canBecomeKey: Bool { false }
     override var canBecomeMain: Bool { false }
 
-    init(image: NSImage, screen: NSScreen, export: @escaping () -> NSURL?, open: @escaping () -> Void) {
+    init(image: NSImage, screen: NSScreen, export: @escaping () -> NSURL?, actions: [RecentThumbnailAction: () -> Void], open: @escaping () -> Void) {
         let area = screen.visibleFrame
         let rect = NSRect(x: area.maxX - 222, y: area.minY + 16, width: 206, height: 74)
         super.init(contentRect: rect, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
@@ -18,7 +18,7 @@ final class RecentThumbnailPanel: NSPanel {
         canHide = false
         collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]
         animationBehavior = .none
-        contentView = RecentThumbnailView(image: image, size: rect.size, export: export, open: open)
+        contentView = RecentThumbnailView(image: image, size: rect.size, export: export, actions: actions, open: open)
     }
 
     func present() {
@@ -27,18 +27,50 @@ final class RecentThumbnailPanel: NSPanel {
     }
 }
 
+enum RecentThumbnailAction: CaseIterable {
+    case edit, copy, save, pin, delete
+
+    var symbol: String {
+        switch self {
+        case .edit: return "pencil"
+        case .copy: return "doc.on.doc"
+        case .save: return "tray.and.arrow.down"
+        case .pin: return "pin"
+        case .delete: return "trash"
+        }
+    }
+
+    var title: String {
+        switch self {
+        case .edit: return "继续编辑"
+        case .copy: return "复制"
+        case .save: return "保存到文件"
+        case .pin: return "钉在桌面"
+        case .delete: return "从历史中删除"
+        }
+    }
+}
+
+/// 浮窗不会成为当前窗口，第一次点击就要生效
+private final class FirstClickButton: NSButton {
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+}
+
 @MainActor
 private final class RecentThumbnailView: NSVisualEffectView, NSDraggingSource {
     private let preview: NSImageView
     private let export: () -> NSURL?
+    private let actions: [RecentThumbnailAction: () -> Void]
     private let open: () -> Void
+    private var buttons: [FirstClickButton] = []
     private var dismissTask: Task<Void, Never>?
     private var press: NSPoint?
     private var dragging = false
     private var hovering = false
 
-    init(image: NSImage, size: NSSize, export: @escaping () -> NSURL?, open: @escaping () -> Void) {
+    init(image: NSImage, size: NSSize, export: @escaping () -> NSURL?, actions: [RecentThumbnailAction: () -> Void], open: @escaping () -> Void) {
         self.export = export
+        self.actions = actions
         self.open = open
         preview = NSImageView(image: image)
         super.init(frame: NSRect(origin: .zero, size: size))
@@ -52,13 +84,21 @@ private final class RecentThumbnailView: NSVisualEffectView, NSDraggingSource {
         addSubview(preview)
         let title = NSTextField(labelWithString: "最近截图")
         title.font = .systemFont(ofSize: 13, weight: .semibold)
-        title.frame = NSRect(x: 94, y: 38, width: 105, height: 19)
+        title.frame = NSRect(x: 94, y: 42, width: 105, height: 19)
         addSubview(title)
-        let hint = NSTextField(labelWithString: "点开历史 · 拖出图片")
-        hint.font = .systemFont(ofSize: 11)
-        hint.textColor = .secondaryLabelColor
-        hint.frame = NSRect(x: 94, y: 18, width: 108, height: 17)
-        addSubview(hint)
+        for (i, action) in RecentThumbnailAction.allCases.enumerated() {
+            let b = FirstClickButton(frame: NSRect(x: 90 + CGFloat(i) * 22, y: 12, width: 22, height: 24))
+            b.image = NSImage(systemSymbolName: action.symbol, accessibilityDescription: action.title)?
+                .withSymbolConfiguration(NSImage.SymbolConfiguration(pointSize: 12, weight: .medium))
+            b.isBordered = false
+            b.contentTintColor = .labelColor
+            b.toolTip = action.title
+            b.tag = i
+            b.target = self
+            b.action = #selector(actionClicked(_:))
+            buttons.append(b)
+            addSubview(b)
+        }
         setAccessibilityElement(true)
         setAccessibilityRole(.button)
         setAccessibilityLabel("打开最近截图")
@@ -68,7 +108,12 @@ private final class RecentThumbnailView: NSVisualEffectView, NSDraggingSource {
 
     override func accessibilityPerformPress() -> Bool { open(); return true }
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
-    override func hitTest(_ point: NSPoint) -> NSView? { super.hitTest(point) == nil ? nil : self }
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        guard let hit = super.hitTest(point) else { return nil }
+        return buttons.contains { $0 === hit } ? hit : self
+    }
+
+    @objc private func actionClicked(_ sender: NSButton) { actions[RecentThumbnailAction.allCases[sender.tag]]?() }
 
     override func updateTrackingAreas() {
         super.updateTrackingAreas()

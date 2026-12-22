@@ -16,12 +16,17 @@ enum ToolbarCommand {
     case pin
     case undo
     case scroll
+    case autoScroll
     case cancel
     case save
     case copy
     case startRecord
     case recognizeText
     case translate
+    case redact(TextRecognizer.Redaction)
+    case backdrop
+    case cutout
+    case variant(Int)
     case color(Int)
     case size(Int)
 }
@@ -108,6 +113,8 @@ final class ToolbarView: HUDBackgroundView {
     private var commands: [ToolbarCommand] = []
     private var toolButtons: [AnnotationTool: HoverButton] = [:]
     private var undoButton: NSButton?
+    private var autoScrollButton: HoverButton?
+    private var scrollButton: HoverButton?
 
     init(kind: ToolbarKind) {
         self.kind = kind
@@ -137,22 +144,23 @@ final class ToolbarView: HUDBackgroundView {
         switch kind {
         case .scrolling:
             add(symbol: "xmark", tip: "取消 Esc", command: .cancel, tint: ToolbarStyle.cancel, weight: .medium, size: 21)
+            autoScrollButton = add(symbol: "play.fill", tip: "自动滚动", command: .autoScroll)
             add(symbol: "pin", tip: "钉在桌面", command: .pin)
             add(symbol: "tray.and.arrow.down", tip: "保存无损 PNG", command: .save)
             add(symbol: "doc.on.doc", tip: "完成并复制", command: .copy)
         case .screenshot:
             for t in AnnotationTool.allCases {
                 if t == .text {
-                    toolButtons[t] = add(text: "A", tip: t.title, command: .tool(t))
+                    toolButtons[t] = add(text: "A", tip: "\(t.title) \(t.key.uppercased())", command: .tool(t))
                 } else {
-                    toolButtons[t] = add(symbol: t.symbol, tip: t.title, command: .tool(t))
+                    toolButtons[t] = add(symbol: t.symbol, tip: "\(t.title) \(t.key.uppercased())", command: .tool(t))
                 }
             }
             separator()
             undoButton = add(symbol: "arrow.uturn.backward", tip: "撤销 ⌘Z", command: .undo)
             separator()
             add(symbol: "xmark", tip: "取消 Esc", command: .cancel, tint: ToolbarStyle.cancel, weight: .medium, size: 21)
-            add(symbol: "rectangle.expand.vertical", tip: "长截图（滚动截图）", command: .scroll)
+            scrollButton = add(symbol: "rectangle.expand.vertical", tip: "长截图（滚动截图）", command: .scroll)
             add(symbol: "tray.and.arrow.down", tip: "保存 ⌘S", command: .save)
             add(symbol: "doc.on.doc", tip: "复制到剪贴板 ↩ / ⌘C", command: .copy)
         }
@@ -227,15 +235,31 @@ final class ToolbarView: HUDBackgroundView {
         }
     }
 
+    /// 历史截图没有可滚动的画面
+    func hideScroll() {
+        guard scrollButton?.isHidden == false else { return }
+        scrollButton?.isHidden = true
+        layoutSubtreeIfNeeded()
+        setFrameSize(stack.fittingSize)
+    }
+
+    func setAutoScrolling(_ on: Bool) {
+        guard let b = autoScrollButton else { return }
+        b.image = symbolImage(on ? "pause.fill" : "play.fill")
+        b.toolTip = on ? "停止自动滚动" : "自动滚动"
+        b.isActive = on
+        b.contentTintColor = on ? ToolbarStyle.active : ToolbarStyle.icon
+    }
+
     func setUndoEnabled(_ enabled: Bool) {
         undoButton?.isEnabled = enabled
         undoButton?.alphaValue = enabled ? 1 : ToolbarStyle.disabledAlpha
     }
 }
 
-/// 主工具栏下方的文字工具条：提取文字、翻译（带文字标签，结果显示在选区旁的卡片里）
+/// 主工具栏下方的文字工具条：提取文字、翻译（结果显示在选区旁的卡片里）、自动打码
 final class TextToolBarView: HUDBackgroundView {
-    enum Item { case recognize, translate }
+    enum Item: Int { case recognize, translate, redact, backdrop, cutout }
 
     var onCommand: ((ToolbarCommand) -> Void)?
     private let stack = NSStackView()
@@ -259,6 +283,9 @@ final class TextToolBarView: HUDBackgroundView {
         ])
         buttons[.recognize] = add(symbol: "text.viewfinder", title: "提取文字", item: .recognize)
         buttons[.translate] = add(symbol: "character.bubble", title: "翻译", item: .translate)
+        buttons[.redact] = add(symbol: "eye.slash", title: "自动打码", item: .redact)
+        buttons[.backdrop] = add(symbol: "photo.on.rectangle.angled", title: "背景美化", item: .backdrop)
+        buttons[.cutout] = add(symbol: "person.and.background.dotted", title: "抠图", item: .cutout)
         layoutSubtreeIfNeeded()
         setFrameSize(stack.fittingSize)
         setActive(nil)
@@ -275,7 +302,7 @@ final class TextToolBarView: HUDBackgroundView {
     private func add(symbol: String, title: String, item: Item) -> HoverButton {
         let b = HoverButton(title: title, target: self, action: #selector(clicked(_:)))
         b.isBordered = false
-        b.tag = item == .recognize ? 0 : 1
+        b.tag = item.rawValue
         b.image = symbolImage(symbol, size: 16)
         b.imagePosition = .imageLeading
         b.imageHugsTitle = true
@@ -292,7 +319,28 @@ final class TextToolBarView: HUDBackgroundView {
     }
 
     @objc private func clicked(_ sender: NSButton) {
-        onCommand?(sender.tag == 0 ? .recognizeText : .translate)
+        switch Item(rawValue: sender.tag) {
+        case .recognize: onCommand?(.recognizeText)
+        case .translate: onCommand?(.translate)
+        case .redact: showRedactions(from: sender)
+        case .backdrop: onCommand?(.backdrop)
+        case .cutout: onCommand?(.cutout)
+        case nil: break
+        }
+    }
+
+    private func showRedactions(from button: NSButton) {
+        let menu = NSMenu()
+        for (i, title) in ["敏感信息（电话、证件号、密钥等）", "人脸", "全部文字"].enumerated() {
+            let item = menu.addItem(withTitle: title, action: #selector(redact(_:)), keyEquivalent: "")
+            item.target = self
+            item.tag = i
+        }
+        menu.popUp(positioning: nil, at: NSPoint(x: 0, y: button.isFlipped ? button.bounds.maxY + 4 : -4), in: button)
+    }
+
+    @objc private func redact(_ item: NSMenuItem) {
+        onCommand?(.redact([.sensitive, .faces, .allText][item.tag]))
     }
 
     /// 高亮当前结果卡片对应的按钮
@@ -352,10 +400,14 @@ private extension NSImage {
     }
 }
 
-/// 颜色 / 粗细选择行
+/// 画法 / 粗细 / 颜色选择行
 final class StyleBarView: HUDBackgroundView {
     var onCommand: ((ToolbarCommand) -> Void)?
     private let stack = NSStackView()
+    private var variantButtons: [HoverButton] = []
+    private var variantTool: AnnotationTool?
+    private let variantSeparator = StyleBarView.separator()
+    private let colorSeparator = StyleBarView.separator()
     private var sizeButtons: [SwatchButton] = []
     private var colorButtons: [SwatchButton] = []
 
@@ -374,18 +426,13 @@ final class StyleBarView: HUDBackgroundView {
             stack.topAnchor.constraint(equalTo: topAnchor),
             stack.bottomAnchor.constraint(equalTo: bottomAnchor),
         ])
+        stack.addArrangedSubview(variantSeparator)
         for (i, d) in [CGFloat(5), 9, 13].enumerated() {
             let b = SwatchButton(kind: .size(d), tag: i, target: self, action: #selector(sizeClicked(_:)))
             sizeButtons.append(b)
             stack.addArrangedSubview(b)
         }
-        let sep = NSView()
-        sep.wantsLayer = true
-        sep.layer?.backgroundColor = NSColor(white: 1, alpha: 0.18).cgColor
-        sep.translatesAutoresizingMaskIntoConstraints = false
-        sep.widthAnchor.constraint(equalToConstant: 1).isActive = true
-        sep.heightAnchor.constraint(equalToConstant: 16).isActive = true
-        stack.addArrangedSubview(sep)
+        stack.addArrangedSubview(colorSeparator)
         for (i, c) in AnnotationPalette.colors.enumerated() {
             let b = SwatchButton(kind: .color(c), tag: i, target: self, action: #selector(colorClicked(_:)))
             colorButtons.append(b)
@@ -395,26 +442,78 @@ final class StyleBarView: HUDBackgroundView {
         custom.toolTip = "自定义颜色"
         colorButtons.append(custom)
         stack.addArrangedSubview(custom)
-        setFrameSize(stack.fittingSize)
-        layer?.cornerRadius = frame.height / 2
-        refresh(showColors: true)
+        refresh(tool: nil)
     }
 
     required init?(coder: NSCoder) { fatalError() }
 
-    /// 有选中的标注时显示它的颜色和粗细，否则显示下一笔要用的
-    func refresh(showColors: Bool, selected: Annotation? = nil) {
+    private static func separator() -> NSView {
+        let v = NSView()
+        v.wantsLayer = true
+        v.layer?.backgroundColor = NSColor(white: 1, alpha: 0.18).cgColor
+        v.translatesAutoresizingMaskIntoConstraints = false
+        v.widthAnchor.constraint(equalToConstant: 1).isActive = true
+        v.heightAnchor.constraint(equalToConstant: 16).isActive = true
+        return v
+    }
+
+    /// 有选中的标注时显示它的样式，否则显示下一笔要用的
+    func refresh(tool: AnnotationTool?, selected: Annotation? = nil) {
+        let tool = selected?.tool ?? tool
+        // 已画好的马赛克不能在涂抹和框选之间转换
+        let variants = selected?.tool.hides == true ? [] : tool?.variants ?? []
+        if variantTool != tool || variantButtons.count != variants.count {
+            variantTool = tool
+            variantButtons.forEach { $0.removeFromSuperview() }
+            variantButtons = variants.enumerated().map { i, variant in
+                let b = HoverButton(title: "", target: self, action: #selector(variantClicked(_:)))
+                b.isBordered = false
+                b.tag = i
+                b.toolTip = variant.title
+                b.setAccessibilityLabel(variant.title)
+                if let image = symbolImage(variant.symbol, size: 14) {
+                    b.image = image
+                    b.imagePosition = .imageOnly
+                } else {
+                    b.attributedTitle = NSAttributedString(string: variant.symbol, attributes: [.font: NSFont.systemFont(ofSize: 15)])   // 贴纸直接显示表情
+                }
+                b.wantsLayer = true
+                b.layer?.cornerRadius = 6
+                b.translatesAutoresizingMaskIntoConstraints = false
+                b.widthAnchor.constraint(equalToConstant: 28).isActive = true
+                b.heightAnchor.constraint(equalToConstant: 24).isActive = true
+                stack.insertArrangedSubview(b, at: i)
+                return b
+            }
+        }
+        let current = selected?.variant ?? tool.map(AppSettings.annotationVariant) ?? 0
+        for b in variantButtons {
+            b.isActive = b.tag == current
+            b.contentTintColor = b.tag == current ? ToolbarStyle.active : ToolbarStyle.icon
+        }
+        let showSizes = tool != .spotlight && !(tool?.hides == true && current >= 1)
+        let showColors = tool?.usesColor ?? true
         let color = selected.map { AnnotationPalette.index(of: $0.color) } ?? AppSettings.annotationColorIndex
         let size = selected.map { AnnotationPalette.sizes(for: $0.tool).firstIndex(of: $0.size) ?? -1 } ?? AppSettings.annotationSize
         colorButtons.last?.customColor = color == AnnotationPalette.customIndex ? selected?.color ?? AppSettings.customColor : AppSettings.customColor
-        sizeButtons.forEach { $0.isOn = $0.tag == size; $0.needsDisplay = true }
+        for b in sizeButtons {
+            b.isOn = b.tag == size
+            b.isHidden = !showSizes
+            b.toolTip = tool == .magnifier ? "放大 \(AnnotationPalette.magnifierZooms[b.tag].formatted()) 倍" : nil
+            b.needsDisplay = true
+        }
         colorButtons.forEach { $0.isOn = $0.tag == color; $0.isHidden = !showColors; $0.needsDisplay = true }
-        stack.arrangedSubviews.first { !($0 is SwatchButton) }?.isHidden = !showColors
+        variantSeparator.isHidden = variants.isEmpty || !showSizes
+        colorSeparator.isHidden = !showColors
         layoutSubtreeIfNeeded()
         setFrameSize(stack.fittingSize)
         layer?.cornerRadius = frame.height / 2
     }
 
+    /// 选中的标注没有可调的样式（如框选的马赛克）时不必显示这一行
+    static func isUseful(tool: AnnotationTool, selected: Annotation?) -> Bool { selected?.isArea != true }
+
+    @objc private func variantClicked(_ b: NSButton) { onCommand?(.variant(b.tag)) }
     @objc private func sizeClicked(_ b: NSButton) { onCommand?(.size(b.tag)) }
     @objc private func colorClicked(_ b: NSButton) { onCommand?(.color(b.tag)) }
 }

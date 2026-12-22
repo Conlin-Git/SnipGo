@@ -14,9 +14,11 @@ final class RecordingSession: NSObject, SCStreamDelegate {
     static var isRecording: Bool { current != nil }
 
     private let snapshot: ScreenSnapshot
+    private let display: SCDisplay
     private let rect: CGRect          // 屏幕本地坐标
     private var outputURL: URL?
     private var monitors = [Any]()
+    private var info = RecordingInfo()
     private var pauseDate: Date?
     private var excluded: TimeInterval = 0
     private var countdown = 0
@@ -37,6 +39,9 @@ final class RecordingSession: NSObject, SCStreamDelegate {
         tick()
     }
     private var boundaries: [RecordingBoundary] = []
+    private var keys: KeystrokeOverlay?
+    private var camera: CameraOverlay?
+    private var region: CGRect { rect.offsetBy(dx: snapshot.screen.frame.minX, dy: snapshot.screen.frame.minY) }
     private var stream: SCStream?
     private let rawURL: URL
     private var recorder: RecordingWriter?
@@ -50,8 +55,8 @@ final class RecordingSession: NSObject, SCStreamDelegate {
     private var stopping = false
 
     static func start(snapshot: ScreenSnapshot, rect: CGRect) {
-        guard current == nil else { return }
-        let session = RecordingSession(snapshot: snapshot, rect: rect)
+        guard current == nil, let display = snapshot.display else { return }
+        let session = RecordingSession(snapshot: snapshot, display: display, rect: rect)
         current = session
         session.showBoundaries()
         NotificationCenter.default.post(name: .recordingStateChanged, object: nil)
@@ -85,8 +90,9 @@ final class RecordingSession: NSObject, SCStreamDelegate {
         }
     }
 
-    private init(snapshot: ScreenSnapshot, rect: CGRect) {
+    private init(snapshot: ScreenSnapshot, display: SCDisplay, rect: CGRect) {
         self.snapshot = snapshot
+        self.display = display
         self.rect = rect
         let directory = AppSettings.saveDirectory
         try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
@@ -125,6 +131,16 @@ final class RecordingSession: NSObject, SCStreamDelegate {
         }
 
         guard !stopping else { complete(saved: false); return }
+        // 摄像头和按键提示是普通浮窗，和桌面一起被录进去，要在开始采集前显示
+        if AppSettings.recordCamera {
+            if await Permissions.ensureCamera(), let overlay = CameraOverlay(region: region) {
+                camera = overlay
+            } else {
+                CopyToast.show("无法使用摄像头，将只录制屏幕", success: false, near: CGPoint(x: region.midX, y: region.midY))
+            }
+        }
+        if AppSettings.recordShowKeys { keys = KeystrokeOverlay(region: region) }
+        guard !stopping else { complete(saved: false); return }
         if UserDefaults.standard.bool(forKey: "recordCountdown") {
             for seconds in [3, 2, 1] {
                 guard !stopping else { complete(saved: false); return }
@@ -136,10 +152,10 @@ final class RecordingSession: NSObject, SCStreamDelegate {
             guard !stopping else { complete(saved: false); return }
         }
         let screens = NSScreen.screens
-        guard screens.contains(where: { ScreenSnapshotter.displayID(of: $0) == snapshot.display.displayID }) else {
+        guard screens.contains(where: { ScreenSnapshotter.displayID(of: $0) == display.displayID }) else {
             throw NSError(domain: "SnipGo", code: 4, userInfo: [NSLocalizedDescriptionKey: "录制屏幕已断开，请重新选择屏幕。"])
         }
-        let filter = try await RecordingBoundary.captureFilter(for: snapshot.display, excluding: boundaries)
+        let filter = try await RecordingBoundary.captureFilter(for: display, excluding: boundaries)
         guard !stopping else { complete(saved: false); return }
         let scale = filter.pointPixelScale > 0 ? CGFloat(filter.pointPixelScale) : snapshot.screen.backingScaleFactor
         let refresh = snapshot.screen.maximumFramesPerSecond
@@ -154,7 +170,6 @@ final class RecordingSession: NSObject, SCStreamDelegate {
         cfg.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(fps))
         var pointer: RecordingPointer?
         if AppSettings.recordShowClicks {
-            let region = rect.offsetBy(dx: snapshot.screen.frame.minX, dy: snapshot.screen.frame.minY)
             pointer = RecordingPointer(region: region)
         }
         let color: RecordingColor = snapshot.screen.colorSpace?.cgColorSpace?.isWideGamutRGB == true ? .displayP3 : .rec709
@@ -185,6 +200,11 @@ final class RecordingSession: NSObject, SCStreamDelegate {
         guard Self.current === self else { try? await s.stopCapture(); return }
         startDate = Date()
         if stopping { finishRecording(); return }
+        // 记下点击位置，剪辑时可以据此自动放大
+        info.density = CGFloat(cfg.width) / max(rect.width, 1)
+        let note: (NSEvent) -> Void = { [weak self] _ in MainActor.assumeIsolated { self?.noteClick(NSEvent.mouseLocation) } }
+        if let global = NSEvent.addGlobalMonitorForEvents(matching: .leftMouseDown, handler: note) { monitors.append(global) }
+        if let local = NSEvent.addLocalMonitorForEvents(matching: .leftMouseDown, handler: { note($0); return $0 }) { monitors.append(local) }
         if pointer != nil {
             let mask: NSEvent.EventTypeMask = [.leftMouseDown, .leftMouseUp, .rightMouseDown, .rightMouseUp,
                 .otherMouseDown, .otherMouseUp, .leftMouseDragged, .rightMouseDragged, .otherMouseDragged]
@@ -203,8 +223,13 @@ final class RecordingSession: NSObject, SCStreamDelegate {
         tick()
     }
 
+    private func noteClick(_ point: CGPoint) {
+        guard !paused, !stopping, region.contains(point) else { return }
+        info.clicks.append(RecordedClick(time: elapsed, point: CGPoint(x: (point.x - region.minX) / region.width, y: (point.y - region.minY) / region.height)))
+    }
+
     @objc private func screenChanged() {
-        if !NSScreen.screens.contains(where: { ScreenSnapshotter.displayID(of: $0) == snapshot.display.displayID }) {
+        if !NSScreen.screens.contains(where: { ScreenSnapshotter.displayID(of: $0) == display.displayID }) {
             requestStop(error: RecordingWriter.error("录制的显示器已断开。"))
         }
     }
@@ -277,7 +302,7 @@ final class RecordingSession: NSObject, SCStreamDelegate {
 
     private func showBoundaries() {
         boundaries = NSScreen.screens.map { screen in
-            let recordingHere = ScreenSnapshotter.displayID(of: screen) == snapshot.display.displayID
+            let recordingHere = ScreenSnapshotter.displayID(of: screen) == display.displayID
             let panel = RecordingBoundary(screen: screen, localRect: recordingHere ? rect : nil)
             panel.displayIfNeeded()
             panel.orderFrontRegardless()
@@ -286,6 +311,10 @@ final class RecordingSession: NSObject, SCStreamDelegate {
     }
 
     private func hideBoundaries() {
+        keys?.close()
+        keys = nil
+        camera?.close()
+        camera = nil
         for panel in boundaries {
             panel.orderOut(nil)
             panel.close()
@@ -303,7 +332,9 @@ final class RecordingSession: NSObject, SCStreamDelegate {
         NotificationCenter.default.post(name: .recordingStateChanged, object: nil)
         if saved, let outputURL {
             ImageOutput.playCaptureSound()
-            NSWorkspace.shared.activateFileViewerSelecting([outputURL])
+            if AppSettings.recordsGIF { GIFExportPanel.run(outputURL, removesSource: true) }
+            else if AppSettings.recordOpensEditor { RecordingEditor.show(outputURL, info: info) }
+            else { NSWorkspace.shared.activateFileViewerSelecting([outputURL]) }
         }
     }
 

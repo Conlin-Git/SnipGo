@@ -39,14 +39,14 @@ final class ImageOutputTests: XCTestCase {
         let capture = try await ImageOutput.prepare(longImage, pointSize: size)
 
         do {
-            _ = try await ImageOutput.save(longImage, pointSize: size, prepared: capture, directory: blocked, jpg: false)
+            _ = try await ImageOutput.save(longImage, pointSize: size, prepared: capture, directory: blocked, format: .png)
             XCTFail("Expected an error when saving inside a regular file")
         } catch {
             XCTAssertEqual(try Data(contentsOf: blocked), Data([123]))
         }
 
-        let first = try await ImageOutput.save(longImage, pointSize: size, prepared: capture, directory: root, jpg: false)
-        let second = try await ImageOutput.save(longImage, pointSize: size, prepared: capture, directory: root, jpg: false)
+        let first = try await ImageOutput.save(longImage, pointSize: size, prepared: capture, directory: root, format: .png)
+        let second = try await ImageOutput.save(longImage, pointSize: size, prepared: capture, directory: root, format: .png)
         XCTAssertNotEqual(first, second)
         let expected = try Data(contentsOf: capture.url)
         XCTAssertEqual(try Data(contentsOf: first), expected)
@@ -59,7 +59,7 @@ final class ImageOutputTests: XCTestCase {
         defer { try? FileManager.default.removeItem(at: root) }
         let image = makeImage()
         let url = try await ImageOutput.save(image, pointSize: CGSize(width: 64, height: 32),
-                                             prepared: nil, directory: root, jpg: true)
+                                             prepared: nil, directory: root, format: .jpg)
         let source = try XCTUnwrap(CGImageSourceCreateWithURL(url as CFURL, nil))
         let decoded = try XCTUnwrap(CGImageSourceCreateImageAtIndex(source, 0, nil))
         XCTAssertEqual(url.pathExtension, "jpg")
@@ -128,7 +128,7 @@ final class ImageOutputTests: XCTestCase {
         let result = try XCTUnwrap(composed)
         let pointSize = CGSize(width: width / 2, height: height / 2)
         let prepared = try await ImageOutput.prepare(result, pointSize: pointSize)
-        let url = try await ImageOutput.save(result, pointSize: pointSize, prepared: prepared, directory: root, jpg: false)
+        let url = try await ImageOutput.save(result, pointSize: pointSize, prepared: prepared, directory: root, format: .png)
         let source = try XCTUnwrap(CGImageSourceCreateWithURL(url as CFURL, nil))
         let saved = try XCTUnwrap(CGImageSourceCreateImageAtIndex(source, 0, nil))
 

@@ -77,6 +77,21 @@ final class TextPanelModel: ObservableObject {
         }
     }
 
+    /// 识字完成后交出每段文字的位置
+    var onRecognized: (([TextFragment]) -> Void)?
+    /// 译文覆盖原图：打开时交出已翻译的段落，关闭时交出 nil。没有设置时界面不显示这个选项。
+    var onCover: (([RecognizedText.Unit]?) -> Void)?
+    @Published var covers = AppSettings.translationCovers {
+        didSet {
+            guard covers != oldValue else { return }
+            AppSettings.translationCovers = covers
+            onCover?(covers && !translatedUnits.isEmpty ? translatedUnits : nil)
+        }
+    }
+    /// 换成译文、并且知道原文位置的段落
+    @Published private(set) var translatedUnits: [RecognizedText.Unit] = []
+    var canCover: Bool { onCover != nil && !translatedUnits.isEmpty }
+
     private var userPickedTarget = false
     private var recognized = RecognizedText.empty
     /// 每次发起翻译加一，晚到的旧结果据此丢弃
@@ -89,7 +104,7 @@ final class TextPanelModel: ObservableObject {
         let target: String
         var units: [RecognizedText.Unit]
         var groups: [(source: String, indices: [Int])]
-        var translated = false
+        var translated = Set<Int>()
         var skipped: [String]
         var lastError: Error?
     }
@@ -110,6 +125,7 @@ final class TextPanelModel: ObservableObject {
         do {
             let fragments = try await TextRecognizer.recognize(image)
             recognized = TextLayout.analyze(fragments)
+            onRecognized?(fragments)
             table = TextLayout.tableRows(fragments)
             sourceText = recognized.text
         } catch {
@@ -205,8 +221,8 @@ final class TextPanelModel: ObservableObject {
             for response in responses {
                 guard let i = response.clientIdentifier.flatMap({ Int($0) }) else { continue }
                 job?.units[i].text = response.targetText
+                job?.translated.insert(i)
             }
-            job?.translated = true
         } catch {
             guard current.run == translationRun else { return }
             job?.skipped.append(group.source)
@@ -220,7 +236,9 @@ final class TextPanelModel: ObservableObject {
         guard let job else { return }
         self.job = nil
         isTranslating = false
-        guard job.translated else {
+        translatedUnits = job.translated.sorted().map { job.units[$0] }.filter { !$0.lines.isEmpty }
+        if covers { onCover?(translatedUnits.isEmpty ? nil : translatedUnits) }
+        guard !job.translated.isEmpty else {
             translatedText = ""
             translateError = "翻译失败：\(job.lastError?.localizedDescription ?? "没有返回译文")"
             return
@@ -475,6 +493,9 @@ struct TextCardView: View {
                 Label(hint, systemImage: "checkmark.circle.fill").font(.system(size: 12)).foregroundStyle(.green)
             } else if model.mode == .recognize && !model.table.isEmpty {
                 Button(model.viewingTable ? "返回文字" : "表格预览") { model.toggleTable() }
+            } else if model.mode == .translate && model.canCover {
+                Toggle("覆盖原图", isOn: $model.covers).toggleStyle(.checkbox).font(.system(size: 13))
+                    .help(model.translateNotice ?? "把译文排在原文的位置，复制和保存时一并输出")
             } else {
                 Text(model.mode == .recognize ? "系统离线识别" : model.translateNotice ?? "系统离线翻译").font(.system(size: 12)).foregroundStyle(.tertiary)
             }

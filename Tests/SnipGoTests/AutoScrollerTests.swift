@@ -1,0 +1,93 @@
+import CoreGraphics
+import SnipCore
+import XCTest
+@testable import SnipGo
+
+@MainActor
+final class AutoScrollerTests: XCTestCase {
+    /// 一张虚拟网页：滚动后立刻把当前画面交给真正的拼接器
+    @MainActor private final class Page {
+        let width = 320, height: Int, view: Int
+        let pixels: [UInt8]
+        var y = 0
+        var maximum: Int
+        let stitcher = ScrollStitcher()
+        weak var scroller: AutoScroller?
+        var inside = true
+        var posted = 0
+
+        init(height: Int, view: Int) {
+            self.height = height
+            self.view = view
+            maximum = height - view
+            var seed: UInt64 = 7
+            var data = [UInt8](repeating: 255, count: 320 * height * 4)
+            for row in 0..<height where row / 14 % 2 == 0 {
+                for x in 0..<320 {
+                    if x % 9 == 0 || row % 14 == 0 { seed = seed &* 6364136223846793005 &+ 1442695040888963407 }
+                    let v = UInt8(truncatingIfNeeded: seed >> 40)
+                    for c in 0..<3 { data[(row * 320 + x) * 4 + c] = v }
+                }
+            }
+            pixels = data
+        }
+
+        func feed() {
+            let bytes = Array(pixels[(y * width * 4)..<((y + view) * width * 4)])
+            let image = CGImage(width: width, height: view, bitsPerComponent: 8, bitsPerPixel: 32, bytesPerRow: width * 4,
+                                space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.noneSkipFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue),
+                                provider: CGDataProvider(data: Data(bytes) as CFData)!, decode: nil, shouldInterpolate: false, intent: .defaultIntent)!
+            let result = stitcher.process(CGImageFrame(image))
+            scroller?.totalHeight = stitcher.totalHeight
+            scroller?.missedFrames = result == .rejected ? (scroller?.missedFrames ?? 0) + 1 : 0
+        }
+    }
+
+    private func run(_ page: Page, prepare: (AutoScroller) -> Void = { _ in }) async -> AutoScroller.Stop? {
+        var reason: AutoScroller.Stop?
+        let scroller = AutoScroller(viewHeight: CGFloat(page.view), environment: .init(scroll: { distance in
+            page.posted += 1
+            page.y = min(page.maximum, page.y + Int(distance))
+            page.feed()
+        }, pointerInside: { page.inside }, sleep: { _ in await Task.yield() }))
+        page.scroller = scroller
+        page.feed()
+        scroller.onStop = { reason = $0 }
+        prepare(scroller)
+        scroller.start()
+        let end = Date().addingTimeInterval(20)
+        while reason == nil, Date() < end { await Task.yield() }
+        return reason
+    }
+
+    func testScrollsToTheEndWithoutGaps() async {
+        let page = Page(height: 4000, view: 400)
+        let reason = await run(page)
+        XCTAssertEqual(reason, .bottom)
+        XCTAssertEqual(page.stitcher.totalHeight, 4000, "整页都要接上，不多不少")
+    }
+
+    func testPausesWhilePointerIsOutside() async {
+        let page = Page(height: 3000, view: 400)
+        page.inside = false
+        let reason = await run(page) { scroller in
+            Task {
+                for _ in 0..<50 { await Task.yield() }
+                XCTAssertEqual(page.posted, 0, "鼠标不在选区时不能滚动别的窗口")
+                XCTAssertTrue(scroller.isRunning)
+                page.inside = true
+            }
+        }
+        XCTAssertEqual(reason, .bottom)
+        XCTAssertEqual(page.stitcher.totalHeight, 3000)
+    }
+
+    func testStopsOnRequestAndAtLimit() async {
+        let page = Page(height: 3000, view: 400)
+        let user = await run(page) { scroller in Task { await Task.yield(); scroller.stop() } }
+        XCTAssertEqual(user, .user)
+        let other = Page(height: 3000, view: 400)
+        let limit = await run(other) { scroller in Task { await Task.yield(); scroller.reachedLimit = true } }
+        XCTAssertEqual(limit, .limit)
+    }
+}

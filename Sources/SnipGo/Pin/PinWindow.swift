@@ -14,7 +14,8 @@ enum PinManager {
     ///   - pointSize: 100% 缩放时的尺寸（pt）
     ///   - lossless: 长截图保存为无损 PNG
     ///   - remember: 是否加入最近截图
-    static func pin(_ image: CGImage, frame: NSRect, pointSize: NSSize, lossless: Bool = false, remember: Bool = true) {
+    static func pin(_ image: CGImage, frame: NSRect, pointSize: NSSize, lossless: Bool = false, remember: Bool = true,
+                    edit: EditSource? = nil) {
         let screen = NSScreen.screens.first { $0.frame.intersects(frame) } ?? NSScreen.main ?? NSScreen.screens[0]
         let visible = screen.visibleFrame
         // 太大的图（如长图）先缩小到屏幕内
@@ -28,7 +29,7 @@ enum PinManager {
         windows.append(w)
         w.orderFrontRegardless()
         w.makeKey()
-        if remember { w.addToHistory() }
+        if remember { w.addToHistory(edit) }
     }
 
     static func remove(_ w: PinWindow) {
@@ -102,7 +103,7 @@ final class PinWindow: NSPanel {
         setZoom(zoom * factor, anchor: anchor)
     }
 
-    func addToHistory() {
+    func addToHistory(_ edit: EditSource? = nil) {
         let image = self.image
         let size = baseSize
         preparingFile = Task { [weak self] in
@@ -110,7 +111,7 @@ final class PinWindow: NSPanel {
             self?.preparingFile = nil
             guard let self, self.isVisible, let file else { return nil }
             self.captureFile = file
-            RecentCaptures.shared.add(file)
+            RecentCaptures.shared.add(file, edit: edit)
             return file
         }
     }
@@ -145,7 +146,7 @@ final class PinWindow: NSPanel {
             do {
                 let file = await preparedFile()
                 let url = try await ImageOutput.save(image, pointSize: baseSize, prepared: file,
-                                                     jpg: !lossless && AppSettings.imageFormat == "jpg")
+                                                     format: lossless ? .png : AppSettings.imageFormat)
                 ImageOutput.playCaptureSound()
                 NSWorkspace.shared.activateFileViewerSelecting([url])
             } catch {

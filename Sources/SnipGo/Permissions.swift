@@ -72,6 +72,15 @@ enum Permissions {
         }
     }
 
+    /// 摄像头权限
+    static func ensureCamera() async -> Bool {
+        switch AVCaptureDevice.authorizationStatus(for: .video) {
+        case .authorized: return true
+        case .notDetermined: return await AVCaptureDevice.requestAccess(for: .video)
+        default: return false
+        }
+    }
+
     /// 麦克风权限
     static func ensureMicrophone() async -> Bool {
         switch AVCaptureDevice.authorizationStatus(for: .audio) {

@@ -62,18 +62,11 @@ enum TextRecognizer {
     private static func recognizeSync(_ source: CGImage) throws -> [TextFragment] {
         // 小字：先放大 2 倍再识别
         let image = source.height < 64 ? (upscaled(source, factor: 2) ?? source) : source
-        let request = VNRecognizeTextRequest()
-        request.recognitionLevel = .accurate
-        request.usesLanguageCorrection = true
-        request.automaticallyDetectsLanguage = true
-        let supported = (try? request.supportedRecognitionLanguages()) ?? []
-        let languages = preferredLanguages.filter { supported.contains($0) }
-        if !languages.isEmpty { request.recognitionLanguages = languages }
-
+        let request = textRequest()
         let handler = VNImageRequestHandler(cgImage: image, options: [:])
         try handler.perform([request])
 
-        let w = Double(image.width), h = Double(image.height)
+        let w = Double(source.width), h = Double(source.height)   // 坐标按原图给出，不受放大影响
         let fragments: [TextFragment] = (request.results ?? []).compactMap { obs in
             guard let text = obs.topCandidates(1).first?.string else { return nil }
             let b = obs.boundingBox   // 归一化坐标，左下角为原点
@@ -82,6 +75,83 @@ enum TextRecognizer {
                                 maxX: Double(b.maxX) * w, maxY: (1 - Double(b.minY)) * h)
         }
         return fragments
+    }
+
+    enum Redaction { case sensitive, faces, allText }
+
+    /// 需要打码的区域（像素，左上角为原点），以及命中的类别名称
+    static func redactions(in image: CGImage, _ target: Redaction) async throws -> (rects: [CGRect], kinds: [String]) {
+        try await Task.detached(priority: .userInitiated) {
+            var rects: [CGRect] = [], kinds: [String] = []
+            let full = CGRect(x: 0, y: 0, width: image.width, height: image.height)
+            for tile in tiles(height: image.height) {
+                try autoreleasepool {
+                    let area = CGRect(x: 0, y: tile.lowerBound, width: image.width, height: tile.count)
+                    guard let part = image.cropping(to: area) else { throw CocoaError(.fileReadUnknown) }
+                    let found = target == .faces ? try faces(in: part) : try textRects(in: part, sensitiveOnly: target == .sensitive, kinds: &kinds)
+                    for var rect in found {
+                        rect = rect.offsetBy(dx: 0, dy: area.minY).insetBy(dx: -rect.height * 0.12, dy: -rect.height * 0.1).integral.intersection(full)
+                        // 分段的重叠区会识别两次
+                        if !rect.isEmpty, !rects.contains(where: { $0.insetBy(dx: -4, dy: -4).contains(rect) }) { rects.append(rect) }
+                    }
+                }
+            }
+            return (rects, kinds)
+        }.value
+    }
+
+    private static func faces(in image: CGImage) throws -> [CGRect] {
+        let request = VNDetectFaceRectanglesRequest()
+        try VNImageRequestHandler(cgImage: image, options: [:]).perform([request])
+        return (request.results ?? []).map { pixels($0.boundingBox, in: image).insetBy(dx: -CGFloat(image.width) * $0.boundingBox.width * 0.08, dy: -CGFloat(image.height) * $0.boundingBox.height * 0.12) }
+    }
+
+    private static func textRects(in source: CGImage, sensitiveOnly: Bool, kinds: inout [String]) throws -> [CGRect] {
+        let image = source.height < 64 ? (upscaled(source, factor: 2) ?? source) : source
+        let request = textRequest()
+        request.usesLanguageCorrection = false   // 号码和密钥不是词语，纠正反而会改错
+        try VNImageRequestHandler(cgImage: image, options: [:]).perform([request])
+        let items = (request.results ?? []).compactMap { o in o.topCandidates(1).first.map { (o.boundingBox, $0) } }
+        guard sensitiveOnly else { return items.map { pixels($0.0, in: source) } }
+        let fragments = items.map { box, text -> TextFragment in
+            let r = pixels(box, in: source)
+            return TextFragment(text: text.string, minX: r.minX, minY: r.minY, maxX: r.maxX, maxY: r.maxY)
+        }
+        var rects: [CGRect] = []
+        for hit in SensitiveText.hits(in: fragments) {
+            if !kinds.contains(hit.kind.title) { kinds.append(hit.kind.title) }
+            for piece in hit.pieces {
+                let (box, text) = items[piece.fragment]
+                let start = text.string.index(text.string.startIndex, offsetBy: piece.characters.lowerBound)
+                let end = text.string.index(text.string.startIndex, offsetBy: piece.characters.upperBound)
+                // Vision 按词给出位置，再与按字宽估算的范围取并集，宁多勿漏；汉字按两个半角宽计
+                let whole = pixels(box, in: source)
+                func width(_ part: Substring) -> CGFloat { CGFloat(TextLayout.visualLength(String(part))) }
+                let unit = whole.width / max(width(text.string[...]), 1)
+                let guess = CGRect(x: whole.minX + unit * width(text.string[..<start]), y: whole.minY,
+                                   width: unit * width(text.string[start..<end]), height: whole.height)
+                let exact = (try? text.boundingBox(for: start..<end)).flatMap { $0 }.map { pixels($0.boundingBox, in: source) }
+                rects.append(exact.map { $0.union(guess).intersection(whole) } ?? guess)
+            }
+        }
+        return rects
+    }
+
+    /// Vision 的归一化坐标（左下角为原点）→ 像素（左上角为原点）
+    private static func pixels(_ box: CGRect, in image: CGImage) -> CGRect {
+        let w = CGFloat(image.width), h = CGFloat(image.height)
+        return CGRect(x: box.minX * w, y: (1 - box.maxY) * h, width: box.width * w, height: box.height * h)
+    }
+
+    private static func textRequest() -> VNRecognizeTextRequest {
+        let request = VNRecognizeTextRequest()
+        request.recognitionLevel = .accurate
+        request.usesLanguageCorrection = true
+        request.automaticallyDetectsLanguage = true
+        let supported = (try? request.supportedRecognitionLanguages()) ?? []
+        let languages = preferredLanguages.filter { supported.contains($0) }
+        if !languages.isEmpty { request.recognitionLanguages = languages }
+        return request
     }
 
     /// 图中的二维码和条形码内容，按从上到下的顺序去重
