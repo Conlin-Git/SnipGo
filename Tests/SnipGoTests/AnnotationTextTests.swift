@@ -52,7 +52,7 @@ final class AnnotationTextTests: XCTestCase {
 
     @MainActor
     func testHistoryAndPrefix() async {
-        let canvas = CaptureCanvas(mode: .screenshot, windowRects: [])
+        let canvas = CaptureCanvas(mode: .screenshot)
         let step = Annotation(tool: .step, color: .red, width: 3, points: [.zero], number: 1)
         for _ in 0..<52 { canvas.changeAnnotations { $0.append(step) } }
         for _ in 0..<52 { canvas.undoAnnotationChange() }
@@ -73,7 +73,7 @@ final class AnnotationTextTests: XCTestCase {
         guard let screen = NSScreen.main, let display = content.displays.first else { throw XCTSkip("需要显示器") }
         let bitmap = try XCTUnwrap(CGContext(data: nil, width: 500, height: 400, bitsPerComponent: 8, bytesPerRow: 0,
                                              space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
-        let canvas = CaptureCanvas(mode: .screenshot, windowRects: [])
+        let canvas = CaptureCanvas(mode: .screenshot)
         defer { canvas.detachViews() }
         let snapshot = ScreenSnapshot(screen: screen, display: display, image: try XCTUnwrap(bitmap.makeImage()))
         let view = SelectionView(snapshot: snapshot, canvas: canvas)

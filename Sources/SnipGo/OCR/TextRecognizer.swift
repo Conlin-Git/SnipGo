@@ -84,6 +84,25 @@ enum TextRecognizer {
         return fragments
     }
 
+    /// 图中的二维码和条形码内容，按从上到下的顺序去重
+    static func codes(in image: CGImage) async -> [String] {
+        await Task.detached(priority: .userInitiated) {
+            let request = VNDetectBarcodesRequest()
+            request.symbologies = [.qr, .microQR, .aztec, .dataMatrix, .pdf417, .ean13, .ean8, .code128, .code39]
+            try? VNImageRequestHandler(cgImage: image, options: [:]).perform([request])
+            var seen = Set<String>()
+            return (request.results ?? []).sorted { $0.boundingBox.midY > $1.boundingBox.midY }
+                .compactMap(\.payloadStringValue).filter { !$0.isEmpty && seen.insert($0).inserted }
+        }.value
+    }
+
+    /// 只有普通网址可以直接打开，其他内容只提供复制
+    static func link(in code: String) -> URL? {
+        guard let url = URL(string: code.trimmingCharacters(in: .whitespacesAndNewlines)),
+              ["http", "https"].contains(url.scheme?.lowercased() ?? ""), url.host()?.isEmpty == false else { return nil }
+        return url
+    }
+
     /// 新版 Vision 可直接返回单元格结构。仅在用户查看表格时运行。
     static func documentTable(_ image: CGImage) async -> [[String]]? {
         #if compiler(>=6.2)

@@ -1,6 +1,15 @@
 import AppKit
 import ScreenCaptureKit
 
+/// 截图快捷键的后续动作
+enum CaptureIntent {
+    case select
+    case scroll        // 选好区域直接开始长截图
+    case recognize     // 选好区域直接提取文字
+    case fullScreen    // 不选区域，复制鼠标所在的整个屏幕
+    case repeatLast    // 恢复上次的选区
+}
+
 /// 截图 / 录屏选区流程的调度中心
 @MainActor
 final class CaptureCoordinator: SelectionViewDelegate {
@@ -19,23 +28,35 @@ final class CaptureCoordinator: SelectionViewDelegate {
     private var isOutputInProgress = false
     private var mode: CaptureMode = .screenshot
     private var canvas: CaptureCanvas?
+    private var intent = CaptureIntent.select
 
-    func start(mode: CaptureMode) {
+    func start(mode: CaptureMode, intent: CaptureIntent = .select, delay: Int = 0) {
         guard !isActive, !isOutputInProgress else { return }
         guard Permissions.ensureScreenCapture() else { return }
         RecentCaptures.shared.dismissThumbnail()
         isActive = true
         self.mode = mode
-        let front = NSWorkspace.shared.frontmostApplication
-        previousApp = front?.processIdentifier == ProcessInfo.processInfo.processIdentifier ? nil : front
+        self.intent = intent
+        rememberFrontApp()
 
         snapshotTask = Task { @MainActor in
             do {
+                if delay > 0 {
+                    try await CaptureCountdown.run(seconds: delay)
+                    rememberFrontApp()
+                }
                 async let captured = ScreenSnapshotter.captureAll()
-                let windows = ScreenSnapshotter.orderedWindowRects()
+                let windows = ScreenSnapshotter.orderedWindows()
                 let snapshots = try await captured
                 guard !Task.isCancelled else { return }
                 guard !snapshots.isEmpty else { throw NSError(domain: "SnipGo", code: 1, userInfo: [NSLocalizedDescriptionKey: "没有可用的显示器"]) }
+                if intent == .fullScreen {
+                    let mouse = NSEvent.mouseLocation
+                    let shot = snapshots.first { $0.screen.frame.contains(mouse) } ?? snapshots[0]
+                    self.isActive = false
+                    self.deliver(shot.image, pointSize: shot.screen.frame.size)
+                    return
+                }
                 self.present(snapshots, windows: windows)
             } catch {
                 guard !Task.isCancelled else { return }
@@ -45,11 +66,21 @@ final class CaptureCoordinator: SelectionViewDelegate {
         }
     }
 
-    private func present(_ snapshots: [ScreenSnapshot], windows: [CGRect]) {
+    private func rememberFrontApp() {
+        let front = NSWorkspace.shared.frontmostApplication
+        previousApp = front?.processIdentifier == ProcessInfo.processInfo.processIdentifier ? nil : front
+    }
+
+    private func present(_ snapshots: [ScreenSnapshot], windows: [CapturableWindow]) {
         let mouse = NSEvent.mouseLocation
         var keyWindow: OverlayWindow?
         // 所有屏幕共享一个画布：选区可跨屏移动，跨屏选区导出为一张图
-        let canvas = CaptureCanvas(mode: mode, windowRects: windows)
+        let canvas = CaptureCanvas(mode: mode, windows: windows)
+        switch intent {
+        case .scroll: canvas.hint = "拖拽选择要长截图的区域，松开后开始 · 单击选择窗口 · Esc 取消"
+        case .recognize: canvas.hint = "拖拽选择要提取文字的区域 · 单击选择窗口 · Esc 取消"
+        default: break
+        }
         self.canvas = canvas
         for snap in snapshots {
             let w = OverlayWindow(screen: snap.screen)
@@ -75,6 +106,10 @@ final class CaptureCoordinator: SelectionViewDelegate {
             selectionViewDidBegin(v)
             v.preselectDefaultRecordRegion()
         }
+        if intent == .repeatLast, let v = contents.first?.selectionView {
+            if let last = AppSettings.lastSelection, v.restore(last) { return }
+            canvas.flash("没有可用的上次区域，请重新选择")
+        }
     }
 
     /// 关闭识别 / 翻译结果卡片；没有卡片时返回 false
@@ -90,6 +125,8 @@ final class CaptureCoordinator: SelectionViewDelegate {
     private func finish() {
         snapshotTask?.cancel()
         snapshotTask = nil
+        AnnotationColorPicker.shared.close()
+        if mode == .screenshot, let selection = canvas?.selection { AppSettings.lastSelection = selection }
         overlays.forEach { $0.orderOut(nil) }
         overlays.forEach { $0.close() }
         overlays.removeAll()
@@ -124,6 +161,58 @@ final class CaptureCoordinator: SelectionViewDelegate {
         view.window?.makeFirstResponder(view)
     }
 
+    func selectionViewDidSelect(_ view: SelectionView) {
+        let next = intent
+        intent = .select   // 只对第一次选区生效，之后按普通截图操作
+        switch next {
+        case .scroll: startScroll(view)
+        case .recognize: canvas?.barOwner?.recognizeText()
+        default: break
+        }
+    }
+
+    /// 单击窗口得到的选区按偏好设置裁出圆角、加阴影，其他选区原样返回
+    private func styled(_ image: CGImage, selection: CGRect, canvas: CaptureCanvas) async -> (image: CGImage, size: NSSize) {
+        guard let shape = await canvas.windowShape() else { return (image, selection.size) }
+        let rect = shape.rect.offsetBy(dx: -selection.minX, dy: -selection.minY)
+        return WindowShape.apply(shape.mask, windowRect: rect, to: image, pointSize: selection.size, style: AppSettings.windowStyle)
+            ?? (image, selection.size)
+    }
+
+    /// 复制到剪贴板，按偏好设置同时存文件。`content` 在后台准备最终图片。
+    private func deliver(_ content: @escaping @MainActor () async -> (image: CGImage, size: NSSize)) {
+        isOutputInProgress = true
+        Task {
+            defer { isOutputInProgress = false }
+            let (image, size) = await content()
+            let file = try? await ImageOutput.prepare(image, pointSize: size)
+            do {
+                try await ImageOutput.copy(image, pointSize: size, prepared: file)
+                outputSucceeded(file)
+            } catch {
+                if let file { RecentCaptures.shared.add(file) }
+                Self.showError("复制失败", error)
+                return
+            }
+            await saveAfterCopy(image, pointSize: size, file: file)
+        }
+    }
+
+    private func deliver(_ image: CGImage, pointSize: NSSize) {
+        deliver { (image, pointSize) }
+    }
+
+    private func saveAfterCopy(_ image: CGImage, pointSize: NSSize, file: CaptureFile?,
+                               jpg: Bool = AppSettings.imageFormat == "jpg") async {
+        guard AppSettings.saveOnCopy else { return }
+        SaveLocationGuide.runIfNeeded()
+        do {
+            _ = try await ImageOutput.save(image, pointSize: pointSize, prepared: file, directory: AppSettings.saveDirectory, jpg: jpg)
+        } catch {
+            Self.showError("已复制到剪贴板，但保存文件失败", error)
+        }
+    }
+
     func selectionView(_ view: SelectionView, perform command: ToolbarCommand) {
         guard !isOutputInProgress else { return }
         if let session = scrollSession {
@@ -140,30 +229,18 @@ final class CaptureCoordinator: SelectionViewDelegate {
         case .cancel:
             cancel()
         case .copy:
-            guard let img = view.renderResult() else { return }
-            let size = view.selection?.size ?? NSSize(width: img.width, height: img.height)
-            isOutputInProgress = true
+            guard let canvas, let rendered = view.renderResult(), let selection = view.selection else { return }
             finish()
-            Task {
-                defer { isOutputInProgress = false }
-                let file = try? await ImageOutput.prepare(img, pointSize: size)
-                do {
-                    try await ImageOutput.copy(img, pointSize: size, prepared: file)
-                    outputSucceeded(file)
-                } catch {
-                    if let file { RecentCaptures.shared.add(file) }
-                    Self.showError("复制失败", error)
-                }
-            }
+            deliver { await self.styled(rendered, selection: selection, canvas: canvas) }
         case .save:
-            guard let img = view.renderResult() else { return }
-            let size = view.selection?.size ?? NSSize(width: img.width, height: img.height)
+            guard let canvas, let rendered = view.renderResult(), let selection = view.selection else { return }
             let needsGuide = SaveLocationGuide.isNeeded
             isOutputInProgress = true
             if needsGuide { finish() }
-            else { canvas?.flash("正在保存截图…") }
+            else { canvas.flash("正在保存截图…") }
             Task {
                 defer { isOutputInProgress = false }
+                let (img, size) = await styled(rendered, selection: selection, canvas: canvas)
                 if needsGuide { SaveLocationGuide.runIfNeeded() }
                 let file = try? await ImageOutput.prepare(img, pointSize: size)
                 let directory = AppSettings.saveDirectory
@@ -244,6 +321,7 @@ final class CaptureCoordinator: SelectionViewDelegate {
                 if shouldCopy {
                     try await ImageOutput.copy(image, pointSize: pointSize, prepared: file)
                     outputSucceeded(file)
+                    await saveAfterCopy(image, pointSize: pointSize, file: file, jpg: false)
                 } else {
                     let url = try await ImageOutput.save(image, pointSize: pointSize, prepared: file,
                                                          directory: directory, jpg: false)

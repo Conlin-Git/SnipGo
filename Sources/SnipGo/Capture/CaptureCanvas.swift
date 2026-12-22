@@ -5,11 +5,25 @@ import AppKit
 @MainActor
 final class CaptureCanvas {
     let mode: CaptureMode
-    /// 前后顺序的普通窗口矩形（全局坐标，最前在前）
-    let windowRects: [CGRect]
+    /// 前后顺序的普通窗口（全局坐标，最前在前）
+    let windows: [CapturableWindow]
     private(set) var views: [SelectionView] = []
 
     var selection: CGRect? { didSet { if oldValue != selection { redraw() } } }
+    /// 单击选中的窗口及其轮廓；选区一旦移动或调整就按普通矩形处理
+    private var window: (rect: CGRect, selection: CGRect, mask: Task<CGImage?, Never>)?
+
+    func markWindow(_ target: CapturableWindow, scale: CGFloat) {
+        guard mode == .screenshot, AppSettings.windowStyle != .plain, let selection else { return }
+        window = (target.rect, selection, Task { await WindowShape.capture(target.id, scale: scale) })
+    }
+
+    /// 当前选区仍对应单击选中的窗口时，返回窗口位置和轮廓
+    func windowShape() async -> (rect: CGRect, mask: CGImage)? {
+        guard let window, window.selection == selection, let mask = await window.mask.value else { return nil }
+        return (window.rect, mask)
+    }
+
     var recordFullScreen = false
     var lastRecordSelection: CGRect?
     var hoverRect: CGRect? { didSet { if oldValue != hoverRect { redraw() } } }
@@ -48,6 +62,25 @@ final class CaptureCanvas {
         if undoHistory.count > 50 { undoHistory.removeFirst() }
         redoHistory.removeAll()
         change(&annotations)
+    }
+
+    var selectedAnnotation: Annotation? {
+        selectedIndex.flatMap { annotations.indices.contains($0) ? annotations[$0] : nil }
+    }
+
+    /// 上一次连续调整（如拖动取色盘）结束时的 revision，期间没有其他改动才并入同一步撤销
+    private var continuousRevision: Int?
+
+    /// 修改选中的标注并保持选中
+    func restyleSelected(continuous: Bool = false, _ change: (inout Annotation) -> Void) {
+        guard let index = selectedIndex, var item = selectedAnnotation else { return }
+        let old = item
+        change(&item)
+        guard item.size != old.size || item.color != old.color else { return }
+        if continuous, continuousRevision == revision { annotations[index] = item }
+        else { changeAnnotations { $0[index] = item } }
+        continuousRevision = continuous ? revision : nil
+        selectedIndex = index
     }
 
     var canUndo: Bool { !undoHistory.isEmpty }
@@ -95,13 +128,16 @@ final class CaptureCanvas {
     /// 取色器显示格式：true = HEX，false = RGB（本次运行内记住）
     static var colorAsHex = true
 
+    /// 还没有选区时屏幕上方的操作提示，空则用默认文案
+    var hint: String?
+
     /// 临时提示（如「长截图不支持跨屏」）
     private(set) var message: String?
     private var messageTask: Task<Void, Never>?
 
-    init(mode: CaptureMode, windowRects: [CGRect]) {
+    init(mode: CaptureMode, windows: [CapturableWindow] = []) {
         self.mode = mode
-        self.windowRects = windowRects
+        self.windows = windows
         cursor = NSEvent.mouseLocation
     }
 

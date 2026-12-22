@@ -391,6 +391,10 @@ final class StyleBarView: HUDBackgroundView {
             colorButtons.append(b)
             stack.addArrangedSubview(b)
         }
+        let custom = SwatchButton(kind: .custom, tag: AnnotationPalette.customIndex, target: self, action: #selector(colorClicked(_:)))
+        custom.toolTip = "自定义颜色"
+        colorButtons.append(custom)
+        stack.addArrangedSubview(custom)
         setFrameSize(stack.fittingSize)
         layer?.cornerRadius = frame.height / 2
         refresh(showColors: true)
@@ -398,9 +402,11 @@ final class StyleBarView: HUDBackgroundView {
 
     required init?(coder: NSCoder) { fatalError() }
 
-    func refresh(showColors: Bool) {
-        let size = AppSettings.annotationSize
-        let color = AppSettings.annotationColorIndex
+    /// 有选中的标注时显示它的颜色和粗细，否则显示下一笔要用的
+    func refresh(showColors: Bool, selected: Annotation? = nil) {
+        let color = selected.map { AnnotationPalette.index(of: $0.color) } ?? AppSettings.annotationColorIndex
+        let size = selected.map { AnnotationPalette.sizes(for: $0.tool).firstIndex(of: $0.size) ?? -1 } ?? AppSettings.annotationSize
+        colorButtons.last?.customColor = color == AnnotationPalette.customIndex ? selected?.color ?? AppSettings.customColor : AppSettings.customColor
         sizeButtons.forEach { $0.isOn = $0.tag == size; $0.needsDisplay = true }
         colorButtons.forEach { $0.isOn = $0.tag == color; $0.isHidden = !showColors; $0.needsDisplay = true }
         stack.arrangedSubviews.first { !($0 is SwatchButton) }?.isHidden = !showColors
@@ -417,10 +423,12 @@ final class SwatchButton: HoverButton {
     enum Kind {
         case size(CGFloat)
         case color(NSColor)
+        case custom
     }
 
     let kind: Kind
     var isOn = false
+    var customColor = NSColor.white
 
     init(kind: Kind, tag: Int, target: AnyObject, action: Selector) {
         self.kind = kind
@@ -446,10 +454,18 @@ final class SwatchButton: HoverButton {
             let r = NSRect(x: c.x - d / 2, y: c.y - d / 2, width: d, height: d)
             (isOn ? NSColor(srgbRed: 0.45, green: 0.72, blue: 1, alpha: 1) : NSColor(white: 1, alpha: 0.75)).setFill()
             NSBezierPath(ovalIn: r).fill()
-        case .color(let color):
+        case .color, .custom:
             let r = NSRect(x: c.x - 8, y: c.y - 8, width: 16, height: 16)
-            color.setFill()
-            NSBezierPath(roundedRect: r, xRadius: 4, yRadius: 4).fill()
+            if case .color(let color) = kind {
+                color.setFill()
+                NSBezierPath(roundedRect: r, xRadius: 4, yRadius: 4).fill()
+            } else {
+                // 彩色边框 + 当前自定义颜色，和预设色块区分开
+                let hues = stride(from: CGFloat(0), through: 1, by: 0.125).map { NSColor(hue: $0, saturation: 0.85, brightness: 1, alpha: 1) }
+                NSGradient(colors: hues)?.draw(in: NSBezierPath(roundedRect: r, xRadius: 4, yRadius: 4), angle: 45)
+                customColor.setFill()
+                NSBezierPath(roundedRect: r.insetBy(dx: 3.5, dy: 3.5), xRadius: 2, yRadius: 2).fill()
+            }
             NSColor(white: 1, alpha: 0.35).setStroke()
             let border = NSBezierPath(roundedRect: r, xRadius: 4, yRadius: 4)
             border.lineWidth = 0.5

@@ -13,7 +13,8 @@ enum PinManager {
     ///   - frame: 初始位置（全局 Cocoa 坐标，pt）
     ///   - pointSize: 100% 缩放时的尺寸（pt）
     ///   - lossless: 长截图保存为无损 PNG
-    static func pin(_ image: CGImage, frame: NSRect, pointSize: NSSize, lossless: Bool = false) {
+    ///   - remember: 是否加入最近截图
+    static func pin(_ image: CGImage, frame: NSRect, pointSize: NSSize, lossless: Bool = false, remember: Bool = true) {
         let screen = NSScreen.screens.first { $0.frame.intersects(frame) } ?? NSScreen.main ?? NSScreen.screens[0]
         let visible = screen.visibleFrame
         // 太大的图（如长图）先缩小到屏幕内
@@ -27,7 +28,7 @@ enum PinManager {
         windows.append(w)
         w.orderFrontRegardless()
         w.makeKey()
-        w.addToHistory()
+        if remember { w.addToHistory() }
     }
 
     static func remove(_ w: PinWindow) {

@@ -67,6 +67,38 @@ struct Annotation {
         }
     }
 
+    /// 粗细或字号，按工具取对应的字段
+    var size: CGFloat {
+        get { tool == .text || tool == .step ? fontSize : width }
+        set { if tool == .text || tool == .step { fontSize = newValue } else { width = newValue } }
+    }
+
+    /// 选中后可拖动的控制点：矩形和椭圆是四角（左下、右下、右上、左上），直线和箭头是两端
+    var handles: [CGPoint] {
+        guard let a = points.first, let b = points.last else { return [] }
+        switch tool {
+        case .rect, .ellipse:
+            let r = AnnotationRenderer.rect(a, b)
+            return [CGPoint(x: r.minX, y: r.minY), CGPoint(x: r.maxX, y: r.minY),
+                    CGPoint(x: r.maxX, y: r.maxY), CGPoint(x: r.minX, y: r.maxY)]
+        case .line, .arrow: return [a, b]
+        default: return []
+        }
+    }
+
+    /// 拖动控制点时保持不动的那一点
+    func anchor(forHandle i: Int) -> CGPoint {
+        let h = handles
+        return h.count == 4 ? h[(i + 2) % 4] : h[1 - i]
+    }
+
+    func resized(handle i: Int, to p: CGPoint) -> Annotation {
+        var result = self
+        let fixed = anchor(forHandle: i)
+        result.points = handles.count == 2 && i == 0 ? [p, fixed] : [fixed, p]
+        return result
+    }
+
     /// 只命中空心图形的轮廓，让用户仍能在圈内继续标注。
     var hitPath: CGPath {
         guard let a = points.first, let b = points.last else { return CGMutablePath() }

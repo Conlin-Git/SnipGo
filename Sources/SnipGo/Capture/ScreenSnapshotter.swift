@@ -8,6 +8,12 @@ struct ScreenSnapshot {
     let image: CGImage
 }
 
+/// 屏幕上的一个普通窗口（全局 Cocoa 坐标）
+struct CapturableWindow {
+    let id: CGWindowID
+    let rect: CGRect
+}
+
 enum ScreenSnapshotter {
     static func displayID(of screen: NSScreen) -> CGDirectDisplayID? {
         (screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value
@@ -25,19 +31,20 @@ enum ScreenSnapshotter {
     }
 
     /// 前后顺序的普通窗口（排除本进程、菜单栏、Dock 等）
-    static func orderedWindowRects() -> [CGRect] {
+    static func orderedWindows() -> [CapturableWindow] {
         guard let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID)
                 as? [[String: Any]] else { return [] }
         let me = ProcessInfo.processInfo.processIdentifier
-        var out: [CGRect] = []
+        var out: [CapturableWindow] = []
         for info in list {
             guard (info[kCGWindowLayer as String] as? Int) == 0,
                   (info[kCGWindowOwnerPID as String] as? Int32) != me,
+                  let id = info[kCGWindowNumber as String] as? CGWindowID,
                   let alpha = info[kCGWindowAlpha as String] as? Double, alpha > 0.01,
                   let bounds = info[kCGWindowBounds as String] as? NSDictionary,
                   let r = CGRect(dictionaryRepresentation: bounds),
                   r.width >= 40, r.height >= 40 else { continue }
-            out.append(cocoaRect(fromCG: r))
+            out.append(CapturableWindow(id: id, rect: cocoaRect(fromCG: r)))
         }
         return out
     }

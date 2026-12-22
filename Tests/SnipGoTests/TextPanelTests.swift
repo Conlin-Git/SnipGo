@@ -49,7 +49,7 @@ final class TextPanelTests: XCTestCase {
                               styleMask: .borderless, backing: .buffered, defer: false)
         window.isReleasedWhenClosed = false
         window.alphaValue = 0
-        window.contentView = NSHostingView(rootView: TextCardView(model: model) {})
+        window.contentView = NSHostingView(rootView: TextCardView(model: model, onClose: {}, onOpen: { _ in }))
         window.orderFrontRegardless()
         self.window = window
     }
@@ -161,7 +161,7 @@ final class TextCardDismissTests: XCTestCase {
         let snapshot = ScreenSnapshot(screen: try XCTUnwrap(NSScreen.main), display: try XCTUnwrap(content.displays.first),
                                       image: try XCTUnwrap(CGContext(data: nil, width: 1000, height: 800, bitsPerComponent: 8, bytesPerRow: 0,
                                           space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue)?.makeImage()))
-        let canvas = CaptureCanvas(mode: .screenshot, windowRects: [])
+        let canvas = CaptureCanvas(mode: .screenshot)
         defer { canvas.detachViews() }
         let window = NSWindow(contentRect: CGRect(x: 0, y: 0, width: 1000, height: 800), styleMask: .borderless, backing: .buffered, defer: false)
         let view = SelectionView(snapshot: snapshot, canvas: canvas)

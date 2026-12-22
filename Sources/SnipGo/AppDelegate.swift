@@ -18,6 +18,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         registerHotKeys()
         installKeyMonitor()
 
+        RecentCaptures.shared.restore()
         let nc = NotificationCenter.default
         nc.addObserver(forName: .shortcutsChanged, object: nil, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated { self?.registerHotKeys() }
@@ -68,17 +69,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         usesGlobalEscape = false
         updateGlobalEscape()
         var failed: [String] = []
-        if let s = HotKeyAction.capture.shortcut,
-           !center.register(id: 1, shortcut: s, handler: { [weak self] in self?.captureScreenshot() }) {
-            failed.append("截图 \(s.displayString)")
-        }
-        if let s = HotKeyAction.record.shortcut,
-           !center.register(id: 2, shortcut: s, handler: { [weak self] in self?.toggleRecording() }) {
-            failed.append("录屏 \(s.displayString)")
-        }
-        if let shortcut = HotKeyAction.recent.shortcut,
-           !center.register(id: 3, shortcut: shortcut, handler: { [weak self] in self?.showRecent() }) {
-            failed.append("最近截图 \(shortcut.displayString)")
+        for (index, action) in HotKeyAction.allCases.enumerated() {
+            guard let shortcut = action.shortcut else { continue }
+            if !center.register(id: escapeHotKeyID + 1 + UInt32(index), shortcut: shortcut, handler: { [weak self] in self?.perform(action) }) {
+                failed.append("\(action.title) \(shortcut.displayString)")
+            }
         }
         UserDefaults.standard.set(failed.joined(separator: "、"), forKey: "shortcutConflicts")
         if !failed.isEmpty {
@@ -113,6 +108,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     func handleEscape() -> Bool {
+        if AnnotationColorPicker.shared.close() { return true }
         let capture = CaptureCoordinator.shared
         if capture.isActive {
             if !capture.isPreparingSelection, NSApp.keyWindow?.firstResponder is NSTextView { return false }
@@ -127,6 +123,31 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     // MARK: - 动作
+
+    private func perform(_ action: HotKeyAction) {
+        let capture = CaptureCoordinator.shared
+        switch action {
+        case .capture: captureScreenshot()
+        case .fullScreen: capture.start(mode: .screenshot, intent: .fullScreen)
+        case .delayed: capture.start(mode: .screenshot, delay: AppSettings.captureDelay)
+        case .repeatLast: capture.start(mode: .screenshot, intent: .repeatLast)
+        case .scroll: capture.start(mode: .screenshot, intent: .scroll)
+        case .recognize: capture.start(mode: .screenshot, intent: .recognize)
+        case .pinClipboard: if !capture.isActive { ClipboardPin.pin() }
+        case .recent: showRecent()
+        case .record: toggleRecording()
+        }
+    }
+
+    @objc private func performMenuAction(_ item: NSMenuItem) {
+        if let action = (item.representedObject as? String).flatMap(HotKeyAction.init(rawValue:)) { perform(action) }
+    }
+
+    @objc private func delayedCapture(_ item: NSMenuItem) {
+        AppSettings.captureDelay = item.tag   // 快捷键沿用上次选的时长
+        rebuildMenu()
+        perform(.delayed)
+    }
 
     @objc func captureScreenshot() {
         CaptureCoordinator.shared.start(mode: .screenshot)
@@ -163,7 +184,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     func applicationWillTerminate(_ notification: Notification) {
         RecordingSession.finishBeforeExit()
-        RecentCaptures.shared.clear()
+        if !AppSettings.keepRecent { RecentCaptures.shared.clear() }
     }
 
     @objc private func restorePins() { PinManager.restoreMouse() }
@@ -250,6 +271,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         cap.image = NSImage(systemSymbolName: "camera.viewfinder", accessibilityDescription: nil)
         applyShortcut(.capture, to: cap)
         menu.addItem(cap)
+        addAction(.fullScreen, symbol: "rectangle.inset.filled")
+        let delayed = menu.addItem(withTitle: "延时截图", action: nil, keyEquivalent: "")
+        delayed.image = NSImage(systemSymbolName: "timer", accessibilityDescription: nil)
+        let delays = NSMenu()
+        for seconds in AppSettings.captureDelays {
+            let item = delays.addItem(withTitle: "\(seconds) 秒后", action: #selector(delayedCapture(_:)), keyEquivalent: "")
+            item.target = self
+            item.tag = seconds
+            if seconds == AppSettings.captureDelay {
+                item.state = .on
+                applyShortcut(.delayed, to: item)
+            }
+        }
+        delayed.submenu = delays
+        addAction(.repeatLast, symbol: "arrow.counterclockwise")
+        addAction(.scroll, symbol: "rectangle.expand.vertical")
+        addAction(.recognize, symbol: "text.viewfinder")
+        addAction(.pinClipboard, symbol: "pin")
 
         if !RecordingSession.isRecording {
             let rec = NSMenuItem(title: "新建录屏", action: #selector(toggleRecording), keyEquivalent: "")
@@ -258,10 +297,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             applyShortcut(.record, to: rec)
             menu.addItem(rec)
         }
-
-        let tip = NSMenuItem(title: "长截图：截图后点工具栏中的 ↕ 按钮", action: nil, keyEquivalent: "")
-        tip.isEnabled = false
-        menu.addItem(tip)
 
         menu.addItem(.separator())
         let recent = menu.addItem(withTitle: "最近截图…", action: #selector(showRecent), keyEquivalent: "")
@@ -279,6 +314,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.addItem(update)
         menu.addItem(.separator())
         menu.addItem(NSMenuItem(title: "退出 SnipGo", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q"))
+    }
+
+    private func addAction(_ action: HotKeyAction, symbol: String) {
+        let item = menu.addItem(withTitle: action.title, action: #selector(performMenuAction(_:)), keyEquivalent: "")
+        item.target = self
+        item.representedObject = action.rawValue
+        item.image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)
+        applyShortcut(action, to: item)
     }
 
     private func applyShortcut(_ action: HotKeyAction, to item: NSMenuItem) {

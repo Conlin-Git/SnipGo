@@ -14,8 +14,14 @@ enum SettingsKey {
     static let saveDirectoryConfirmed = "saveDirectoryConfirmed"   // 已完成首次保存位置引导
     static let annotationColor = "annotationColor"    // 颜色索引
     static let annotationSize = "annotationSize"      // 0/1/2
+    static let annotationCustomColor = "annotationCustomColor"   // 自定义颜色，#RRGGBB
     static let hotKeyCapture = "hotKey.capture"
     static let hotKeyRecord = "hotKey.record"
+    static let keepRecent = "keepRecent"              // 退出后保留最近截图
+    static let saveOnCopy = "saveOnCopy"              // 复制的同时保存到文件
+    static let windowStyle = "windowStyle"
+    static let captureDelay = "captureDelay"          // 延时截图秒数
+    static let lastSelection = "lastSelection"        // 上次截图的选区（全局坐标）
     static let translateTarget = "translateTarget"   // 上次手动选择的翻译目标语言
 }
 
@@ -33,6 +39,10 @@ enum AppSettings {
             SettingsKey.recordShowClicks: true,
             SettingsKey.filePrefix: "SnipGo_",
             SettingsKey.saveDirectory: defaultSaveDirectory,
+            SettingsKey.keepRecent: true,
+            SettingsKey.saveOnCopy: false,
+            SettingsKey.windowStyle: WindowStyle.shadow.rawValue,
+            SettingsKey.captureDelay: 5,
             SettingsKey.annotationColor: 0,
             SettingsKey.annotationSize: 1,
         ])
@@ -74,6 +84,24 @@ enum AppSettings {
         get { defaults.integer(forKey: SettingsKey.annotationColor) }
         set { defaults.set(newValue, forKey: SettingsKey.annotationColor) }
     }
+    static var keepRecent: Bool { defaults.bool(forKey: SettingsKey.keepRecent) }
+    static var saveOnCopy: Bool { defaults.bool(forKey: SettingsKey.saveOnCopy) }
+    static var windowStyle: WindowStyle {
+        WindowStyle(rawValue: defaults.string(forKey: SettingsKey.windowStyle) ?? "") ?? .shadow
+    }
+    static let captureDelays = [3, 5, 10]
+    static var captureDelay: Int {
+        get { captureDelays.contains(defaults.integer(forKey: SettingsKey.captureDelay)) ? defaults.integer(forKey: SettingsKey.captureDelay) : 5 }
+        set { defaults.set(newValue, forKey: SettingsKey.captureDelay) }
+    }
+    static var lastSelection: CGRect? {
+        get { defaults.string(forKey: SettingsKey.lastSelection).map(NSRectFromString).flatMap { $0.isEmpty ? nil : $0 } }
+        set { defaults.set(newValue.map(NSStringFromRect), forKey: SettingsKey.lastSelection) }
+    }
+    static var customColor: NSColor {
+        get { defaults.string(forKey: SettingsKey.annotationCustomColor).flatMap(AnnotationPalette.color(hex:)) ?? NSColor(srgbRed: 0, green: 0.78, blue: 0.75, alpha: 1) }
+        set { defaults.set(AnnotationPalette.hex(newValue), forKey: SettingsKey.annotationCustomColor) }
+    }
     static var annotationSize: Int {
         get { defaults.integer(forKey: SettingsKey.annotationSize) }
         set { defaults.set(newValue, forKey: SettingsKey.annotationSize) }
@@ -84,30 +112,45 @@ enum AppSettings {
 
 enum HotKeyAction: String, CaseIterable {
     case capture
-    case record
+    case fullScreen
+    case delayed
+    case repeatLast
+    case scroll
+    case recognize
+    case pinClipboard
     case recent
+    case record
 
     var defaultsKey: String {
         switch self {
         case .capture: return SettingsKey.hotKeyCapture
         case .recent: return "hotKey.recent"
         case .record: return SettingsKey.hotKeyRecord
+        default: return "hotKey." + rawValue
         }
     }
 
     var title: String {
         switch self {
         case .capture: return "截图"
+        case .fullScreen: return "全屏截图"
+        case .delayed: return "延时截图"
+        case .repeatLast: return "重复上次区域"
+        case .scroll: return "长截图"
+        case .recognize: return "截图识字"
+        case .pinClipboard: return "钉住剪贴板内容"
         case .recent: return "最近截图"
         case .record: return "录屏"
         }
     }
 
-    var defaultShortcut: Shortcut {
+    /// 后来新增的动作默认不占用快捷键
+    var defaultShortcut: Shortcut? {
         switch self {
         case .capture: return Shortcut(keyCode: UInt32(kVK_ANSI_1), modifiers: [.command, .shift], key: "1")
         case .recent: return Shortcut(keyCode: UInt32(kVK_ANSI_H), modifiers: [.control, .option], key: "H")
         case .record: return Shortcut(keyCode: UInt32(kVK_ANSI_2), modifiers: [.command, .shift], key: "2")
+        default: return nil
         }
     }
 
@@ -215,6 +258,34 @@ enum AnnotationPalette {
     static let lineWidths: [CGFloat] = [2, 4, 7]
     static let fontSizes: [CGFloat] = [16, 22, 32]
     static let mosaicWidths: [CGFloat] = [14, 26, 42]
+    static let stepFontSizes: [CGFloat] = [18, 22, 26]
 
-    static func color(_ i: Int) -> NSColor { colors[max(0, min(colors.count - 1, i))] }
+    /// 紧跟在预设颜色后面的一格是自定义颜色
+    static var customIndex: Int { colors.count }
+
+    static func color(_ i: Int) -> NSColor { i == customIndex ? AppSettings.customColor : colors[max(0, min(colors.count - 1, i))] }
+
+    /// 不在预设里的颜色都算自定义
+    static func index(of color: NSColor) -> Int { colors.firstIndex { hex($0) == hex(color) } ?? customIndex }
+
+    /// 三档粗细（文字和编号是字号）
+    static func sizes(for tool: AnnotationTool) -> [CGFloat] {
+        switch tool {
+        case .text: return fontSizes
+        case .step: return stepFontSizes
+        case .mosaic, .blur, .highlighter: return mosaicWidths
+        case .rect, .ellipse, .line, .arrow, .pen: return lineWidths
+        }
+    }
+
+    static func hex(_ color: NSColor) -> String {
+        guard let c = color.usingColorSpace(.sRGB) else { return "#000000" }
+        let parts = [c.redComponent, c.greenComponent, c.blueComponent].map { Int((min(max($0, 0), 1) * 255).rounded()) }
+        return String(format: "#%02X%02X%02X", parts[0], parts[1], parts[2])
+    }
+
+    static func color(hex: String) -> NSColor? {
+        guard hex.count == 7, hex.hasPrefix("#"), let v = Int(hex.dropFirst(), radix: 16) else { return nil }
+        return NSColor(srgbRed: CGFloat(v >> 16 & 255) / 255, green: CGFloat(v >> 8 & 255) / 255, blue: CGFloat(v & 255) / 255, alpha: 1)
+    }
 }

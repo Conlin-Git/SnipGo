@@ -15,6 +15,9 @@ struct PreferencesView: View {
     @AppStorage("preventDoubleClose") private var protectPins = false
     @AppStorage("pixelLabels") private var pixels = false
     @AppStorage("recordCountdown") private var countdown = false
+    @AppStorage(SettingsKey.saveOnCopy) private var saveOnCopy = false
+    @AppStorage(SettingsKey.keepRecent) private var keepRecent = true
+    @AppStorage(SettingsKey.windowStyle) private var windowStyle = WindowStyle.shadow
     @AppStorage(SettingsKey.filePrefix) private var filePrefix = "SnipGo_"
     @AppStorage(SettingsKey.saveDirectory) private var saveDirectory = AppSettings.defaultSaveDirectory
     @State private var launchAtLogin = SMAppService.mainApp.status == .enabled
@@ -44,9 +47,16 @@ struct PreferencesView: View {
             row("截图:") {
                 VStack(alignment: .leading, spacing: 5) {
                     Toggle("截图完成时播放提示音", isOn: $playSound)
+                    Toggle("复制的同时保存到文件", isOn: $saveOnCopy)
                     Toggle("选区尺寸显示物理像素", isOn: $pixels)
                     Toggle("禁用双击关闭钉图", isOn: $protectPins)
                     Stepper("最近截图最多保留 \(recentLimit) 张", value: $recentLimit, in: 1...20)
+                    Toggle("退出后保留最近截图", isOn: $keepRecent)
+                    Picker("单击窗口截图", selection: $windowStyle) {
+                        ForEach(WindowStyle.allCases, id: \.self) { Text($0.title).tag($0) }
+                    }
+                    .fixedSize()
+                    .help("复制和保存时生效。移动或调整选区后按普通区域截图处理")
                 }
             }
 
@@ -77,19 +87,16 @@ struct PreferencesView: View {
                 }
             }
 
-            row("截图快捷键:") {
-                ShortcutRecorderView(action: .capture).frame(width: 200, height: 28)
-            }
-
-            row("最近截图快捷键:") {
-                ShortcutRecorderView(action: .recent).frame(width: 200, height: 28)
-            }
-
-            row("录屏快捷键:") {
+            row("快捷键:") {
                 VStack(alignment: .leading, spacing: 6) {
                     if !conflicts.isEmpty { Text("快捷键被占用：" + conflicts).foregroundStyle(.red) }
-                    ShortcutRecorderView(action: .record).frame(width: 200, height: 28)
-                    Text("录制中再按一次即停止").font(.callout).foregroundStyle(.secondary)
+                    ForEach(HotKeyAction.allCases, id: \.self) { action in
+                        HStack(spacing: 10) {
+                            Text(action.title).frame(width: 110, alignment: .leading)
+                            ShortcutRecorderView(action: action).frame(width: 200, height: 28)
+                        }
+                    }
+                    Text("录屏快捷键在录制中再按一次即停止。").font(.callout).foregroundStyle(.secondary)
                     Text("设置方法：点击上方输入框，直接按下新的组合键即可保存。\n组合键需包含 ⌘、⌃、⌥ 之一（如 ⌘⇧1），也可单独使用 F1–F12（fn+F1…F12）。\n按 Delete 清除，按 Esc 取消。")
                         .font(.callout)
                         .foregroundStyle(.secondary)

@@ -7,11 +7,11 @@ enum CopyToast {
     private static var hideTask: Task<Void, Never>?
 
     /// point：全局坐标（一般是鼠标位置）；swatch：附带显示的色块
-    static func show(_ text: String, swatch: NSColor? = nil, near point: CGPoint) {
+    static func show(_ text: String, swatch: NSColor? = nil, success: Bool = true, near point: CGPoint) {
         hideTask?.cancel()
         panel?.orderOut(nil)
 
-        let content = ToastView(text: text, swatch: swatch)
+        let content = ToastView(text: text, swatch: swatch, success: success)
         let size = content.frame.size
         // 放在鼠标右下方，超出屏幕时翻到另一侧
         let screen = NSScreen.screens.first { $0.frame.contains(point) } ?? NSScreen.main
@@ -46,7 +46,7 @@ enum CopyToast {
 }
 
 private final class ToastView: HUDBackgroundView {
-    init(text: String, swatch: NSColor?) {
+    init(text: String, swatch: NSColor?, success: Bool) {
         super.init(frame: .zero)
         layer?.backgroundColor = ToolbarStyle.background.cgColor
         layer?.borderColor = ToolbarStyle.border.cgColor
@@ -59,9 +59,9 @@ private final class ToastView: HUDBackgroundView {
         stack.translatesAutoresizingMaskIntoConstraints = false
 
         let check = NSImageView()
-        check.image = NSImage(systemSymbolName: "checkmark.circle.fill", accessibilityDescription: nil)?
+        check.image = NSImage(systemSymbolName: success ? "checkmark.circle.fill" : "exclamationmark.circle.fill", accessibilityDescription: nil)?
             .withSymbolConfiguration(NSImage.SymbolConfiguration(pointSize: 15, weight: .medium))
-        check.contentTintColor = NSColor(srgbRed: 0.3, green: 0.85, blue: 0.45, alpha: 1)
+        check.contentTintColor = success ? NSColor(srgbRed: 0.3, green: 0.85, blue: 0.45, alpha: 1) : .systemOrange
         stack.addArrangedSubview(check)
 
         if let swatch {

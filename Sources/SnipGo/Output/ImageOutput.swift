@@ -18,6 +18,17 @@ final class CaptureFile: Sendable {
         self.preview = preview
     }
 
+    /// 读取上次运行留下的文件，损坏时返回 nil
+    static func load(_ url: URL) -> CaptureFile? {
+        let options = [kCGImageSourceCreateThumbnailFromImageAlways: true, kCGImageSourceThumbnailMaxPixelSize: 224] as CFDictionary
+        guard let source = CGImageSourceCreateWithURL(url as CFURL, nil),
+              let info = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
+              let width = info[kCGImagePropertyPixelWidth] as? Int, let height = info[kCGImagePropertyPixelHeight] as? Int,
+              let bytes = try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize,
+              let preview = CGImageSourceCreateThumbnailAtIndex(source, 0, options) else { return nil }
+        return CaptureFile(url: url, byteCount: bytes, width: width, height: height, preview: preview)
+    }
+
     deinit {
         ImageOutput.encoded.removeObject(forKey: url as NSURL)
         try? FileManager.default.removeItem(at: url)
@@ -43,6 +54,39 @@ enum ImageOutput {
         cache.countLimit = 3
         return cache
     }()
+    /// 最近截图的存放目录。应用启动时改到「应用支持」下，退出后仍保留。
+    static var storeDirectory = FileManager.default.temporaryDirectory
+    private static let storePrefix = "SnipGo-"
+
+    static func useApplicationSupport() {
+        guard let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first else { return }
+        let url = support.appendingPathComponent("SnipGo/Recent", isDirectory: true)
+        do {
+            try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+            storeDirectory = url
+        } catch { NSLog("SnipGo: 无法创建最近截图目录：%@", error.localizedDescription) }
+    }
+
+    /// 上次运行留下的截图，新的在前。只看 date 之前的文件，不碰本次运行正在写的；超出 limit 或损坏的一并删除。
+    static func storedFiles(before date: Date, limit: Int) async -> [(file: CaptureFile, time: Date)] {
+        let directory = storeDirectory
+        let result = try? await run { () -> [(file: CaptureFile, time: Date)] in
+            let files = FileManager.default
+            let found = try files.contentsOfDirectory(at: directory, includingPropertiesForKeys: [.creationDateKey])
+                .filter { $0.lastPathComponent.hasPrefix(storePrefix) && $0.pathExtension == "png" }
+                .compactMap { url in (try? url.resourceValues(forKeys: [.creationDateKey]).creationDate).map { (url, $0) } }
+                .filter { $0.1 < date }
+                .sorted { $0.1 > $1.1 }
+            var kept: [(file: CaptureFile, time: Date)] = []
+            for (url, time) in found {
+                if kept.count < limit, let file = CaptureFile.load(url) { kept.append((file, time)) }
+                else { try? files.removeItem(at: url) }
+            }
+            return kept
+        }
+        return result ?? []
+    }
+
     static func playCaptureSound() {
         guard AppSettings.playSound else { return }
         sound?.stop()
@@ -68,8 +112,9 @@ enum ImageOutput {
     }
 
     static func prepare(_ image: CGImage, pointSize: NSSize) async throws -> CaptureFile {
-        try await run {
-            let url = FileManager.default.temporaryDirectory.appendingPathComponent("SnipGo-\(UUID().uuidString).png")
+        let directory = storeDirectory
+        return try await run {
+            let url = directory.appendingPathComponent("\(storePrefix)\(UUID().uuidString).png")
             do {
                 let preview = try makePreview(image)
                 let bytes = NSMutableData()

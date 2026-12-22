@@ -48,6 +48,8 @@ final class TextPanelModel: ObservableObject {
     @Published var table: [[String]] = []
     @Published var viewingTable = false
     @Published var sourceText = ""
+    /// 图中的二维码、条形码内容
+    @Published private(set) var codes: [String] = []
     @Published private(set) var sourceLanguage: String?
     @Published var translatedText = ""
     @Published private(set) var isTranslating = false
@@ -98,6 +100,7 @@ final class TextPanelModel: ObservableObject {
         mode = translate ? .translate : .recognize
         target = TranslateLanguages.defaultTarget(forSource: nil)
         Task { await recognize(image) }
+        Task { codes = await TextRecognizer.codes(in: image) }
         Task { await loadTargetOptions() }
     }
 
@@ -266,6 +269,8 @@ final class TextPanelModel: ObservableObject {
             NSPasteboard.general.setString(tsv, forType: .tabularText)
         } else if mode == .translate, !translatedText.isEmpty {
             copy(translatedText, hint: "已复制译文")
+        } else if mode == .recognize, !hasText {
+            copy(codes.joined(separator: "\n"), hint: "已复制")
         } else {
             copy(sourceText, hint: "已复制")
         }
@@ -278,12 +283,14 @@ final class TextPanelModel: ObservableObject {
 struct TextCardView: View {
     @ObservedObject var model: TextPanelModel
     let onClose: () -> Void
+    let onOpen: (URL) -> Void
     /// 正在选择目标语言：卡片内显示语言列表（遮罩窗口层级很高，系统弹出菜单可能被挡住，所以不用 Picker）
     @State private var pickingLanguage = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             header
+            if model.mode == .recognize, !model.viewingTable, !model.codes.isEmpty { codeList }
             Group {
                 if pickingLanguage {
                     languageList
@@ -370,6 +377,27 @@ struct TextCardView: View {
         }
     }
 
+    private var codeList: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 8) {
+                ForEach(model.codes, id: \.self) { code in
+                    HStack(spacing: 8) {
+                        Image(systemName: "qrcode").foregroundStyle(.secondary)
+                        Text(code).font(.system(size: 13)).lineLimit(3).truncationMode(.middle)
+                            .frame(maxWidth: .infinity, alignment: .leading).help(code)
+                        if let url = TextRecognizer.link(in: code) { Button("打开") { onOpen(url) } }
+                        Button("复制") { model.copy(code, hint: "已复制") }
+                    }
+                }
+            }
+            .padding(8)
+        }
+        .scrollBounceBehavior(.basedOnSize)
+        .frame(maxHeight: model.hasText ? 96 : 200)
+        .fixedSize(horizontal: false, vertical: true)
+        .background(RoundedRectangle(cornerRadius: 8).fill(Color.secondary.opacity(0.09)))
+    }
+
     private var sourceEditor: some View {
         editor(text: $model.sourceText)
             .overlay {
@@ -378,7 +406,7 @@ struct TextCardView: View {
                 } else if let err = model.recognizeError {
                     placeholder(err)
                 } else if !model.hasText {
-                    placeholder("未识别到文字")
+                    placeholder(model.codes.isEmpty ? "未识别到文字" : "没有其他文字")
                 }
             }
     }
@@ -441,7 +469,7 @@ struct TextCardView: View {
     }
 
     private var footer: some View {
-        let canCopy = model.mode == .recognize ? (model.viewingTable ? !model.isReadingTable && !model.table.isEmpty : model.hasText) : !model.translatedText.isEmpty
+        let canCopy = model.mode == .recognize ? (model.viewingTable ? !model.isReadingTable && !model.table.isEmpty : model.hasText || !model.codes.isEmpty) : !model.translatedText.isEmpty
         return HStack {
             if let hint = model.hint {
                 Label(hint, systemImage: "checkmark.circle.fill").font(.system(size: 12)).foregroundStyle(.green)
@@ -473,6 +501,7 @@ final class TextResultCard: NSView {
     /// 卡片对应的选区（全局坐标）；选区变化后结果失效，卡片随之关闭
     let anchor: CGRect
     var onClose: (() -> Void)?
+    var onOpen: ((URL) -> Void)?
 
     init(image: CGImage, anchor: CGRect, translate: Bool) {
         model = TextPanelModel(image: image, translate: translate)
@@ -483,7 +512,8 @@ final class TextResultCard: NSView {
         layer?.shadowOpacity = 0.25
         layer?.shadowRadius = 12
         layer?.shadowOffset = CGSize(width: 0, height: -3)
-        let host = NSHostingView(rootView: TextCardView(model: model) { [weak self] in self?.onClose?() })
+        let host = NSHostingView(rootView: TextCardView(model: model, onClose: { [weak self] in self?.onClose?() },
+                                                        onOpen: { [weak self] in self?.onOpen?($0) }))
         host.frame = bounds
         host.autoresizingMask = [.width, .height]
         addSubview(host)
@@ -573,6 +603,7 @@ enum ImageTextWindow {
         panel.center()
         panels[id] = panel
         card.onClose = { [weak panel] in panel?.close() }
+        card.onOpen = { NSWorkspace.shared.open($0) }
         panel.delegate = TextPanelCloser.shared
         panel.makeKeyAndOrderFront(nil)
     }

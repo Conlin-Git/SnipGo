@@ -4,6 +4,8 @@ import SnipCore
 @MainActor
 protocol SelectionViewDelegate: AnyObject {
     func selectionViewDidBegin(_ view: SelectionView)
+    /// 新建选区完成（松开鼠标）
+    func selectionViewDidSelect(_ view: SelectionView)
     func selectionView(_ view: SelectionView, perform command: ToolbarCommand)
 }
 
@@ -81,6 +83,7 @@ final class SelectionView: NSView {
         case moving(start: CGPoint, original: CGRect)
         case resizing(handle: Int, start: CGPoint, original: CGRect)
         case movingAnnotation(index: Int, start: CGPoint, original: Annotation, extent: CGRect)
+        case resizingAnnotation(index: Int, handle: Int, original: Annotation)
         case drawing
     }
 
@@ -168,6 +171,14 @@ final class SelectionView: NSView {
                 ctx.setStrokeColor(accent.cgColor)
                 ctx.setLineDash(phase: 0, lengths: [4, 3])
                 ctx.stroke(annotations[i].hitPath.boundingBoxOfPath.insetBy(dx: -2, dy: -2))
+                ctx.setLineDash(phase: 0, lengths: [])
+                ctx.setFillColor(NSColor.white.cgColor)
+                ctx.setLineWidth(1.5)
+                for h in annotations[i].handles {
+                    let dot = CGRect(x: h.x - 4, y: h.y - 4, width: 8, height: 8)
+                    ctx.fillEllipse(in: dot)
+                    ctx.strokeEllipse(in: dot)
+                }
                 ctx.restoreGState()
             }
             if let current { draw(current, in: ctx) }
@@ -264,9 +275,10 @@ final class SelectionView: NSView {
     }
 
     private func drawHint() {
-        let text = mode == .record
+        guard canvas.message == nil else { return }
+        let text = canvas.hint ?? (mode == .record
             ? "拖拽选择录制区域 · 单击选择窗口 · 单击空白处录制整屏 · Esc 取消"
-            : "拖拽选择区域（可跨屏） · 单击选择窗口 · ⌘A 选中所有屏幕 · C 复制颜色 · Esc 取消"
+            : "拖拽选择区域（可跨屏） · 单击选择窗口 · ⌘A 选中所有屏幕 · C 复制颜色 · Esc 取消")
         drawBanner(text)
     }
 
@@ -406,7 +418,7 @@ final class SelectionView: NSView {
         let p = convert(event.locationInWindow, from: nil)
         canvas.cursor = p
         if selection == nil, !isScrolling {
-            let r = canvas.windowRects.first(where: { $0.contains(p) })?.intersection(canvas.unionRect) ?? bounds
+            let r = canvas.windows.first(where: { $0.rect.contains(p) })?.rect.intersection(canvas.unionRect) ?? bounds
             hoverRect = r
             NSCursor.crosshair.set()
         } else if let sel = selection {
@@ -414,7 +426,9 @@ final class SelectionView: NSView {
             if subviews.contains(where: { !$0.isHidden && $0.frame.contains(p) }) { return }
             if canvas.recordFullScreen { NSCursor.arrow.set(); return }
             if canvas.hasPendingText { return }
-            if tool == nil, let h = handleIndex(at: p, in: sel) {
+            if annotationHandle(at: p) != nil {
+                NSCursor.crosshair.set()
+            } else if tool == nil, let h = handleIndex(at: p, in: sel) {
                 Self.resizeCursor(forHandle: h).set()
             } else if mode == .screenshot, tool == nil, sel.contains(p), canvas.annotationIndex(at: p) != nil {
                 NSCursor.openHand.set()
@@ -469,7 +483,14 @@ final class SelectionView: NSView {
         let p = convert(event.locationInWindow, from: nil)
         didDrag = false
 
-        canvas.selectedIndex = nil
+        if event.clickCount == 1, let hit = annotationHandle(at: p) {
+            drag = .resizingAnnotation(index: hit.index, handle: hit.handle, original: annotations[hit.index])
+            return
+        }
+        if canvas.selectedIndex != nil {
+            canvas.selectedIndex = nil
+            showBars()
+        }
         let finishedText = canvas.hasPendingText
         if finishedText { canvas.commitPendingText() }
 
@@ -509,7 +530,7 @@ final class SelectionView: NSView {
                     return
                 }
                 let size = AppSettings.annotationSize
-                let width = [.mosaic, .blur, .highlighter].contains(tool) ? AnnotationPalette.mosaicWidths[size] : AnnotationPalette.lineWidths[size]
+                let width = AnnotationPalette.sizes(for: tool)[size]
                 current = Annotation(tool: tool, color: AnnotationPalette.color(AppSettings.annotationColorIndex),
                                      width: width, points: [p, p])
                 drag = .drawing
@@ -547,7 +568,7 @@ final class SelectionView: NSView {
     private func placeStep(at point: CGPoint) {
         guard stepIndex(at: point) == nil else { return }
         let number = annotations.filter { $0.tool == .step }.count + 1
-        let font = [CGFloat(18), 22, 26][AppSettings.annotationSize]
+        let font = AnnotationPalette.stepFontSizes[AppSettings.annotationSize]
         let step = Annotation(tool: .step, color: AnnotationPalette.color(AppSettings.annotationColorIndex),
                               width: 1, points: [point], fontSize: font, number: number)
         canvas.changeAnnotations { $0.append(step) }
@@ -607,19 +628,18 @@ final class SelectionView: NSView {
             var moved = original
             moved.points = original.points.map { CGPoint(x: $0.x + dx, y: $0.y + dy) }
             canvas.movingAnnotation = (index, moved)
+        case .resizingAnnotation(let index, let handle, let original):
+            guard let sel = selection else { return }
+            if !didDrag { hideBars() }
+            didDrag = true
+            let q = endpoint(for: original.tool, from: original.anchor(forHandle: handle), to: p, in: sel,
+                             constrained: event.modifierFlags.contains(.shift))
+            canvas.movingAnnotation = (index, original.resized(handle: handle, to: q))
         case .drawing:
             didDrag = true
             guard var c = current, let sel = selection else { return }
-            var q = CGPoint(x: min(max(p.x, sel.minX), sel.maxX), y: min(max(p.y, sel.minY), sel.maxY))
-            if event.modifierFlags.contains(.shift), !c.tool.brush, let start = c.points.first {
-                let dx = q.x - start.x, dy = q.y - start.y
-                if [.rect, .ellipse].contains(c.tool) {
-                    let side = min(abs(dx), abs(dy))
-                    q = CGPoint(x: start.x + copysign(side, dx), y: start.y + copysign(side, dy))
-                } else {
-                    q = Self.snappedEndpoint(from: start, to: q, in: sel)
-                }
-            }
+            let q = endpoint(for: c.tool, from: c.points.first ?? p, to: p, in: sel,
+                             constrained: event.modifierFlags.contains(.shift))
             if c.tool.brush {
                 if let last = c.points.last, hypot(last.x - q.x, last.y - q.y) >= 1.5 { c.points.append(q) }
             } else {
@@ -629,7 +649,27 @@ final class SelectionView: NSView {
         }
     }
 
+    /// 把终点限制在选区内；按住 ⇧ 时矩形和椭圆等宽高，直线和箭头吸附 45°
+    private func endpoint(for tool: AnnotationTool, from start: CGPoint, to p: CGPoint, in sel: CGRect, constrained: Bool) -> CGPoint {
+        let q = CGPoint(x: min(max(p.x, sel.minX), sel.maxX), y: min(max(p.y, sel.minY), sel.maxY))
+        guard constrained, !tool.brush else { return q }
+        guard [.rect, .ellipse].contains(tool) else { return Self.snappedEndpoint(from: start, to: q, in: sel) }
+        let dx = q.x - start.x, dy = q.y - start.y
+        let side = min(abs(dx), abs(dy))
+        return CGPoint(x: start.x + copysign(side, dx), y: start.y + copysign(side, dy))
+    }
+
+    /// 鼠标下选中标注的控制点
+    private func annotationHandle(at p: CGPoint) -> (index: Int, handle: Int)? {
+        guard mode == .screenshot, tool == nil, !canvas.hasPendingText,
+              let index = canvas.selectedIndex, let item = canvas.selectedAnnotation,
+              let handle = item.handles.firstIndex(where: { hypot($0.x - p.x, $0.y - p.y) <= 8 }) else { return nil }
+        return (index, handle)
+    }
+
     override func mouseUp(with event: NSEvent) {
+        var created = false
+        var clicked: CapturableWindow?
         let revealTools: Bool
         switch drag {
         case .creating, .moving, .resizing: revealTools = true
@@ -639,10 +679,12 @@ final class SelectionView: NSView {
         case .none:
             return
         case .creating:
+            created = true
             if !didDrag {
                 // 单击：选择鼠标下的窗口（无窗口则整屏）
                 delegate?.selectionViewDidBegin(self)
                 selection = (hoverRect ?? bounds).intersection(canvas.unionRect)
+                clicked = canvas.windows.first { $0.rect.intersection(canvas.unionRect) == selection }
             } else if let s = selection, s.width < 4 || s.height < 4 {
                 selection = nil
             }
@@ -661,16 +703,25 @@ final class SelectionView: NSView {
                 if annotations[move.index].points != move.preview.points {
                     canvas.changeAnnotations { $0[move.index] = move.preview }
                 }
+                canvas.selectedIndex = move.index   // 移动后保持选中，可接着改颜色和粗细
             }
             NSCursor.openHand.set()
+        case .resizingAnnotation:
+            if let move = canvas.movingAnnotation {
+                canvas.movingAnnotation = nil
+                if move.preview.isMeaningful { canvas.changeAnnotations { $0[move.index] = move.preview } }
+                canvas.selectedIndex = move.index
+            }
         case .moving, .resizing:
             if mode == .record, didDrag { mouseDragged(with: event) }
         }
         drag = .none
         canvas.isAdjusting = false
         if let s = selection { selection = snapped(s) }
+        if let clicked { canvas.markWindow(clicked, scale: pixelScale) }
         needsDisplay = true
         showBars()
+        defer { if created, selection != nil { delegate?.selectionViewDidSelect(self) } }
         if revealTools, mode == .screenshot, let owner = canvas.barOwner {
             // 只动画呈现层。按钮与回车路径从第一帧就处于最终位置。
             for bar in [owner.toolbar as NSView?, owner.textBar, owner.styleBar].compactMap({ $0 }) where !bar.isHidden {
@@ -843,17 +894,19 @@ final class SelectionView: NSView {
             if card.anchor != sel { closeTextCard() } else { card.isHidden = false }
         }
         if textCard != nil { pinButton?.isHidden = true }   // 卡片在选区右侧，钉图按钮会被它挡住
-        if let tool {
+        let selected = canvas.selectedAnnotation
+        if let tool = tool ?? selected?.tool {
             if styleBar == nil {
                 let sb = StyleBarView(frame: .zero)
                 sb.onCommand = { [weak self] in self?.handle($0) }
                 addSubview(sb)
                 styleBar = sb
             }
-            styleBar?.refresh(showColors: tool.usesColor)
+            styleBar?.refresh(showColors: tool.usesColor, selected: selected)
             styleBar?.isHidden = false
         } else {
             styleBar?.isHidden = true
+            AnnotationColorPicker.shared.close()
         }
         layoutBars()
     }
@@ -881,6 +934,11 @@ final class SelectionView: NSView {
             guard let img = renderResult() else { return }
             let card = TextResultCard(image: img, anchor: sel, translate: translate)
             card.onClose = { [weak self] in self?.closeTextCard() }
+            card.onOpen = { [weak self] url in
+                guard let self else { return }
+                self.delegate?.selectionView(self, perform: .cancel)   // 先撤下遮罩，浏览器才看得见
+                NSWorkspace.shared.open(url)
+            }
             addSubview(card)
             textCard = card
         }
@@ -992,9 +1050,18 @@ final class SelectionView: NSView {
         case .undo:
             undo()
         case .color(let i):
-            AppSettings.annotationColorIndex = i
-            styleBar?.refresh(showColors: tool?.usesColor ?? true)
-            canvas.views.forEach { $0.textEditor?.input.textColor = AnnotationPalette.color(i) }
+            applyColor(AnnotationPalette.color(i), index: i, continuous: i == AnnotationPalette.customIndex)
+            if i == AnnotationPalette.customIndex {
+                AnnotationColorPicker.shared.show(AppSettings.customColor, near: styleBar.flatMap { window?.convertToScreen($0.convert($0.bounds, to: nil)) }) { [weak self] color in
+                    AppSettings.customColor = color
+                    self?.applyColor(color, index: AnnotationPalette.customIndex, continuous: true)
+                }
+            } else {
+                AnnotationColorPicker.shared.close()
+            }
+        case .size(let i) where canvas.selectedAnnotation != nil:
+            canvas.restyleSelected { $0.size = AnnotationPalette.sizes(for: $0.tool)[i] }
+            showBars()
         case .size(let i):
             AppSettings.annotationSize = i
             for view in canvas.views {
@@ -1014,6 +1081,20 @@ final class SelectionView: NSView {
         }
     }
 
+    /// 有选中的标注时只改它，否则作为下一笔（或正在输入的文字）的颜色
+    private func applyColor(_ color: NSColor, index: Int, continuous: Bool = false) {
+        if canvas.selectedAnnotation != nil {
+            canvas.restyleSelected(continuous: continuous) { $0.color = color }
+        } else {
+            AppSettings.annotationColorIndex = index
+            canvas.views.forEach { $0.textEditor?.input.textColor = color }
+        }
+        for view in canvas.views {
+            view.styleBar?.refresh(showColors: tool?.usesColor ?? true, selected: canvas.selectedAnnotation)
+            view.toolbar?.setUndoEnabled(canvas.canUndo)
+        }
+    }
+
     private func setTool(_ t: AnnotationTool?) {
         canvas.commitPendingText()
         canvas.selectedIndex = nil
@@ -1025,6 +1106,18 @@ final class SelectionView: NSView {
         guard case .none = drag else { return }
         canvas.undoAnnotationChange()
         showBars()
+    }
+
+    /// 选区就绪后直接提取文字（「截图识字」快捷键）
+    func recognizeText() { handle(.recognizeText) }
+
+    /// 恢复指定选区；完全不在屏幕上时返回 false
+    func restore(_ rect: CGRect) -> Bool {
+        let visible = rect.intersection(canvas.unionRect)
+        guard !visible.isNull, visible.width >= 4, visible.height >= 4 else { return false }
+        selection = snapped(visible)
+        showBars()
+        return true
     }
 
     // MARK: - 录屏控制条
@@ -1089,6 +1182,7 @@ final class SelectionView: NSView {
         editor.onFinish = { [weak self] save in self?.finishText(save: save) }
         textEditor = editor
         canvas.editingTextIndex = index
+        canvas.selectedIndex = nil   // 编辑期间颜色和字号作用于输入框，不走选中标注的改样式
         hideBars()
         if let owner = canvas.barOwner, owner.toolbar != nil {
             if owner.styleBar == nil {
@@ -1097,7 +1191,7 @@ final class SelectionView: NSView {
                 owner.addSubview(bar)
                 owner.styleBar = bar
             }
-            owner.styleBar?.refresh(showColors: true)
+            owner.styleBar?.refresh(showColors: true, selected: index.map { annotations[$0] })
             owner.styleBar?.isHidden = false
             owner.layoutBars()
         }
@@ -1135,6 +1229,7 @@ final class SelectionView: NSView {
         commitPendingText()
         isScrolling = true
         tool = nil
+        AnnotationColorPicker.shared.close()
         closeTextCard()
         hideOwnBars()
         needsDisplay = true

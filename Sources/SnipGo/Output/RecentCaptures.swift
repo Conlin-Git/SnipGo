@@ -4,7 +4,7 @@ import UniformTypeIdentifiers
 struct RecentCaptureHistory {
     struct Entry {
         let file: CaptureFile
-        let time = Date()
+        var time = Date()
     }
 
     private let byteLimit: Int
@@ -18,17 +18,28 @@ struct RecentCaptureHistory {
     mutating func add(_ file: CaptureFile) -> Bool {
         guard file.byteCount <= byteLimit else { return false }
         entries.insert(Entry(file: file), at: 0)
-        let limit = (UserDefaults.standard.object(forKey: "recentLimit") as? Int) ?? 5
-        while entries.count > min(20, max(1, limit)) || entries.reduce(0, { $0 + $1.file.byteCount }) > byteLimit {
+        trim()
+        return true
+    }
+
+    static var limit: Int { min(20, max(1, (UserDefaults.standard.object(forKey: "recentLimit") as? Int) ?? 5)) }
+
+    /// 接上之前运行留下的截图，排在本次的后面
+    mutating func restore(_ saved: [(file: CaptureFile, time: Date)]) {
+        entries += saved.map { Entry(file: $0.file, time: $0.time) }
+        trim()
+    }
+
+    private mutating func trim() {
+        while entries.count > Self.limit || entries.reduce(0, { $0 + $1.file.byteCount }) > byteLimit {
             entries.removeLast()
         }
-        return true
     }
 
     mutating func clear() { entries.removeAll() }
 }
 
-/// 最近完成的截图，只在本次运行可见。
+/// 最近完成的截图。默认退出后保留，关闭「退出后保留最近截图」则在退出时清空。
 @MainActor
 final class RecentCaptures: NSObject, NSTableViewDataSource, NSTableViewDelegate {
     static let shared = RecentCaptures()
@@ -42,6 +53,18 @@ final class RecentCaptures: NSObject, NSTableViewDataSource, NSTableViewDelegate
     private let status = NSTextField(labelWithString: "")
     private let copyButton = NSButton()
     private let clearButton = NSButton()
+
+    /// 启动时读回上次的截图；没有开启保留时清掉可能残留的文件
+    func restore() {
+        ImageOutput.useApplicationSupport()
+        let now = Date()
+        Task {
+            let saved = await ImageOutput.storedFiles(before: now, limit: AppSettings.keepRecent ? RecentCaptureHistory.limit : 0)
+            history.restore(saved)
+            refresh()
+        }
+    }
+
     func add(_ file: CaptureFile) {
         guard history.add(file) else { return }
         refresh()
@@ -171,7 +194,8 @@ final class RecentCaptures: NSObject, NSTableViewDataSource, NSTableViewDelegate
         preview.imageScaling = .scaleProportionallyUpOrDown
         preview.widthAnchor.constraint(equalToConstant: 64).isActive = true
         preview.heightAnchor.constraint(equalToConstant: 42).isActive = true
-        let time = entry.time.formatted(date: .omitted, time: .standard)
+        let today = Calendar.current.isDateInToday(entry.time)
+        let time = entry.time.formatted(date: today ? .omitted : .numeric, time: .standard)
         let label = NSTextField(labelWithString: "\(time)     \(entry.file.width) × \(entry.file.height)")
         let stack = NSStackView(views: [preview, label])
         stack.distribution = .gravityAreas
