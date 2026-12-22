@@ -463,6 +463,27 @@ final class CaptureFixTests: XCTestCase {
         XCTAssertNil(HotKeyAction.capture.shortcut, "清除过的保持清除")
     }
 
+    /// 标注粗细超出范围时取最近的一档，画标注不会崩溃
+    func testDamagedAnnotationSizeIsClamped() {
+        let saved = AppSettings.defaults.object(forKey: SettingsKey.annotationSize)
+        defer { AppSettings.defaults.set(saved, forKey: SettingsKey.annotationSize) }
+        for (value, expected) in [(-1, 0), (0, 0), (1, 1), (2, 2), (3, 2), (99, 2)] {
+            AppSettings.defaults.set(value, forKey: SettingsKey.annotationSize)
+            XCTAssertEqual(AppSettings.annotationSize, expected, "\(value)")
+        }
+        for tool in AnnotationTool.allCases { XCTAssertTrue(AnnotationPalette.sizes(for: tool).isEmpty || AnnotationPalette.sizes(for: tool).indices.contains(AppSettings.annotationSize), "\(tool)") }
+    }
+
+    /// 标尺铺满屏幕时不弹更新提示，否则提示被盖住，标尺也点不动
+    func testUpdatesWaitForTheRuler() {
+        XCTAssertFalse(Updater.shared.activeCapture)
+        let ruler = ScreenRuler()
+        ScreenRuler.current = ruler
+        XCTAssertTrue(Updater.shared.activeCapture)
+        ruler.close()
+        XCTAssertFalse(Updater.shared.activeCapture)
+    }
+
     /// 导入设置后，偏好设置里的快捷键框跟着换
     func testShortcutBoxesFollowImportedSettings() {
         let window = NSWindow(contentRect: CGRect(x: 0, y: 0, width: 200, height: 40), styleMask: .borderless, backing: .buffered, defer: false)

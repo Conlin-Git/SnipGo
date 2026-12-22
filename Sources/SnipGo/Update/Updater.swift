@@ -49,15 +49,15 @@ final class Updater: ObservableObject {
         schedule.start { [weak self] in self?.check(manual: false) }
     }
 
-    private var activeCapture: Bool {
-        RecordingSession.isRecording || CaptureCoordinator.shared.isActive
+    var activeCapture: Bool {
+        RecordingSession.isRecording || CaptureCoordinator.shared.isActive || ScreenRuler.current != nil
     }
 
     func check(manual: Bool = true) {
         guard !UpdateSchedule.hosted else { return }
         guard !isBusy, !activeCapture, manual || NSApp.modalWindow == nil else {
             if !manual { schedule.reschedule(minimum: 60) }
-            else if !isBusy { state = .failed("请先完成截图或录屏。") }
+            else if !isBusy { state = .failed("请先完成截图或录屏，并关闭屏幕标尺。") }
             return
         }
         let previous = state
@@ -228,7 +228,7 @@ final class Updater: ObservableObject {
                 let staged = try await Task.detached(priority: .userInitiated) {
                     try Self.extractApp(from: dmg, expectedBundleID: bundleID, expectedVersion: release.version)
                 }.value
-                guard !activeCapture else { throw Self.error("请先完成截图或录屏后再安装。") }
+                guard !activeCapture else { throw Self.error("请先完成截图或录屏，并关闭屏幕标尺后再安装。") }
                 try Self.launchReplacer(staged: staged, target: target)
                 NSApp.terminate(nil)
             } catch {

@@ -4,7 +4,7 @@ import SnipCore
 /// 屏幕标尺：冻结画面，鼠标指到哪里就量出那里的间距；拖一个框会自动收紧到内容
 @MainActor
 final class ScreenRuler {
-    private(set) static var current: ScreenRuler?
+    static var current: ScreenRuler?
     private var windows: [OverlayWindow] = []
     private var previousApp: NSRunningApplication?
     /// 截屏还没返回时可能已经被关掉，之后不能再显示

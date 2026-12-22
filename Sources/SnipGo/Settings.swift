@@ -228,7 +228,8 @@ enum AppSettings {
         set { defaults.set(newValue, forKey: SettingsKey.translationCovers) }
     }
     static var annotationSize: Int {
-        get { defaults.integer(forKey: SettingsKey.annotationSize) }
+        // 导入的设置可能损坏，超出范围时取最近的一档
+        get { min(max(defaults.integer(forKey: SettingsKey.annotationSize), 0), AnnotationPalette.lineWidths.count - 1) }
         set { defaults.set(newValue, forKey: SettingsKey.annotationSize) }
     }
 }
