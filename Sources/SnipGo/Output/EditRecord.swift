@@ -15,6 +15,8 @@ struct EditRecord: Codable {
         // 1.6 新增；旧记录里没有
         var rotation: CGFloat?
         var picture: Data?
+        var textStyle: Int?
+        var alignment: Int?
     }
 
     var size: CGSize
@@ -26,7 +28,8 @@ struct EditRecord: Codable {
         self.backdrop = backdrop
         items = annotations.map {
             Item(tool: $0.tool, color: AnnotationPalette.hex($0.color), width: $0.width, points: $0.points, text: $0.text,
-                 fontSize: $0.fontSize, number: $0.number, variant: $0.variant, rotation: $0.rotation == 0 ? nil : $0.rotation, picture: $0.picture?.png)
+                 fontSize: $0.fontSize, number: $0.number, variant: $0.variant, rotation: $0.rotation == 0 ? nil : $0.rotation, picture: $0.picture?.png,
+                 textStyle: $0.textStyle.isEmpty ? nil : $0.textStyle.rawValue, alignment: $0.alignment == .left ? nil : $0.alignment.rawValue)
         }
     }
 
@@ -34,7 +37,8 @@ struct EditRecord: Codable {
         items.map {
             Annotation(tool: $0.tool, color: AnnotationPalette.color(hex: $0.color) ?? .red, width: $0.width, points: $0.points, text: $0.text,
                        fontSize: $0.fontSize, number: $0.number, variant: $0.variant, rotation: $0.rotation ?? 0,
-                       picture: $0.picture.flatMap { StickerImage(png: $0) })
+                       picture: $0.picture.flatMap { StickerImage(png: $0) }, textStyle: .init(rawValue: $0.textStyle ?? 0),
+                       alignment: $0.alignment.flatMap(Annotation.Alignment.init) ?? .left)
         }.filter { !$0.points.isEmpty }
     }
 }

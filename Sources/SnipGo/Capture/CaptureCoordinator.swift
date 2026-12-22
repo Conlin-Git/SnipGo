@@ -33,6 +33,8 @@ final class CaptureCoordinator: SelectionViewDelegate {
     private var mode: CaptureMode = .screenshot
     private var canvas: CaptureCanvas?
     private var intent = CaptureIntent.select
+    /// 每次剪掉一条之前的样子，供撤销
+    private var beforeCuts: [EditSource] = []
 
     func start(mode: CaptureMode, intent: CaptureIntent = .select, delay: Int = 0) {
         guard !isActive, !isOutputInProgress else { return }
@@ -149,6 +151,33 @@ final class CaptureCoordinator: SelectionViewDelegate {
         return (CGRect(x: (x * density).rounded() / density, y: (y * density).rounded() / density, width: shown.width, height: shown.height), zoom)
     }
 
+    /// 剪掉选区中间的一条，在编辑界面里接着改
+    private func cut(_ strip: StripCut, in view: SelectionView) {
+        guard let canvas, let sel = view.selection, let base = view.renderResult(annotated: false) else { return }
+        let zoom = view.snapshot.zoom, size = CGSize(width: sel.width / zoom, height: sel.height / zoom)
+        let annotations = canvas.annotations.map { $0.mapped(offset: CGPoint(x: -sel.minX, y: -sel.minY), scale: 1 / zoom) }
+        var original = strip
+        original.low /= zoom
+        original.high /= zoom
+        guard let result = original.apply(to: base, size: size) else { canvas.flash("这一条剪不了，请换个范围"); return }
+        beforeCuts.append(EditSource(base: base, record: EditRecord(size: size, annotations: annotations, backdrop: nil)))
+        if beforeCuts.count > 10 { beforeCuts.removeFirst() }
+        reopen(EditSource(base: result.image, record: EditRecord(size: result.size, annotations: result.cut.shift(annotations), backdrop: nil)))
+    }
+
+    /// 换一张底图继续编辑：先铺好新的再撤下旧的，中间不露出桌面
+    private func reopen(_ source: EditSource) {
+        let old = overlays, oldCanvas = canvas
+        overlays.removeAll()
+        contents.removeAll()
+        intent = .select
+        presentEditor(source)
+        canvas?.canRestoreCut = !beforeCuts.isEmpty
+        canvas?.refreshBars()
+        old.forEach { $0.orderOut(nil); $0.close() }
+        oldCanvas?.detachViews()
+    }
+
     private func presentEditor(_ source: EditSource) {
         let mouse = NSEvent.mouseLocation
         let screen = NSScreen.screens.first { $0.frame.contains(mouse) } ?? NSScreen.main ?? NSScreen.screens[0]
@@ -236,6 +265,7 @@ final class CaptureCoordinator: SelectionViewDelegate {
         canvas?.detachViews()
         contents.removeAll()
         canvas = nil
+        beforeCuts.removeAll()
         isActive = false
         NSCursor.arrow.set()
         restoreFocus()
@@ -454,6 +484,8 @@ final class CaptureCoordinator: SelectionViewDelegate {
                 deliver(subject, pointSize: NSSize(width: CGFloat(subject.width) * scale, height: CGFloat(subject.height) * scale))
                 CopyToast.show("已抠图并复制", near: NSEvent.mouseLocation)
             }
+        case .cutStrip(let strip): cut(strip, in: view)
+        case .restoreCut: if let last = beforeCuts.popLast() { reopen(last) }
         case .scroll:
             startScroll(view)
         case .startRecord:

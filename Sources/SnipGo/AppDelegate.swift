@@ -116,7 +116,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             if capture.closeTextCard() { return true }   // 先关闭结果卡片，再按一次才退出截图
             capture.cancel()
         } else if let recording = RecordingSession.current, !recording.isSaving {
-            recording.stop()
+            if recording.isDrawing { recording.toggleDrawing() } else { recording.stop() }   // 正在画标注时先结束画标注
         } else {
             return false
         }
@@ -144,6 +144,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         case .openFile: FileOpener.choose()
         case .record: toggleRecording()
         case .pauseRecord: togglePause()
+        case .drawOnRecording: toggleDrawing()
         }
     }
 
@@ -178,6 +179,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             CaptureCoordinator.shared.start(mode: .record)
         }
     }
+
+    @objc private func toggleDrawing() { RecordingSession.current?.toggleDrawing() }
 
     @objc private func togglePause() { RecordingSession.current?.togglePause() }
 
@@ -283,6 +286,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                                      action: #selector(togglePause), keyEquivalent: "")
             pause.target = self
             applyShortcut(.pauseRecord, to: pause)
+            let draw = menu.addItem(withTitle: "在画面上画标注", action: #selector(toggleDrawing), keyEquivalent: "")
+            draw.target = self
+            applyShortcut(.drawOnRecording, to: draw)
             menu.addItem(.separator())
         }
 

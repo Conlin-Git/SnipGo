@@ -4,6 +4,7 @@ import Carbon.HIToolbox
 enum SettingsKey {
     static let playSound = "playSound"
     static let imageFormat = "imageFormat"            // ImageFormat
+    static let imageQuality = "imageQuality"          // JPG、HEIC、AVIF 的画质，0.3–1
     static let saveAt1x = "saveAt1x"                  // 复制和保存时缩小到 1 倍
     static let dateFolders = "dateFolders"            // DateFolders
     static let recognizeCopies = "recognizeCopies"    // 截图识字后直接复制，不打开卡片
@@ -38,6 +39,7 @@ enum SettingsKey {
     static let captureDelay = "captureDelay"          // 延时截图秒数
     static let lastSelection = "lastSelection"        // 上次截图的选区（全局坐标）
     static let picksElements = "picksElements"        // 选区前高亮控件而不是窗口
+    static let snapsSelection = "snapsSelection"      // 拖选区时贴合界面边缘
     static let backdrop = "backdrop"                  // 上次使用的背景美化参数
     static let translationCovers = "translationCovers"   // 译文直接盖在原图上
     static let translateTarget = "translateTarget"   // 上次手动选择的翻译目标语言
@@ -50,6 +52,7 @@ enum AppSettings {
         defaults.register(defaults: [
             SettingsKey.playSound: true,
             SettingsKey.imageFormat: "png",
+            SettingsKey.imageQuality: 0.92,
             SettingsKey.recordResolution: RecordingResolution.original.rawValue,
             SettingsKey.recordSystemAudio: false,
             SettingsKey.recordMicrophone: false,
@@ -62,6 +65,7 @@ enum AppSettings {
             SettingsKey.filePrefix: "SnipGo_",
             SettingsKey.saveDirectory: defaultSaveDirectory,
             SettingsKey.keepRecent: true,
+            SettingsKey.snapsSelection: true,
             SettingsKey.saveOnCopy: false,
             SettingsKey.windowStyle: WindowStyle.shadow.rawValue,
             SettingsKey.captureDelay: 5,
@@ -76,6 +80,10 @@ enum AppSettings {
     }
 
     static var playSound: Bool { defaults.bool(forKey: SettingsKey.playSound) }
+    static var imageQuality: Double {
+        let v = defaults.double(forKey: SettingsKey.imageQuality)
+        return v == 0 ? 0.92 : min(max(v, 0.3), 1)
+    }
     static var imageFormat: ImageFormat { ImageFormat(rawValue: defaults.string(forKey: SettingsKey.imageFormat) ?? "") ?? .png }
     static var saveAt1x: Bool { defaults.bool(forKey: SettingsKey.saveAt1x) }
     static var recognizeCopies: Bool { defaults.bool(forKey: SettingsKey.recognizeCopies) }
@@ -119,6 +127,7 @@ enum AppSettings {
         get { let v = defaults.integer(forKey: SettingsKey.gifFPS); return gifRates.contains(v) ? v : 15 }
         set { defaults.set(newValue, forKey: SettingsKey.gifFPS) }
     }
+    static var snapsSelection: Bool { defaults.bool(forKey: SettingsKey.snapsSelection) }
     static var recordCameraID: String? {
         get { defaults.string(forKey: SettingsKey.recordCameraID).flatMap { $0.isEmpty ? nil : $0 } }
         set { defaults.set(newValue, forKey: SettingsKey.recordCameraID) }
@@ -192,6 +201,14 @@ enum AppSettings {
     static func setAnnotationVariant(_ variant: Int, for tool: AnnotationTool) {
         defaults.set(variant, forKey: "annotationVariant.\(tool.rawValue)")
     }
+    static var textStyle: Annotation.TextStyle {
+        get { .init(rawValue: defaults.integer(forKey: "annotationTextStyle") & 3) }
+        set { defaults.set(newValue.rawValue, forKey: "annotationTextStyle") }
+    }
+    static var textAlignment: Annotation.Alignment {
+        get { .init(rawValue: defaults.integer(forKey: "annotationTextAlignment")) ?? .left }
+        set { defaults.set(newValue.rawValue, forKey: "annotationTextAlignment") }
+    }
     /// 下一个要贴的贴纸；图片被删掉后回到默认表情
     static var stamp: StampChoice {
         get {
@@ -217,10 +234,12 @@ enum AppSettings {
 }
 
 enum ImageFormat: String, CaseIterable {
-    case jpg, png, heic
+    case jpg, png, heic, avif
+
+    /// 有损格式才有画质可调
+    var isLossy: Bool { self != .png }
 }
 
-/// 保存位置下按日期分的子文件夹
 /// 保存截图后往剪贴板放什么
 enum SavedCopy: String, CaseIterable {
     case none, path, markdown
@@ -255,6 +274,7 @@ enum SavedCopy: String, CaseIterable {
     }
 }
 
+/// 保存位置下按日期分的子文件夹
 enum DateFolders: String, CaseIterable {
     case none, month, day
 
@@ -312,6 +332,7 @@ enum HotKeyAction: String, CaseIterable {
     case openFile
     case record
     case pauseRecord
+    case drawOnRecording
 
     var defaultsKey: String {
         switch self {
@@ -340,6 +361,7 @@ enum HotKeyAction: String, CaseIterable {
         case .openFile: return "打开图片或录屏"
         case .record: return "录屏"
         case .pauseRecord: return "暂停或继续录屏"
+        case .drawOnRecording: return "录屏时画标注"
         }
     }
 

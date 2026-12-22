@@ -74,7 +74,7 @@ enum AnnotationTool: Int, CaseIterable, Codable {
         case .mosaic: return [("scribble", "涂抹"), ("rectangle.dashed", "框选"), ("eraser", "擦除：用周围的颜色填平")]
         case .blur: return [("scribble", "涂抹"), ("rectangle.dashed", "框选")]
         case .stamp: return ["👍", "👎", "✅", "❌", "⭐️", "🔥", "❤️", "👀", "❗️", "❓", "🎉", "😂"].map { ($0, $0) }
-        case .text: return [("textformat", "无底色"), ("a.square.fill", "带底色")]
+        case .text: return [("a.square", "无底色"), ("a.square.fill", "带底色")]
         case .spotlight: return [("rectangle", "矩形"), ("circle", "椭圆")]
         case .highlighter: return [("text.line.first.and.arrowtriangle.forward", "贴合文字行"), ("scribble", "自由涂抹")]
         case .pen, .step, .magnifier, .ruler: return []
@@ -103,6 +103,31 @@ struct Annotation {
     var rotation: CGFloat = 0
     /// 图片贴纸；nil 时贴的是 text 里的表情
     var picture: StickerImage?
+    var textStyle: TextStyle = []
+    var alignment = Alignment.left
+
+    /// 默认是粗体，所以记的是「常规粗细」
+    struct TextStyle: OptionSet {
+        let rawValue: Int
+        static let regular = TextStyle(rawValue: 1), italic = TextStyle(rawValue: 2)
+    }
+
+    enum Alignment: Int, CaseIterable {
+        case left, center, right
+
+        var symbol: String { ["text.alignleft", "text.aligncenter", "text.alignright"][rawValue] }
+        var title: String { ["左对齐", "居中", "右对齐"][rawValue] }
+        var next: Alignment { Alignment(rawValue: (rawValue + 1) % 3)! }
+        var paragraph: NSTextAlignment { [.left, .center, .right][rawValue] }
+    }
+
+    /// 中文字体没有斜体，用倾斜变换代替，中英文看起来一致
+    static func textFont(size: CGFloat, style: TextStyle) -> NSFont {
+        let font = NSFont.systemFont(ofSize: size, weight: style.contains(.regular) ? .regular : .semibold)
+        guard style.contains(.italic) else { return font }
+        let slant = AffineTransform(m11: 1, m12: 0, m21: 0.21, m22: 1, tX: 0, tY: 0)
+        return NSFont(descriptor: font.fontDescriptor.withMatrix(slant), size: size) ?? font
+    }
 
     /// 沿轨迹涂抹；框选的马赛克和模糊按两个对角点处理
     var brush: Bool { tool.brush && !isArea }
@@ -379,7 +404,7 @@ struct Annotation {
     /// 以首行左上角定位，增加行数不会挪动第一行。
     var textBounds: CGRect {
         guard let anchor = points.first else { return .zero }
-        let attributes = Self.textAttributes(fontSize: fontSize, color: color)
+        let attributes = textAttributes(color)
         let measured = (text as NSString).boundingRect(with: CGSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude),
                                                        options: Self.textDrawingOptions, attributes: attributes)
         return CGRect(x: anchor.x, y: anchor.y - ceil(measured.height), width: ceil(measured.width), height: ceil(measured.height))
@@ -391,11 +416,13 @@ struct Annotation {
             NSBezierPath(roundedRect: labelBounds, xRadius: fontSize * 0.25, yRadius: fontSize * 0.25).fill()
         }
         (text as NSString).draw(with: textBounds, options: Self.textDrawingOptions,
-                                attributes: Self.textAttributes(fontSize: fontSize, color: variant == 1 ? Self.ink(on: color) : color))
+                                attributes: textAttributes(variant == 1 ? Self.ink(on: color) : color))
     }
 
-    static func textAttributes(fontSize: CGFloat, color: NSColor) -> [NSAttributedString.Key: Any] {
-        [.font: NSFont.systemFont(ofSize: fontSize, weight: .semibold), .foregroundColor: color]
+    private func textAttributes(_ color: NSColor) -> [NSAttributedString.Key: Any] {
+        let paragraph = NSMutableParagraphStyle()
+        paragraph.alignment = alignment.paragraph
+        return [.font: Self.textFont(size: fontSize, style: textStyle), .foregroundColor: color, .paragraphStyle: paragraph]
     }
 }
 

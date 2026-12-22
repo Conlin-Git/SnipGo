@@ -256,7 +256,7 @@ enum ImageOutput {
     }
 
     private static func write(_ image: CGImage, pointSize: NSSize, format: ImageFormat, to url: URL) throws {
-        guard let destination = CGImageDestinationCreateWithURL(url as CFURL, [.png: pngType, .jpg: jpegType, .heic: heicType][format]!, 1, nil)
+        guard let destination = CGImageDestinationCreateWithURL(url as CFURL, [.png: pngType, .jpg: jpegType, .heic: heicType, .avif: "public.avif" as CFString][format]!, 1, nil)
         else { throw CocoaError(.fileWriteUnknown, userInfo: [NSURLErrorKey: url]) }
         try encode(image, pointSize: pointSize, format: format, destination: destination)
     }
@@ -269,7 +269,7 @@ enum ImageOutput {
             properties[kCGImagePropertyDPIHeight] = 72 * CGFloat(image.height) / pointSize.height
         }
         var output = image
-        if format != .png { properties[kCGImageDestinationLossyCompressionQuality] = 0.92 }
+        if format != .png { properties[kCGImageDestinationLossyCompressionQuality] = AppSettings.imageQuality }
         if format == .jpg {
             guard let opaque = flattened(image) else { throw CocoaError(.fileWriteUnknown) }
             output = opaque
@@ -293,7 +293,7 @@ enum ImageOutput {
     }
 
     /// JPG 不支持透明：铺白底。
-    private static func flattened(_ image: CGImage) -> CGImage? {
+    static func flattened(_ image: CGImage) -> CGImage? {
         let space = image.colorSpace.flatMap { $0.model == .rgb ? $0 : nil } ?? CGColorSpace(name: CGColorSpace.sRGB)!
         guard let context = CGContext(data: nil, width: image.width, height: image.height, bitsPerComponent: 8,
                                       bytesPerRow: 0, space: space,

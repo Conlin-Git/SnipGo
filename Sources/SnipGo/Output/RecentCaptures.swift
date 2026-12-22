@@ -297,6 +297,13 @@ final class RecentCaptures: NSObject, NSTableViewDataSource, NSTableViewDelegate
             add("从列表移除", 9)
         } else {
             for (i, title) in ["钉在桌面", "另存为…", "识别文字", "继续编辑", "纵向拼接选中的截图", "横向拼接选中的截图"].enumerated() { add(title, i) }
+            let compress = menu.insertItem(withTitle: "压缩后保存", action: nil, keyEquivalent: "", at: 2), sizes = NSMenu()
+            for (i, limit) in ImageCompressor.limits.enumerated() {
+                let item = sizes.addItem(withTitle: limit.title, action: #selector(compressCapture(_:)), keyEquivalent: "")
+                item.tag = i
+                item.target = self
+            }
+            compress.submenu = sizes
         }
     }
 
@@ -340,6 +347,26 @@ final class RecentCaptures: NSObject, NSTableViewDataSource, NSTableViewDelegate
         if sender.tag == 2 { ImageTextWindow.show(image); return }
         let size = NSImage(contentsOf: file.url)?.size ?? NSSize(width: image.width, height: image.height)
         PinManager.pin(image, frame: NSRect(origin: NSEvent.mouseLocation, size: size), pointSize: size, lossless: true)
+    }
+
+    @objc private func compressCapture(_ sender: NSMenuItem) {
+        guard rows.indices.contains(table.clickedRow), let file = rows[table.clickedRow].file, let (image, _) = Self.image(file) else { return }
+        let limit = ImageCompressor.limits[sender.tag].bytes
+        status.stringValue = "正在压缩…"
+        Task {
+            guard let result = await Task.detached(priority: .userInitiated, operation: { ImageCompressor.fit(image, within: limit) }).value else {
+                status.stringValue = "压不到这么小，请选大一档"
+                return
+            }
+            SaveLocationGuide.runIfNeeded()
+            let url = ImageOutput.uniqueURL(ext: "jpg")
+            do {
+                try result.data.write(to: url, options: .withoutOverwriting)
+                let copied = SavedCopy.apply(url)
+                status.stringValue = "已保存 \(ByteCountFormatter.string(fromByteCount: Int64(result.data.count), countStyle: .file))，\(result.width) × \(result.height)" + (copied == nil ? "" : "，并复制\(AppSettings.savedCopy.title)")
+                NSWorkspace.shared.activateFileViewerSelecting([url])
+            } catch { CaptureCoordinator.showError("无法保存", error) }
+        }
     }
 
     private func edit(_ row: Row) {

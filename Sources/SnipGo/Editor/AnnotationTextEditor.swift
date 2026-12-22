@@ -18,6 +18,10 @@ final class AnnotationTextEditor: NSScrollView, NSTextViewDelegate {
     private let annotation: Annotation
     /// 有无底色，编辑过程中可以切换
     var variant: Int
+    /// 字号、粗细和斜体；对齐在完成后生效，输入时始终靠左
+    var fontSize: CGFloat { didSet { applyFont() } }
+    var textStyle: Annotation.TextStyle { didSet { applyFont() } }
+    var alignment: Annotation.Alignment
     var onFinish: ((Bool) -> Void)?
     private let area: CGRect
     private let topLeft: CGPoint
@@ -28,8 +32,11 @@ final class AnnotationTextEditor: NSScrollView, NSTextViewDelegate {
     init(annotation: Annotation, at point: CGPoint, in area: CGRect, isNew: Bool) {
         self.annotation = annotation
         variant = annotation.variant
+        fontSize = annotation.fontSize
+        textStyle = annotation.textStyle
+        alignment = annotation.alignment
         self.area = area
-        let font = NSFont.systemFont(ofSize: annotation.fontSize, weight: .semibold)
+        let font = Annotation.textFont(size: annotation.fontSize, style: annotation.textStyle)
         minimumWidth = ceil(("zhongwen" as NSString).size(withAttributes: [.font: font]).width) + 6
         let lineHeight = ceil(font.ascender - font.descender + font.leading) + 4
         let corner = isNew ? CGPoint(x: point.x, y: point.y + lineHeight / 2)
@@ -73,6 +80,11 @@ final class AnnotationTextEditor: NSScrollView, NSTextViewDelegate {
         DispatchQueue.main.async { [weak self] in self?.resizeToText() }
     }
 
+    private func applyFont() {
+        input.font = Annotation.textFont(size: fontSize, style: textStyle)
+        resizeToText()
+    }
+
     deinit { NotificationCenter.default.removeObserver(self) }
 
     func resizeToText() {
@@ -106,7 +118,9 @@ final class AnnotationTextEditor: NSScrollView, NSTextViewDelegate {
         } else {
             result.points = [CGPoint(x: frame.minX + inset, y: frame.maxY - inset)]
         }
-        result.fontSize = input.font?.pointSize ?? annotation.fontSize
+        result.fontSize = fontSize
+        result.textStyle = textStyle
+        result.alignment = alignment
         result.text = input.string
         result.variant = variant
         result.color = input.textColor ?? annotation.color

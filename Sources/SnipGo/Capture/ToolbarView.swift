@@ -26,9 +26,14 @@ enum ToolbarCommand {
     case redact(TextRecognizer.Redaction)
     case backdrop
     case cutout
+    case strip
+    case cutStrip(StripCut)
+    case restoreCut
     case variant(Int)
     case stamp(StampChoice)
     case moreStamps
+    case textStyle(Annotation.TextStyle)
+    case textAlignment
     case color(Int)
     case size(Int)
 }
@@ -261,7 +266,7 @@ final class ToolbarView: HUDBackgroundView {
 
 /// 主工具栏下方的文字工具条：提取文字、翻译（结果显示在选区旁的卡片里）、自动打码
 final class TextToolBarView: HUDBackgroundView {
-    enum Item: Int { case recognize, translate, redact, backdrop, cutout }
+    enum Item: Int { case recognize, translate, redact, backdrop, cutout, strip }
 
     var onCommand: ((ToolbarCommand) -> Void)?
     private let stack = NSStackView()
@@ -288,6 +293,7 @@ final class TextToolBarView: HUDBackgroundView {
         buttons[.redact] = add(symbol: "eye.slash", title: "自动打码", item: .redact)
         buttons[.backdrop] = add(symbol: "photo.on.rectangle.angled", title: "背景美化", item: .backdrop)
         buttons[.cutout] = add(symbol: "person.and.background.dotted", title: "抠图", item: .cutout)
+        buttons[.strip] = add(symbol: "scissors", title: "剪掉一段", item: .strip)
         layoutSubtreeIfNeeded()
         setFrameSize(stack.fittingSize)
         setActive(nil)
@@ -327,6 +333,7 @@ final class TextToolBarView: HUDBackgroundView {
         case .redact: showRedactions(from: sender)
         case .backdrop: onCommand?(.backdrop)
         case .cutout: onCommand?(.cutout)
+        case .strip: onCommand?(.strip)
         case nil: break
         }
     }
@@ -476,6 +483,7 @@ final class StyleBarView: HUDBackgroundView {
                 return b
             }
         }
+        refreshTextButtons(tool == .text, style: selected?.textStyle ?? AppSettings.textStyle, alignment: selected?.alignment ?? AppSettings.textAlignment, after: variantButtons.count)
         let current = selected?.variant ?? tool.map(AppSettings.annotationVariant) ?? 0
         for b in variantButtons {
             b.isActive = b.tag == current
@@ -513,6 +521,32 @@ final class StyleBarView: HUDBackgroundView {
         b.heightAnchor.constraint(equalToConstant: 24).isActive = true
         return b
     }
+
+    private var textButtons: [HoverButton] = []
+
+    /// 文字工具的粗体、斜体和对齐
+    private func refreshTextButtons(_ shown: Bool, style: Annotation.TextStyle, alignment: Annotation.Alignment, after index: Int) {
+        guard shown else { textButtons.forEach { $0.removeFromSuperview() }; textButtons = []; return }
+        if textButtons.isEmpty {
+            textButtons = [smallButton("粗体", #selector(boldClicked), tag: 0), smallButton("斜体", #selector(italicClicked), tag: 1), smallButton("", #selector(alignClicked), tag: 2)]
+            for (i, b) in textButtons.enumerated() {
+                b.imagePosition = .imageOnly
+                if i < 2 { b.image = symbolImage(["bold", "italic"][i], size: 14) }
+                stack.insertArrangedSubview(b, at: index + i)
+            }
+        }
+        for (b, on) in zip(textButtons, [!style.contains(.regular), style.contains(.italic), false]) {
+            b.isActive = on
+            b.contentTintColor = on ? ToolbarStyle.active : ToolbarStyle.icon
+        }
+        textButtons[2].image = symbolImage(alignment.symbol, size: 14)
+        textButtons[2].toolTip = "\(alignment.title)，点击切换（多行文字）"
+        textButtons[2].setAccessibilityLabel(alignment.title)
+    }
+
+    @objc private func boldClicked() { onCommand?(.textStyle(.regular)) }
+    @objc private func italicClicked() { onCommand?(.textStyle(.italic)) }
+    @objc private func alignClicked() { onCommand?(.textAlignment) }
 
     private var stampButtons: [HoverButton] = []
     private var stamps: [StampChoice] = []

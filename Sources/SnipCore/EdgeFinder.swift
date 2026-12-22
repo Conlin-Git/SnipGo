@@ -39,6 +39,29 @@ public final class EdgeFinder: @unchecked Sendable {
         return (left..<right, top..<bottom)
     }
 
+    /// near 附近最明显的一条边界。vertical 为竖边（返回它右侧像素的 x），span 是选区在另一个方向上的范围。
+    /// 大部分长度上颜色都有变化才算边界，文字笔画这类零碎的不算。
+    public func edge(near: Int, vertical: Bool, span: Range<Int>, reach: Int, tolerance: Int = 8) -> Int? {
+        let limit = vertical ? width : height, across = span.clamped(to: 0..<(vertical ? height : width))
+        guard across.count >= 24 else { return nil }
+        let step = max(1, across.count / 160)
+        var best: (position: Int, score: Double)?
+        for position in max(1, near - reach)...max(1, min(limit - 1, near + reach)) {
+            var changed = 0, total = 0
+            for i in stride(from: across.lowerBound, to: across.upperBound, by: step) {
+                let a = vertical ? pixels[i * width + position - 1] : pixels[(position - 1) * width + i], b = vertical ? pixels[i * width + position] : pixels[position * width + i]
+                if differs(a, b, tolerance) { changed += 1 }
+                total += 1
+            }
+            let share = Double(changed) / Double(total)
+            guard share >= 0.6 else { continue }
+            // 同样明显时取近的
+            let score = share - Double(abs(position - near)) / Double(reach + 1) * 0.3
+            if score > best?.score ?? -1 { best = (position, score) }
+        }
+        return best?.position
+    }
+
     /// 把框收紧到里面的内容：去掉四边与角上同色的空白。整块都是一种颜色时返回 nil
     public func content(in rect: CGRect, tolerance: Int = 10) -> CGRect? {
         let r = rect.integral.intersection(CGRect(x: 0, y: 0, width: width, height: height))

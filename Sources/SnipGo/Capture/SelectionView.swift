@@ -110,6 +110,7 @@ final class SelectionView: NSView {
         case resizingAnnotation(index: Int, handle: Int, original: Annotation)
         case rotatingAnnotation(index: Int, handle: CGPoint, original: Annotation)
         case drawing
+        case cutting(start: CGPoint)
     }
 
     private var drag: Drag = .none
@@ -129,6 +130,7 @@ final class SelectionView: NSView {
     private var backdropCard: BackdropCard?
     private var pinButton: PinCornerButton?
     private var stampPicker: StampPicker?
+    private var edges: EdgeFinder?
     /// 录屏模式：底部控制条
     private var recordBar: RecordControlBar?
     private var textEditor: AnnotationTextEditor?
@@ -309,6 +311,15 @@ final class SelectionView: NSView {
                 ctx.restoreGState()
             }
             if let current, !together { draw([current], in: ctx, selection: sel) }
+            if let cut = canvas.cut {
+                let band = cut.band(in: sel)
+                ctx.setFillColor(NSColor.systemRed.withAlphaComponent(0.32).cgColor)
+                ctx.fill(band)
+                ctx.setStrokeColor(NSColor.systemRed.cgColor)
+                ctx.setLineWidth(1.5 * unit)
+                ctx.strokeLineSegments(between: cut.rows ? [CGPoint(x: band.minX, y: band.minY), CGPoint(x: band.maxX, y: band.minY), CGPoint(x: band.minX, y: band.maxY), CGPoint(x: band.maxX, y: band.maxY)]
+                    : [CGPoint(x: band.minX, y: band.minY), CGPoint(x: band.minX, y: band.maxY), CGPoint(x: band.maxX, y: band.minY), CGPoint(x: band.maxX, y: band.maxY)])
+            }
             for guide in canvas.guides {
                 ctx.setStrokeColor(NSColor.systemPink.cgColor)
                 ctx.setLineWidth(unit)
@@ -795,6 +806,10 @@ final class SelectionView: NSView {
         }
         let finishedText = canvas.hasPendingText
         if finishedText { canvas.commitPendingText() }
+        if canvas.isCutting {
+            if selection?.contains(p) == true { drag = .cutting(start: p); hideBars() } else { endCutting() }
+            return
+        }
 
         if mode == .record, canvas.recordPicksWindow {
             if event.clickCount == 2, canvas.recordWindow?.rect.contains(p) == true { delegate?.selectionView(self, perform: .startRecord); return }
@@ -937,7 +952,8 @@ final class SelectionView: NSView {
             if let ratio = event.modifierFlags.contains(.shift) ? 1 : CaptureCanvas.ratio {
                 clamped = SelectionShape.corner(from: start, to: clamped, ratio: ratio, in: lim)
             }
-            selection = AnnotationRenderer.rect(start, clamped)
+            let drawn = AnnotationRenderer.rect(start, clamped), free = event.modifierFlags.contains(.shift) || CaptureCanvas.ratio != nil
+            selection = free || event.modifierFlags.contains(.command) ? drawn : fitted(drawn)
         case .moving(let start, let original):
             didDrag = true
             var r = original.offsetBy(dx: p.x - start.x, dy: p.y - start.y)
@@ -955,7 +971,8 @@ final class SelectionView: NSView {
             if [4, 5, 6].contains(h) { maxY += dy }
             let r = AnnotationRenderer.rect(CGPoint(x: minX, y: minY), CGPoint(x: maxX, y: maxY))
             let fitted = r.intersection(lim)
-            selection = CaptureCanvas.ratio.map { SelectionShape.locked(fitted, ratio: $0, handle: h, in: lim) } ?? fitted
+            if let ratio = CaptureCanvas.ratio { selection = SelectionShape.locked(fitted, ratio: ratio, handle: h, in: lim) }
+            else { selection = event.modifierFlags.contains(.command) ? fitted : self.fitted(fitted, moving: h) }
         case .movingAnnotations(_, let start, let originals, let extent):
             guard let sel = selection, didDrag || hypot(p.x - start.x, p.y - start.y) >= 3 else { return }
             if !didDrag { hideBars() }
@@ -982,6 +999,10 @@ final class SelectionView: NSView {
             let q = endpoint(for: original.tool, from: original.anchor(forHandle: handle), to: p, in: sel,
                              constrained: event.modifierFlags.contains(.shift) && !free)
             canvas.previews = [index: original.resized(handle: handle, to: q)]
+        case .cutting(let start):
+            didDrag = true
+            guard let sel = selection else { return }
+            canvas.cut = StripCut(from: start, to: p, in: sel)
         case .rotatingAnnotation(let index, let handle, let original):
             if !didDrag { hideBars() }
             didDrag = true
@@ -1074,6 +1095,12 @@ final class SelectionView: NSView {
             canvas.guides = []
             canvas.commitPreviews()
             NSCursor.openHand.set()
+        case .cutting:
+            drag = .none
+            let cut = canvas.cut
+            endCutting()
+            if let cut { delegate?.selectionView(self, perform: .cutStrip(cut)) }
+            return
         case .resizingAnnotation, .rotatingAnnotation:
             canvas.commitPreviews()
         case .moving, .resizing:
@@ -1118,6 +1145,44 @@ final class SelectionView: NSView {
         handleRects(toView(sel)).firstIndex { $0.insetBy(dx: -4, dy: -4).contains(toView(p)) }
     }
 
+    // MARK: - 贴合界面边缘
+
+    func endCutting() {
+        canvas.isCutting = false
+        textBar?.setActive(nil)
+        showBars()
+    }
+
+    /// 整屏像素，拖选区时用来找边界；第一次按下鼠标前在后台准备好
+    private func prepareEdges() {
+        guard edges == nil, AppSettings.snapsSelection else { return }
+        let image = snapshot.image
+        Task { [weak self] in
+            let finder = await Task.detached(priority: .userInitiated) { EdgeFinder(image) }.value
+            self?.edges = finder
+        }
+    }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        if window != nil { prepareEdges() }
+    }
+
+    /// 选区的边离明显的边界不到 4 pt 时贴上去；moving 为正在拖的节点，nil 表示四条边都可以动
+    func fitted(_ r: CGRect, moving handle: Int? = nil) -> CGRect {
+        guard let edges, AppSettings.snapsSelection, r.width > 24, r.height > 24, imageRect.insetBy(dx: -1, dy: -1).contains(r) else { return r }
+        let s = pixelScale, reach = max(2, Int((4 * s / magnification).rounded()))
+        func x(_ v: CGFloat) -> Int { Int(((v - imageRect.minX) * s).rounded()) }
+        func y(_ v: CGFloat) -> Int { Int(((imageRect.maxY - v) * s).rounded()) }   // 像素以左上角为原点
+        let rows = y(r.maxY)..<max(y(r.maxY) + 1, y(r.minY)), columns = x(r.minX)..<max(x(r.minX) + 1, x(r.maxX))
+        func across(_ v: CGFloat) -> CGFloat { edges.edge(near: x(v), vertical: true, span: rows, reach: reach).map { imageRect.minX + CGFloat($0) / s } ?? v }
+        func along(_ v: CGFloat) -> CGFloat { edges.edge(near: y(v), vertical: false, span: columns, reach: reach).map { imageRect.maxY - CGFloat($0) / s } ?? v }
+        func moves(_ list: [Int]) -> Bool { handle.map(list.contains) ?? true }
+        let minX = moves([0, 6, 7]) ? across(r.minX) : r.minX, maxX = moves([2, 3, 4]) ? across(r.maxX) : r.maxX
+        let minY = moves([0, 1, 2]) ? along(r.minY) : r.minY, maxY = moves([4, 5, 6]) ? along(r.maxY) : r.maxY
+        return maxX - minX > 8 && maxY - minY > 8 ? CGRect(x: minX, y: minY, width: maxX - minX, height: maxY - minY) : r
+    }
+
     /// 对齐到像素网格
     private func snapped(_ r: CGRect) -> CGRect {
         let s = pixelScale
@@ -1147,7 +1212,7 @@ final class SelectionView: NSView {
         }
         switch Int(event.keyCode) {
         case 53: // Esc：有贴纸面板或结果卡片时先关闭它们
-            if stampPicker != nil { closeStampPicker() } else if textCard != nil { closeTextCard() } else { delegate?.selectionView(self, perform: .cancel) }
+            if canvas.isCutting { endCutting() } else if stampPicker != nil { closeStampPicker() } else if textCard != nil { closeTextCard() } else { delegate?.selectionView(self, perform: .cancel) }
         case 36, 76: // Enter
             if selection != nil { delegate?.selectionView(self, perform: mode == .record ? .startRecord : .copy) }
         case 123, 124, 125, 126: // 方向键微调
@@ -1283,7 +1348,7 @@ final class SelectionView: NSView {
         }
         pinButton?.isHidden = false
         toolbar?.setActiveTool(tool)
-        toolbar?.setUndoEnabled(canvas.canUndo)
+        toolbar?.setUndoEnabled(canvas.canUndo || canvas.canRestoreCut)
         if mode == .screenshot {
             if textBar == nil {
                 let bar = TextToolBarView(frame: .zero)
@@ -1317,7 +1382,9 @@ final class SelectionView: NSView {
         layoutBars()
     }
 
-    private func closeStampPicker() {
+    var hasStampPicker: Bool { stampPicker != nil }
+
+    func closeStampPicker() {
         guard let picker = stampPicker else { return }
         picker.removeFromSuperview()
         stampPicker = nil
@@ -1574,8 +1641,7 @@ final class SelectionView: NSView {
         case .size(let i):
             AppSettings.annotationSize = i
             for view in canvas.views {
-                view.textEditor?.input.font = .systemFont(ofSize: AnnotationPalette.fontSizes[i] * view.magnification, weight: .semibold)
-                view.textEditor?.resizeToText()
+                view.textEditor?.fontSize = AnnotationPalette.fontSizes[i] * view.magnification
             }
             styleBar?.refresh(tool: activeStyleTool)
             layoutBars()
@@ -1585,6 +1651,25 @@ final class SelectionView: NSView {
             } else if let tool = activeStyleTool {
                 AppSettings.setAnnotationVariant(i, for: tool)
                 canvas.views.forEach { $0.textEditor?.variant = i }
+            }
+            styleBar?.refresh(tool: activeStyleTool, selected: canvas.selectedAnnotation)
+            layoutBars()
+        case .textStyle(let style):
+            if canvas.selectedAnnotation != nil { canvas.restyleSelected { if $0.tool == .text { $0.textStyle.formSymmetricDifference(style) } } }
+            else {
+                // 正在改已有的文字时，以它现在的样式为准
+                let editors = canvas.views.compactMap(\.textEditor), now = editors.first?.textStyle ?? AppSettings.textStyle
+                AppSettings.textStyle = now.symmetricDifference(style)
+                editors.forEach { $0.textStyle = AppSettings.textStyle }
+            }
+            styleBar?.refresh(tool: activeStyleTool, selected: canvas.selectedAnnotation)
+            layoutBars()
+        case .textAlignment:
+            if let now = canvas.selectedAnnotation?.alignment { canvas.restyleSelected { if $0.tool == .text { $0.alignment = now.next } } }
+            else {
+                let editors = canvas.views.compactMap(\.textEditor), now = editors.first?.alignment ?? AppSettings.textAlignment
+                AppSettings.textAlignment = now.next
+                editors.forEach { $0.alignment = AppSettings.textAlignment }
             }
             styleBar?.refresh(tool: activeStyleTool, selected: canvas.selectedAnnotation)
             layoutBars()
@@ -1602,6 +1687,15 @@ final class SelectionView: NSView {
         case .backdrop:
             canvas.commitPendingText()
             toggleBackdrop()
+        case .strip:
+            if canvas.isCutting { endCutting(); break }
+            setTool(nil)
+            closeTextCard()
+            closeBackdropCard()
+            resetMagnification()
+            canvas.isCutting = true
+            textBar?.setActive(.strip)
+            canvas.flash("上下拖过要剪掉的几行，或左右拖过要剪掉的几列 · Esc 取消")
         case .cutout:
             canvas.commitPendingText()
             canvas.flash("正在抠图…")
@@ -1658,6 +1752,7 @@ final class SelectionView: NSView {
 
     func undo() {
         guard case .none = drag else { return }
+        if !canvas.canUndo, canvas.canRestoreCut { delegate?.selectionView(self, perform: .restoreCut); return }
         canvas.undoAnnotationChange()
         showBars()
     }
@@ -1757,7 +1852,7 @@ final class SelectionView: NSView {
         let annotation = index.map { annotations[$0] } ?? Annotation(
             tool: .text, color: AnnotationPalette.color(AppSettings.annotationColorIndex), width: 0,
             points: [point], fontSize: AnnotationPalette.fontSizes[AppSettings.annotationSize],
-            variant: AppSettings.annotationVariant(.text))
+            variant: AppSettings.annotationVariant(.text), textStyle: AppSettings.textStyle, alignment: AppSettings.textAlignment)
         // 输入框按屏幕坐标摆放，写回时再换算
         let editor = AnnotationTextEditor(annotation: magnification == 1 ? annotation : annotation.mapped(offset: CGPoint(x: pan.x / magnification, y: pan.y / magnification), scale: magnification),
                                           at: toView(annotation.points[0]), in: toView(selection).intersection(bounds), isNew: index == nil)
@@ -1793,7 +1888,7 @@ final class SelectionView: NSView {
                 if !result.isMeaningful {
                     canvas.changeAnnotations { $0.remove(at: index) }
                 } else if annotations[index].text != result.text || annotations[index].color != result.color || annotations[index].fontSize != result.fontSize
-                            || annotations[index].variant != result.variant {
+                            || annotations[index].variant != result.variant || annotations[index].textStyle != result.textStyle || annotations[index].alignment != result.alignment {
                     canvas.changeAnnotations { $0[index] = result }
                 }
             } else if result.isMeaningful {

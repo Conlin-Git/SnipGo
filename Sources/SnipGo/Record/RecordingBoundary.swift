@@ -70,6 +70,16 @@ final class RecordingBoundary: NSPanel {
         setFrame(frame, display: false)
     }
 
+    /// 这些窗口都在系统的窗口列表里，可以单独排除
+    static func canExclude(_ windows: [NSWindow]) async -> Bool {
+        let ids = Set(windows.map { CGWindowID($0.windowNumber) })
+        for attempt in 0..<3 {
+            if attempt > 0 { try? await Task.sleep(for: .milliseconds(60)) }   // 刚打开的窗口可能要等一下
+            if let content = try? await SCShareableContent.currentProcess, ids.isSubset(of: content.windows.map(\.windowID)) { return true }
+        }
+        return false
+    }
+
     static func captureFilter(for display: SCDisplay, excluding boundaries: [NSWindow]) async throws -> SCContentFilter {
         let content = try await SCShareableContent.currentProcess
         let ids = Set(boundaries.map { CGWindowID($0.windowNumber) })

@@ -44,6 +44,12 @@ final class CaptureCanvas {
     var elementLevel = 0
     lazy var picker = ElementPicker()
 
+    /// 正在挑选要剪掉的一条；cut 为拖出的范围
+    var isCutting = false { didSet { if !isCutting { cut = nil }; redraw() } }
+    var cut: StripCut? { didSet { redraw() } }
+    /// 剪掉过一条，撤销到底时可以恢复剪之前的样子
+    var canRestoreCut = false
+
     var recordFullScreen = false
     /// 录制窗口：先进入挑选状态，单击后记下窗口
     var recordPicksWindow = false
@@ -131,7 +137,8 @@ final class CaptureCanvas {
         let chosen = selectedIndices
         var next = annotations
         for i in chosen { change(&next[i]) }
-        guard zip(next, annotations).contains(where: { $0.size != $1.size || $0.color != $1.color || $0.variant != $1.variant || $0.text != $1.text || $0.picture != $1.picture }) else { return }
+        guard zip(next, annotations).contains(where: { $0.size != $1.size || $0.color != $1.color || $0.variant != $1.variant || $0.text != $1.text || $0.picture != $1.picture
+            || $0.textStyle != $1.textStyle || $0.alignment != $1.alignment }) else { return }
         if merges, let continuous, continuous == (revision, index) { annotations = next }
         else { changeAnnotations { $0 = next } }
         continuous = merges ? (revision, index) : nil
@@ -350,6 +357,8 @@ final class CaptureCanvas {
     var hasPendingText: Bool { views.contains { $0.hasPendingText } }
     func commitPendingText() { views.forEach { $0.commitPendingText() } }
     func closeTextCard() -> Bool {
+        if isCutting { views.forEach { $0.endCutting() }; return true }
+        if let view = views.first(where: \.hasStampPicker) { view.closeStampPicker(); return true }
         if let view = views.first(where: \.hasTextCard) { view.closeTextCard(); return true }
         if let view = views.first(where: \.hasBackdropCard) { view.closeBackdropCard(); return true }
         return false

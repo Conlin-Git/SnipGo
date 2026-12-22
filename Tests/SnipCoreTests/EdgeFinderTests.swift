@@ -32,3 +32,19 @@ final class EdgeFinderTests: XCTestCase {
         XCTAssertEqual(finder.content(in: CGRect(x: 30, y: 20, width: 260, height: 80), tolerance: 2), CGRect(x: 40, y: 30, width: 240, height: 60))
     }
 }
+
+extension EdgeFinderTests {
+    func testStrongEdgesAttractTheSelection() throws {
+        let ctx = try XCTUnwrap(CGContext(data: nil, width: 300, height: 200, bitsPerComponent: 8, bytesPerRow: 0, space: CGColorSpace(name: CGColorSpace.sRGB)!, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
+        ctx.setFillColor(CGColor(gray: 1, alpha: 1)); ctx.fill(CGRect(x: 0, y: 0, width: 300, height: 200))
+        ctx.setFillColor(CGColor(gray: 0.7, alpha: 1)); ctx.fill(CGRect(x: 60, y: 200 - 160, width: 150, height: 120))   // 像素 y 40..<160
+        for i in 0..<4 { ctx.setFillColor(CGColor(gray: 0, alpha: 1)); ctx.fill(CGRect(x: 100, y: 200 - 60 - i * 30, width: 1, height: 6)) }   // 零碎的短线，像文字笔画
+        let finder = try XCTUnwrap(EdgeFinder(try XCTUnwrap(ctx.makeImage())))
+        XCTAssertEqual(finder.edge(near: 56, vertical: true, span: 38..<163, reach: 8), 60)
+        XCTAssertEqual(finder.edge(near: 214, vertical: true, span: 38..<163, reach: 8), 210)
+        XCTAssertEqual(finder.edge(near: 45, vertical: false, span: 55..<215, reach: 8), 40)
+        XCTAssertNil(finder.edge(near: 100, vertical: true, span: 38..<163, reach: 8), "文字笔画不算边界")
+        XCTAssertNil(finder.edge(near: 40, vertical: true, span: 38..<163, reach: 8), "太远的不吸")
+        XCTAssertNil(finder.edge(near: 60, vertical: true, span: 50..<60, reach: 8), "太短的选区不判断")
+    }
+}

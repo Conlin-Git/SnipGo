@@ -26,6 +26,8 @@ final class RecordingWriter: NSObject, SCStreamOutput, @unchecked Sendable {
     private let pointer: RecordingPointer?
     private let onError: (Error) -> Void
     private let frameInterval: CMTime
+    /// 只录一个窗口时，四角的透明部分要补上颜色
+    private let fillsCorners: Bool
     private let context = CIContext(options: [.cacheIntermediates: false])
     private let colorSpace: CGColorSpace
     private var firstTime: CMTime?
@@ -34,6 +36,9 @@ final class RecordingWriter: NSObject, SCStreamOutput, @unchecked Sendable {
     private var screenStatus: SCFrameStatus = .started
     private var lastPointer = RecordingPointer.State()
     private var releaseClick: DispatchWorkItem?
+    /// 录制时画的标注，叠在画面上；版本号用来判断最新的有没有写进视频
+    private var overlay: CIImage?
+    private var overlayVersion = 0, drawnVersion = 0
     private var pauseStart: CMTime?
     private var skipped = CMTime.zero
     private var resumeTime: CMTime?
@@ -41,10 +46,11 @@ final class RecordingWriter: NSObject, SCStreamOutput, @unchecked Sendable {
     private var closing = false
 
     init(url: URL, width: Int, height: Int, fps: Int, color: RecordingColor, pointer: RecordingPointer?,
-         systemAudio: Bool, microphone: Bool, onError: @escaping (Error) -> Void) throws {
+         systemAudio: Bool, microphone: Bool, fillsCorners: Bool = false, onError: @escaping (Error) -> Void) throws {
         colorSpace = CGColorSpace(name: color.name)!
         self.pointer = pointer
         self.onError = onError
+        self.fillsCorners = fillsCorners
         frameInterval = CMTime(value: 1, timescale: CMTimeScale(fps))
         writer = try AVAssetWriter(outputURL: url, fileType: .mp4)
         // H.264 的级别上限约为 4K 60 帧，更大或更快时改用 HEVC
@@ -120,6 +126,7 @@ final class RecordingWriter: NSObject, SCStreamOutput, @unchecked Sendable {
                 skipped = skipped + (time - start)
                 pauseStart = nil
                 resumeTime = time
+                flushOverlay()   // 暂停时画的内容，继续后就要看得到
             }
         }
     }
@@ -185,6 +192,7 @@ final class RecordingWriter: NSObject, SCStreamOutput, @unchecked Sendable {
             writer.startSession(atSourceTime: time)
             firstTime = time
         }
+        if fillsCorners { CornerFill.fill(buffer) }
         lastScreen = buffer
         append(buffer, at: time, state: pointer?.state ?? .init())
     }
@@ -201,6 +209,26 @@ final class RecordingWriter: NSObject, SCStreamOutput, @unchecked Sendable {
                 drawClick(point)
             }
         }
+    }
+
+    func setOverlay(_ image: CIImage?) {
+        queue.async { [self] in
+            overlay = image
+            overlayVersion += 1
+            flushOverlay()
+        }
+    }
+
+    /// 桌面静止时没有新画面，要自己补一帧才能看到刚画的内容
+    private func flushOverlay() {
+        guard !closing, pauseStart == nil, failure == nil, overlayVersion != drawnVersion,
+              screenStatus == .started || screenStatus == .complete, let lastScreen, let lastTime else { return }
+        let now = CMClockGetTime(CMClockGetHostTimeClock()) - skipped, wait = (lastTime + frameInterval - now).seconds
+        guard wait <= 0 else {
+            queue.asyncAfter(deadline: .now() + wait) { [weak self] in self?.flushOverlay() }
+            return
+        }
+        append(lastScreen, at: now, state: pointer?.state ?? .init())
     }
 
     private func drawClick(_ point: CGPoint?) {
@@ -220,19 +248,22 @@ final class RecordingWriter: NSObject, SCStreamOutput, @unchecked Sendable {
         }
         let stamp = max(time, lastTime.map { $0 + CMTime(value: 1, timescale: 60_000) } ?? time)
         var result = buffer
-        if let pointer, state.position != nil {
+        if overlay != nil || (pointer != nil && state.position != nil) {
             var output: CVPixelBuffer?
             guard let pool = pixels.pixelBufferPool,
                   CVPixelBufferPoolCreatePixelBuffer(nil, pool, &output) == kCVReturnSuccess,
                   let output else { fail(Self.error("无法分配视频帧。")); return }
-            let image = CIImage(cvPixelBuffer: buffer, options: [.colorSpace: colorSpace])
+            let source = CIImage(cvPixelBuffer: buffer, options: [.colorSpace: colorSpace])
+            var image = overlay.map { $0.composited(over: source).cropped(to: source.extent) } ?? source
+            if let pointer { image = pointer.frame(image, state: state) }
             CVBufferPropagateAttachments(buffer, output)
-            context.render(pointer.frame(image, state: state), to: output, bounds: image.extent, colorSpace: colorSpace)
+            context.render(image, to: output, bounds: source.extent, colorSpace: colorSpace)
             result = output
         }
         guard pixels.append(result, withPresentationTime: stamp) else { fail(); return }
         lastTime = stamp
         lastPointer = state
+        drawnVersion = overlayVersion
     }
 
     private func fail(_ error: Error? = nil) {

@@ -26,6 +26,9 @@ struct PreferencesView: View {
     @AppStorage(SettingsKey.recordCamera) private var recordCamera = false
     @AppStorage(SettingsKey.recordEditableCursor) private var recordEditableCursor = false
     @AppStorage(SettingsKey.allowsAutomation) private var allowsAutomation = false
+    @AppStorage(SettingsKey.imageQuality) private var imageQuality = 0.92
+    @State private var transferMessage: String?
+    @AppStorage(SettingsKey.snapsSelection) private var snapsSelection = true
     @AppStorage(SettingsKey.recordFPS) private var recordFPS = 60
     @AppStorage(SettingsKey.gifFPS) private var gifFPS = 15
     @AppStorage(SettingsKey.recordMicrophoneID) private var microphoneID = ""
@@ -43,6 +46,27 @@ struct PreferencesView: View {
     private func copy(_ text: String) {
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(text, forType: .string)
+    }
+
+    private func exportSettings() {
+        let panel = NSSavePanel()
+        panel.nameFieldStringValue = "SnipGo 设置.\(SettingsTransfer.fileExtension)"
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        do {
+            try SettingsTransfer.export().write(to: url, options: .atomic)
+            transferMessage = "已导出到 \(url.lastPathComponent)"
+        } catch { transferMessage = "导出失败：\(error.localizedDescription)" }
+    }
+
+    private func importSettings() {
+        let panel = NSOpenPanel()
+        panel.message = "选择 SnipGo 导出的设置文件，同名的设置会被覆盖"
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        do {
+            let count = try SettingsTransfer.import(Data(contentsOf: url))
+            NotificationCenter.default.post(name: .shortcutsChanged, object: nil)
+            transferMessage = "已导入 \(count) 项设置"
+        } catch { transferMessage = "导入失败：\(error.localizedDescription)" }
     }
 
     private var previewName: String {
@@ -74,6 +98,7 @@ struct PreferencesView: View {
                     Toggle("「截图识字」识别后直接复制，不打开卡片", isOn: $recognizeCopies)
                     Toggle("选区尺寸显示物理像素", isOn: $pixels)
                     Toggle("禁用双击关闭钉图", isOn: $protectPins)
+                    Toggle("拖选区时贴合界面边缘（按住 ⌘ 临时关闭）", isOn: $snapsSelection)
                     Stepper("最近截图最多保留 \(recentLimit) 张", value: $recentLimit, in: 1...RecentCaptureHistory.maximum)
                     Toggle("退出后保留最近截图", isOn: $keepRecent)
                     Picker("单击窗口截图", selection: $windowStyle) {
@@ -85,14 +110,21 @@ struct PreferencesView: View {
             }
 
             row("普通截图存储格式:") {
-                Picker("", selection: $imageFormat) {
-                    Text("jpg").tag("jpg")
-                    Text("png").tag("png")
-                    Text("heic").tag("heic")
+                VStack(alignment: .leading, spacing: 8) {
+                    Picker("", selection: $imageFormat) {
+                        ForEach(ImageFormat.allCases, id: \.rawValue) { Text($0.rawValue).tag($0.rawValue) }
+                    }
+                    .labelsHidden()
+                    .pickerStyle(.radioGroup)
+                    .horizontalRadioGroupLayout()
+                    HStack {
+                        Text("画质")
+                        Slider(value: $imageQuality, in: 0.3...1).frame(width: 180)
+                        Text("\(Int((imageQuality * 100).rounded()))%").monospacedDigit().foregroundStyle(.secondary)
+                    }
+                    .disabled(ImageFormat(rawValue: imageFormat)?.isLossy != true)
+                    .help("只影响 jpg、heic 和 avif；png 始终无损")
                 }
-                .labelsHidden()
-                .pickerStyle(.radioGroup)
-                .horizontalRadioGroupLayout()
             }
 
             row("录屏:") {
@@ -161,6 +193,17 @@ struct PreferencesView: View {
                         .font(.callout)
                         .foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+
+            row("备份设置:") {
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack(spacing: 10) {
+                        Button("导出设置…") { exportSettings() }
+                        Button("导入设置…") { importSettings() }
+                    }
+                    Text(transferMessage ?? "包含快捷键、截图和录屏选项。不含保存位置、设备选择、贴纸和背景图片，也不含「允许命令行和 AI 客户端截图」。")
+                        .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                 }
             }
 

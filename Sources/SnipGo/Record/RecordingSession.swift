@@ -65,6 +65,14 @@ final class RecordingSession: NSObject, SCStreamDelegate {
     private var boundaries: [RecordingBoundary] = []
     private var keys: KeystrokeOverlay?
     private var camera: CameraOverlay?
+    private var doodle: RecordingDoodle?
+    var isDrawing: Bool { doodle?.isActive == true }
+    /// 开始或结束在画面上画标注
+    func toggleDrawing() {
+        guard startDate != nil, !stopping else { return }
+        guard let doodle else { NSSound.beep(); return }
+        doodle.toggle()
+    }
     private var region: CGRect { windowFrame ?? rect.offsetBy(dx: snapshot.screen.frame.minX, dy: snapshot.screen.frame.minY) }
     /// 只录这个窗口；被挡住、移动都不影响
     private let window: CapturableWindow?
@@ -205,13 +213,23 @@ final class RecordingSession: NSObject, SCStreamDelegate {
         guard screens.contains(where: { ScreenSnapshotter.displayID(of: $0) == display.displayID }) else {
             throw NSError(domain: "SnipGo", code: 4, userInfo: [NSLocalizedDescriptionKey: "录制屏幕已断开，请重新选择屏幕。"])
         }
+        if plan == nil {
+            // 画布也要在开始采集前铺好，才能排除在画面之外
+            let k = AppSettings.recordResolution.outputSize(for: CGSize(width: region.width * snapshot.screen.backingScaleFactor, height: region.height * snapshot.screen.backingScaleFactor)).width / max(region.width, 1)
+            doodle = RecordingDoodle(region: region, scale: k) { [weak self] in self?.recorder?.setOverlay($0) }
+            // 排除不掉的话宁可不提供画标注，也不能让工具条入镜，或连累按键提示录不进去
+            if window == nil, let panels = doodle?.windows, !(await RecordingBoundary.canExclude(panels)) {
+                doodle?.close()
+                doodle = nil
+            }
+        }
         let filter: SCContentFilter
         if let window {
             let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false)
             guard let target = content.windows.first(where: { $0.windowID == window.id }) else { throw RecordingWriter.error("窗口已经关闭。") }
             filter = SCContentFilter(desktopIndependentWindow: target)
         } else {
-            filter = try await RecordingBoundary.captureFilter(for: display, excluding: boundaries + (editsCamera ? [camera?.panel].compactMap { $0 } : []))
+            filter = try await RecordingBoundary.captureFilter(for: display, excluding: boundaries + (editsCamera ? [camera?.panel].compactMap { $0 } : []) + (doodle?.windows ?? []))
         }
         guard !stopping else { complete(saved: false); return }
         let scale = filter.pointPixelScale > 0 ? CGFloat(filter.pointPixelScale) : snapshot.screen.backingScaleFactor
@@ -249,7 +267,7 @@ final class RecordingSession: NSObject, SCStreamDelegate {
 
         let s = SCStream(filter: filter, configuration: cfg, delegate: self)
         let recorder = try RecordingWriter(url: rawURL, width: cfg.width, height: cfg.height, fps: fps, color: color,
-                                           pointer: pointer, systemAudio: cfg.capturesAudio, microphone: useMic) { [weak self] error in
+                                           pointer: pointer, systemAudio: cfg.capturesAudio, microphone: useMic, fillsCorners: window != nil) { [weak self] error in
             Task { @MainActor in self?.requestStop(error: error) }
         }
         self.recorder = recorder
@@ -276,7 +294,7 @@ final class RecordingSession: NSObject, SCStreamDelegate {
                 .otherMouseDown, .otherMouseUp, .leftMouseDragged, .rightMouseDragged, .otherMouseDragged]
             let handle: (NSEvent) -> Void = { [weak recorder, weak self] event in
                 let up = [NSEvent.EventType.leftMouseUp, .rightMouseUp, .otherMouseUp].contains(event.type)
-                guard up || MainActor.assumeIsolated({ self?.isOver(NSEvent.mouseLocation) == true }) else { return }
+                guard up || MainActor.assumeIsolated({ self?.isOver(NSEvent.mouseLocation) == true && self?.isDrawing == false }) else { return }
                 recorder?.click(at: NSEvent.mouseLocation, released: up)
             }
             if let global = NSEvent.addGlobalMonitorForEvents(matching: mask, handler: handle) { monitors.append(global) }
@@ -297,7 +315,7 @@ final class RecordingSession: NSObject, SCStreamDelegate {
     }
 
     private func noteClick(_ point: CGPoint) {
-        guard let clock, region.contains(point), isOver(point) else { return }
+        guard let clock, !isDrawing, region.contains(point), isOver(point) else { return }
         info.clicks.append(RecordedClick(time: clock, point: CGPoint(x: (point.x - region.minX) / region.width, y: (point.y - region.minY) / region.height)))
     }
 
@@ -316,6 +334,7 @@ final class RecordingSession: NSObject, SCStreamDelegate {
                 guard frame != self.windowFrame else { return }
                 self.windowFrame = frame
                 self.recorder?.move(to: frame)
+                self.doodle?.move(to: frame)
             }
         }
         RunLoop.main.add(timer, forMode: .common)
@@ -478,6 +497,8 @@ final class RecordingSession: NSObject, SCStreamDelegate {
 
     private func hideBoundaries() {
         stopTracking()
+        doodle?.close()
+        doodle = nil
         keys?.close()
         keys = nil
         camera?.close()
