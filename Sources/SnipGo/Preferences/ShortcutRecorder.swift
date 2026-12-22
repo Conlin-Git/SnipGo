@@ -59,6 +59,21 @@ final class ShortcutRecorderControl: NSView {
         NotificationCenter.default.post(name: .shortcutRecordingBegan, object: nil)
     }
 
+    /// 关闭窗口或切到其他应用时不会触发 resignFirstResponder，需要单独结束录制，否则全局快捷键一直停用
+    override func viewWillMove(toWindow newWindow: NSWindow?) {
+        super.viewWillMove(toWindow: newWindow)
+        let center = NotificationCenter.default
+        for name in [NSWindow.didResignKeyNotification, NSWindow.willCloseNotification] {
+            if let window { center.removeObserver(self, name: name, object: window) }
+            if let newWindow { center.addObserver(self, selector: #selector(windowLeft), name: name, object: newWindow) }
+        }
+        if newWindow == nil { windowLeft() }
+    }
+
+    @objc private func windowLeft() {
+        if recording { endRecording() }
+    }
+
     override func resignFirstResponder() -> Bool {
         if recording {
             recording = false

@@ -47,7 +47,7 @@
 ### 4.1 OCR（`TextRecognizer`）
 1. `VNImageRequestHandler(cgImage:)` + `VNRecognizeTextRequest`，在后台队列执行，完成后回到主线程。
 2. 参数：`recognitionLevel = .accurate`、`usesLanguageCorrection = true`、`automaticallyDetectsLanguage = true`、`recognitionLanguages = ["zh-Hans", "zh-Hant", "en-US", "ja-JP", "ko-KR"]`。
-3. 小字处理：选区像素高度小于 64 时，先把图放大 2 倍再识别，提高准确率。
+3. 小字处理：选区像素高度小于 64 时，先把图放大 2 倍再识别，提高准确率。高度超过 3000 像素时（长截图、多屏选区）分段识别，每段 2200 像素、重叠 200 像素。Vision 会缩小过高的图片，不分段会漏行，超过一万多像素时整张都识别不出来。
 4. 文本排版（放进 `SnipCore/TextLayout.swift`，纯算法可单测）：
    - 每个结果有一个归一化包围框；先按行聚类（框的纵向重叠超过 50% 视为同一行），行内按 x 排序。
    - 同一行内两个片段的间距明显大于字宽时插入空格；中文片段之间不加空格。
@@ -56,9 +56,10 @@
 
 ### 4.2 翻译（`TranslatePanel`，SwiftUI）
 1. 视图持有 `@State var config: TranslationSession.Configuration?`，挂 `.translationTask(config) { session in ... }`。
-2. 需要翻译时设置 `config = .init(source: nil, target: 目标语言)`（`source` 为 nil 表示自动检测）；切换目标语言或原文被编辑后，调用 `config?.invalidate()` 重新翻译。
-   - 实现时确认：中英混排文本 NaturalLanguage 会判成英文，若把它当源语言传入，中文段落会翻错，因此源语言始终交给框架检测；NaturalLanguage 的结果只用于默认目标语言和「原文已经是目标语言」提示。
-3. 按段落拆分后用 `session.translations(from:)` 批量翻译，保留原来的分段。
+2. 需要翻译时更新 `config` 的源语言和目标语言并调用 `invalidate()`，由 `.translationTask` 提供会话；切换目标语言或原文被编辑后重新执行。
+   - 系统要求同一批文字是同一种语言。`SnipCore/TextLanguage` 逐段判断语言，按语言分组、逐组申请会话；已经是目标语言的段落保留原文。
+   - 单个英文词交给 NaturalLanguage 常被判成其他语种（如 Cancel 判成加泰罗尼亚语），因此短的纯英文字母直接按英文处理，只有较长的文字才用识别器区分语种。
+3. `SnipCore/TranslationUnits` 根据识别坐标拆分：一句话折成的多行合并，标题、菜单项、按钮、列表项各自独立。用 `session.translations(from:)` 批量翻译后，按原来的换行和空行拼回。
 4. 发起翻译前用 `LanguageAvailability().status(from:to:)` 检查：
    - `.installed`：直接翻译；
    - `.supported`：系统会弹出语言包下载提示，下载完成后自动继续；

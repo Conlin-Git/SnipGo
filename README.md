@@ -166,7 +166,7 @@ SnipGo/
 - **截屏**：用 ScreenCaptureKit 的 `SCScreenshotManager` 冻结每块屏幕，用 `CGWindowListCopyWindowInfo` 按前后顺序识别窗口。
 - **跨屏选区**：每块屏幕一个遮罩窗口，所有屏幕共享一个 `CaptureCanvas`，选区和标注统一使用全局坐标；跨屏导出时逐屏绘制冻结图，按最高像素密度合成一张图。
 - **取色**：按物理像素从冻结图取样并转换为 sRGB。
-- **识字与翻译**：Vision `VNRecognizeTextRequest` 识字，`SnipCore/TextLayout` 负责分栏、分行、分段（避免拆散表格）；翻译用系统 Translation 框架（SwiftUI `.translationTask`），原文语言交给框架自动检测，避免中英混排时翻错。
+- **识字与翻译**：Vision `VNRecognizeTextRequest` 识字，`SnipCore/TextLayout` 负责分栏、分行、分段（避免拆散表格）；翻译用系统 Translation 框架（SwiftUI `.translationTask`），按版面把标题、菜单项和段落拆开，再按原文语言分组翻译，避免拼成一句或中英混排时翻错。
 - **长图拼接**：每行提取 32 个列块的亮度特征，在中间区域枚举位移，选出不匹配行最少的那个；自动识别并保留吸顶和吸底区域；新增的条带单独拷贝保存，避免内存随帧数膨胀。
 - **录屏**：屏幕和鼠标效果按所选输出尺寸合成一次，再用 `AVAssetWriter` 编码为 MP4。保留采集帧时间戳，最高 60 fps，编码器根据画面复杂度分配码率。
 - **全局快捷键**：Carbon `RegisterEventHotKey`，不需要辅助功能权限。

@@ -75,6 +75,16 @@ final class RecordingSession: NSObject, SCStreamDelegate {
         current?.stop()
     }
 
+    /// 退出应用前停止录制并等视频写完。没有收尾的 mp4 无法播放，直接退出会丢掉整段录屏。
+    static func finishBeforeExit(timeout: TimeInterval = 120) {
+        guard current != nil else { return }
+        stopCurrent()
+        let deadline = Date().addingTimeInterval(timeout)
+        while current != nil, Date() < deadline {
+            RunLoop.main.run(mode: .default, before: Date().addingTimeInterval(0.05))
+        }
+    }
+
     private init(snapshot: ScreenSnapshot, rect: CGRect) {
         self.snapshot = snapshot
         self.rect = rect

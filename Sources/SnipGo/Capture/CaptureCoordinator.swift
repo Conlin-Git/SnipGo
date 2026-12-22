@@ -77,6 +77,9 @@ final class CaptureCoordinator: SelectionViewDelegate {
         }
     }
 
+    /// 关闭识别 / 翻译结果卡片；没有卡片时返回 false
+    func closeTextCard() -> Bool { canvas?.closeTextCard() ?? false }
+
     func cancel() {
         guard !isOutputInProgress else { return }
         scrollSession?.cancel()

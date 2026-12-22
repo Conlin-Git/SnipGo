@@ -116,6 +116,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let capture = CaptureCoordinator.shared
         if capture.isActive {
             if !capture.isPreparingSelection, NSApp.keyWindow?.firstResponder is NSTextView { return false }
+            if capture.closeTextCard() { return true }   // 先关闭结果卡片，再按一次才退出截图
             capture.cancel()
         } else if let recording = RecordingSession.current, !recording.isSaving {
             recording.stop()
@@ -160,7 +161,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         return .terminateNow
     }
 
-    func applicationWillTerminate(_ notification: Notification) { RecentCaptures.shared.clear() }
+    func applicationWillTerminate(_ notification: Notification) {
+        RecordingSession.finishBeforeExit()
+        RecentCaptures.shared.clear()
+    }
 
     @objc private func restorePins() { PinManager.restoreMouse() }
 

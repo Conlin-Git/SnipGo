@@ -888,6 +888,8 @@ final class SelectionView: NSView {
         updateOwnBars()
     }
 
+    var hasTextCard: Bool { textCard != nil }
+
     func closeTextCard() {
         guard let card = textCard else { return }
         let hadFocus = card.containsFirstResponder

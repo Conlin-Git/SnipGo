@@ -25,16 +25,26 @@ public struct TextFragment: Equatable, Sendable {
 public enum TextLayout {
 
     /// 行内用空格分隔、行之间换行、段落之间空一行；多栏时逐栏输出
-    public static func compose(_ fragments: [TextFragment]) -> String {
-        let items = fragments.filter { !$0.text.trimmingCharacters(in: .whitespaces).isEmpty && $0.width > 0 && $0.height > 0 }
-        guard !items.isEmpty else { return "" }
-        return splitColumns(items)
-            .map { composeColumn($0) }
-            .filter { !$0.isEmpty }
-            .joined(separator: "\n\n")
+    public static func compose(_ fragments: [TextFragment]) -> String { text(of: composedRows(fragments)) }
+
+    struct Row {
+        let fragments: [TextFragment]
+        let text: String
+        let column: Int
+        let blankBefore: Bool
     }
 
-    /// 把一个段落内的多行合并成一行（用于翻译）：中日韩文字之间直接相连，其他用空格；行尾连字符去掉
+    static func composedRows(_ fragments: [TextFragment]) -> [Row] {
+        let items = fragments.filter { !$0.text.trimmingCharacters(in: .whitespaces).isEmpty && $0.width > 0 && $0.height > 0 }
+        guard !items.isEmpty else { return [] }
+        return splitColumns(items).enumerated().flatMap { composeColumn($1, index: $0) }
+    }
+
+    static func text(of rows: [Row]) -> String {
+        rows.enumerated().map { ($0 == 0 ? "" : $1.blankBefore ? "\n\n" : "\n") + $1.text }.joined()
+    }
+
+    /// 把一个段落内的多行合并成一行（用于翻译）：中文、日文直接相连，韩文和其他文字用空格；行尾连字符去掉
     public static func reflow(_ paragraph: String) -> String {
         let lines = paragraph.split(whereSeparator: \.isNewline)
             .map { $0.trimmingCharacters(in: .whitespaces) }
@@ -45,7 +55,7 @@ public enum TextLayout {
             if last == "-", result.count >= 2, result[result.index(before: result.index(before: result.endIndex))].isLetter, first.isLowercase {
                 result.removeLast()          // 英文断词：exam- ple → example
                 result += line
-            } else if isCJK(last) || isCJK(first) {
+            } else if !isHangul(last) && !isHangul(first) && (isCJK(last) || isCJK(first)) {
                 result += line
             } else {
                 result += " " + line
@@ -138,23 +148,18 @@ public enum TextLayout {
 
     // MARK: - 行与段落
 
-    static func composeColumn(_ items: [TextFragment]) -> String {
+    static func composeColumn(_ items: [TextFragment], index: Int) -> [Row] {
         let lines = groupLines(items)
-        guard !lines.isEmpty else { return "" }
-        let texts = lines.map(joinLine)
         let boxes = lines.map { line in (minY: line.map(\.minY).min()!, maxY: line.map(\.maxY).max()!) }
         let lineHeight = median(boxes.map { $0.maxY - $0.minY })
         let gaps = zip(boxes, boxes.dropFirst()).map { $1.minY - $0.maxY }
         // 段落间距：明显大于普通行距（普通行距取中位数）
         let normalGap = gaps.isEmpty ? 0 : max(median(gaps), 0)
         let threshold = max(lineHeight * 0.8, normalGap + lineHeight * 0.5)
-
-        var out = texts[0]
-        for i in 1..<texts.count {
-            out += gaps[i - 1] > threshold ? "\n\n" : "\n"
-            out += texts[i]
+        return lines.indices.map { i in
+            Row(fragments: lines[i], text: joinLine(lines[i]), column: index,
+                blankBefore: i == 0 || gaps[i - 1] > threshold)
         }
-        return out
     }
 
     /// 纵向重叠超过较矮者高度一半的片段视为同一行；行内按 x 排序，行按 y 排序
@@ -183,7 +188,7 @@ public enum TextLayout {
             guard let last = out.last, let first = text.first else { out += text; continue }
             let charWidth = prev.width / Double(max(prev.text.count, 1))
             let gap = cur.minX - prev.maxX
-            if isCJK(last) && isCJK(first) && gap < charWidth * 1.5 {
+            if isCJK(last) && isCJK(first) && !isHangul(last) && !isHangul(first) && gap < charWidth * 1.5 {
                 out += text                 // 同一句中文被拆开，直接相连
             } else {
                 out += " " + text
@@ -206,6 +211,12 @@ public enum TextLayout {
         default:
             return false
         }
+    }
+
+    /// 韩文按词分写，拼接时要保留空格
+    static func isHangul(_ c: Character) -> Bool {
+        guard let v = c.unicodeScalars.first?.value else { return false }
+        return (0xAC00...0xD7AF).contains(v)
     }
 
     static func median(_ values: [Double]) -> Double {

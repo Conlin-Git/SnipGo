@@ -1,5 +1,4 @@
 import AppKit
-import NaturalLanguage
 import SnipCore
 import SwiftUI
 import Translation
@@ -16,11 +15,6 @@ enum TranslateLanguages {
         guard code == "zh" else { return code }
         let hant = l.script?.identifier == "Hant" || ["TW", "HK", "MO"].contains(l.region?.identifier ?? "")
         return hant ? "zh-Hant" : "zh-Hans"
-    }
-
-    static func normalizedID(_ nl: NLLanguage?) -> String? {
-        guard let nl, nl != .undetermined else { return nil }
-        return normalizedID(Locale.Language(identifier: nl.rawValue))
     }
 
     static func displayName(_ id: String) -> String {
@@ -58,6 +52,8 @@ final class TextPanelModel: ObservableObject {
     @Published var translatedText = ""
     @Published private(set) var isTranslating = false
     @Published private(set) var translateError: String?
+    /// 部分段落没有翻译（保留原文）时的说明
+    @Published private(set) var translateNotice: String?
     @Published private(set) var target: String
     @Published private(set) var targetOptions: [String] = TranslateLanguages.common
     @Published var config: TranslationSession.Configuration?
@@ -80,6 +76,21 @@ final class TextPanelModel: ObservableObject {
     }
 
     private var userPickedTarget = false
+    private var recognized = RecognizedText.empty
+    /// 每次发起翻译加一，晚到的旧结果据此丢弃
+    private var translationRun = 0
+    private var job: TranslationJob?
+
+    /// 系统要求同一批文字是同一种语言，所以按原文语言分组，逐组翻译后再按原来的顺序拼回去
+    private struct TranslationJob {
+        let run: Int
+        let target: String
+        var units: [RecognizedText.Unit]
+        var groups: [(source: String, indices: [Int])]
+        var translated = false
+        var skipped: [String]
+        var lastError: Error?
+    }
     private var hintTask: Task<Void, Never>?
 
     init(image: CGImage, translate: Bool) {
@@ -95,10 +106,9 @@ final class TextPanelModel: ObservableObject {
     private func recognize(_ image: CGImage) async {
         do {
             let fragments = try await TextRecognizer.recognize(image)
-            let text = TextLayout.compose(fragments)
+            recognized = TextLayout.analyze(fragments)
             table = TextLayout.tableRows(fragments)
-            sourceText = text
-            sourceLanguage = TranslateLanguages.normalizedID(TextRecognizer.dominantLanguage(of: text))
+            sourceText = recognized.text
         } catch {
             recognizeError = "识别失败：\(error.localizedDescription)"
         }
@@ -119,51 +129,105 @@ final class TextPanelModel: ObservableObject {
     // MARK: 翻译
 
     func startTranslation() {
+        mode = .translate   // 识别还没结束时先切过去，识别完成后会自动开始翻译
         guard !isRecognizing, hasText else { return }
-        mode = .translate
-        // 原文可能被编辑过，重新判断语言
-        let source = TranslateLanguages.normalizedID(TextRecognizer.dominantLanguage(of: sourceText))
+        translationRun += 1
+        let run = translationRun
+        job = nil
+        translateError = nil
+        translateNotice = nil
+        // 原文可能被编辑过，重新拆分并判断语言
+        let units = recognized.units(for: sourceText)
+        let context = TextLanguage.Context(sourceText)
+        let languages = units.map { TextLanguage.identify($0.text, in: context) }
+        let source = TextLanguage.dominant(zip(languages, units).map { ($0, $1.text) })
         sourceLanguage = source
         if !userPickedTarget { target = TranslateLanguages.defaultTarget(forSource: source) }
-        translateError = nil
-        if source == target {
+        let target = target
+
+        var groups: [(source: String, indices: [Int])] = []
+        for (i, language) in languages.enumerated() {
+            guard let language, language != target else { continue }   // 已是目标语言的段落保留原文
+            if let g = groups.firstIndex(where: { $0.source == language }) { groups[g].indices.append(i) }
+            else { groups.append((language, [i])) }
+        }
+        guard !groups.isEmpty else {
+            isTranslating = false
             translatedText = ""
-            translateError = "原文已经是\(TranslateLanguages.displayName(target))，请换一种目标语言"
+            translateError = source == nil ? "没有需要翻译的文字"
+                : "原文已经是\(TranslateLanguages.displayName(target))，请换一种目标语言"
             return
         }
         isTranslating = true
-        let src = source.map { Locale.Language(identifier: $0) }
-        let dst = Locale.Language(identifier: target)
         Task {
-            if let src, await LanguageAvailability().status(from: src, to: dst) == .unsupported {
+            var available: [(source: String, indices: [Int])] = [], skipped: [String] = []
+            for group in groups {
+                let status = await LanguageAvailability().status(from: Locale.Language(identifier: group.source),
+                                                                 to: Locale.Language(identifier: target))
+                if status == .unsupported { skipped.append(group.source) } else { available.append(group) }
+            }
+            guard run == translationRun else { return }
+            guard !available.isEmpty else {
                 isTranslating = false
-                translateError = "系统不支持 \(TranslateLanguages.displayName(source!)) → \(TranslateLanguages.displayName(target)) 的翻译"
+                translatedText = ""
+                translateError = "系统不支持 \(Self.names(skipped)) → \(TranslateLanguages.displayName(target)) 的翻译"
                 return
             }
-            // 源语言交给翻译框架自动检测：中英混排时整段判断出的语言不可靠，写死会把另一种语言的段落翻错
-            if config == nil {
-                config = TranslationSession.Configuration(source: nil, target: dst)
-            } else {
-                config?.target = dst
-                config?.invalidate()
-            }
+            job = TranslationJob(run: run, target: target, units: units, groups: available, skipped: skipped)
+            requestSession()
         }
     }
 
+    /// 为下一组文字申请翻译会话；macOS 15 只能通过更新 .translationTask 的配置取得
+    private func requestSession() {
+        guard let job, let group = job.groups.first else { return }
+        var next = config ?? TranslationSession.Configuration()
+        next.source = Locale.Language(identifier: group.source)
+        next.target = Locale.Language(identifier: job.target)
+        next.invalidate()
+        config = next
+    }
+
     func translate(using session: TranslationSession) async {
-        let text = sourceText
-        let paragraphs = TextLayout.paragraphs(text).map(TextLayout.reflow).filter { !$0.isEmpty }
-        guard !paragraphs.isEmpty else { isTranslating = false; return }
-        let requests = paragraphs.enumerated().map { TranslationSession.Request(sourceText: $1, clientIdentifier: String($0)) }
+        guard let current = job, let group = current.groups.first else { return }
+        // 会话的语言和当前这一组对不上，说明是上一次请求留下的
+        if let source = session.sourceLanguage.flatMap(TranslateLanguages.normalizedID), source != group.source { return }
+        if let target = session.targetLanguage.flatMap(TranslateLanguages.normalizedID), target != current.target { return }
+        let requests = group.indices.map {
+            TranslationSession.Request(sourceText: current.units[$0].text, clientIdentifier: String($0))
+        }
         do {
             let responses = try await session.translations(from: requests)
-            let ordered = responses.sorted { Int($0.clientIdentifier ?? "") ?? 0 < Int($1.clientIdentifier ?? "") ?? 0 }
-            translatedText = ordered.map(\.targetText).joined(separator: "\n\n")
+            guard current.run == translationRun else { return }
+            for response in responses {
+                guard let i = response.clientIdentifier.flatMap({ Int($0) }) else { continue }
+                job?.units[i].text = response.targetText
+            }
+            job?.translated = true
         } catch {
-            translatedText = ""
-            translateError = "翻译失败：\(error.localizedDescription)"
+            guard current.run == translationRun else { return }
+            job?.skipped.append(group.source)
+            job?.lastError = error
         }
+        job?.groups.removeFirst()
+        if job?.groups.isEmpty == false { requestSession() } else { finishTranslation() }
+    }
+
+    private func finishTranslation() {
+        guard let job else { return }
+        self.job = nil
         isTranslating = false
+        guard job.translated else {
+            translatedText = ""
+            translateError = "翻译失败：\(job.lastError?.localizedDescription ?? "没有返回译文")"
+            return
+        }
+        translatedText = job.units.map { $0.lead + $0.text }.joined()
+        if !job.skipped.isEmpty { translateNotice = "\(Self.names(job.skipped))未翻译，已保留原文" }
+    }
+
+    private static func names(_ ids: [String]) -> String {
+        ids.map(TranslateLanguages.displayName).joined(separator: "、")
     }
 
     /// 切回识别结果（复用已识别的文字，不重新识别）
@@ -384,7 +448,7 @@ struct TextCardView: View {
             } else if model.mode == .recognize && !model.table.isEmpty {
                 Button(model.viewingTable ? "返回文字" : "表格预览") { model.toggleTable() }
             } else {
-                Text(model.mode == .recognize ? "系统离线识别" : "系统离线翻译").font(.system(size: 12)).foregroundStyle(.tertiary)
+                Text(model.mode == .recognize ? "系统离线识别" : model.translateNotice ?? "系统离线翻译").font(.system(size: 12)).foregroundStyle(.tertiary)
             }
             Spacer()
             Button { model.copyPrimary() } label: {

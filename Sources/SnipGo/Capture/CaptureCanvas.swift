@@ -170,6 +170,11 @@ final class CaptureCanvas {
 
     var hasPendingText: Bool { views.contains { $0.hasPendingText } }
     func commitPendingText() { views.forEach { $0.commitPendingText() } }
+    func closeTextCard() -> Bool {
+        guard let view = views.first(where: \.hasTextCard) else { return false }
+        view.closeTextCard()
+        return true
+    }
 
     func flash(_ text: String) {
         message = text
