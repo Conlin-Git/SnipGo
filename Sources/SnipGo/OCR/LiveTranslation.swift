@@ -1,0 +1,317 @@
+import AppKit
+import ScreenCaptureKit
+import SnipCore
+import SwiftUI
+import Translation
+
+/// 用系统翻译框架翻译一组同语言的文字。macOS 15 只能从 SwiftUI 的 translationTask 里拿到会话，所以要挂在界面上。
+@MainActor
+final class UnitTranslator: ObservableObject {
+    @Published var config: TranslationSession.Configuration?
+    private var pending: (source: String, target: String, texts: [String], done: CheckedContinuation<[String], Error>)?
+
+    func translate(_ texts: [String], from source: String, to target: String) async throws -> [String] {
+        pending?.done.resume(throwing: CancellationError())
+        pending = nil
+        return try await withCheckedThrowingContinuation { done in
+            pending = (source, target, texts, done)
+            var next = config ?? TranslationSession.Configuration()
+            next.source = Locale.Language(identifier: source)
+            next.target = Locale.Language(identifier: target)
+            next.invalidate()
+            config = next
+        }
+    }
+
+    func run(_ session: TranslationSession) async {
+        guard let job = pending else { return }
+        // 语言对不上，说明是上一次请求留下的会话
+        if let source = session.sourceLanguage.flatMap(TranslateLanguages.normalizedID), source != job.source { return }
+        if let target = session.targetLanguage.flatMap(TranslateLanguages.normalizedID), target != job.target { return }
+        pending = nil
+        do {
+            let replies = try await session.translations(from: job.texts.enumerated().map { TranslationSession.Request(sourceText: $1, clientIdentifier: String($0)) })
+            var result = job.texts
+            for reply in replies { if let i = reply.clientIdentifier.flatMap({ Int($0) }), result.indices.contains(i) { result[i] = reply.targetText } }
+            job.done.resume(returning: result)
+        } catch { job.done.resume(throwing: error) }
+    }
+
+    func cancel() {
+        pending?.done.resume(throwing: CancellationError())
+        pending = nil
+    }
+}
+
+/// 反复识别并翻译同一块屏幕区域。画面没变时不识别，文字没变时不翻译。
+@MainActor
+final class LiveTranslationModel: ObservableObject {
+    @Published private(set) var text = ""
+    /// 盖在原位的译文图层
+    @Published private(set) var layer: CGImage?
+    @Published private(set) var problem: String?
+    @Published private(set) var target: String
+    @Published var paused = false
+    @Published var covers = AppSettings.defaults.bool(forKey: "liveTranslateCovers") {
+        didSet { AppSettings.defaults.set(covers, forKey: "liveTranslateCovers"); redo() }
+    }
+    static let intervals = [0.5, 1, 2, 5]
+    @Published var interval: Double = { let v = AppSettings.defaults.double(forKey: "liveTranslateInterval"); return intervals.contains(v) ? v : 1 }() {
+        didSet { AppSettings.defaults.set(interval, forKey: "liveTranslateInterval") }
+    }
+
+    private let capture: () async throws -> CGImage
+    private let translate: ([String], String, String) async throws -> [String]
+    private var userTarget: String?
+    private var signature: [UInt8] = []
+    private var source = ""
+    private var empties = 0
+    private var cache: [String: String] = [:]
+    private(set) var recognitions = 0
+    private var loop: Task<Void, Never>?
+
+    init(capture: @escaping () async throws -> CGImage, translate: @escaping ([String], String, String) async throws -> [String]) {
+        self.capture = capture
+        self.translate = translate
+        target = TranslateLanguages.defaultTarget(forSource: nil)
+    }
+
+    func start() {
+        guard loop == nil else { return }
+        loop = Task { [weak self] in
+            while !Task.isCancelled {
+                guard let self else { return }
+                if !self.paused { await self.tick() }
+                try? await Task.sleep(for: .seconds(self.interval))
+            }
+        }
+    }
+
+    func stop() {
+        loop?.cancel()
+        loop = nil
+    }
+
+    func setTarget(_ id: String) {
+        userTarget = id
+        target = id
+        AppSettings.defaults.set(id, forKey: SettingsKey.translateTarget)
+        redo()
+    }
+
+    /// 换语言或换显示方式后，下一次重新处理
+    private func redo() {
+        signature = []
+        source = ""
+    }
+
+    func tick() async {
+        do {
+            let image = try await capture(), now = Self.signature(image)
+            guard Self.changed(signature, now) else { return }
+            let fragments = try await TextRecognizer.recognize(image), recognized = TextLayout.analyze(fragments)
+            signature = now
+            recognitions += 1
+            guard !recognized.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                // 字幕切换时会有一瞬间没有文字，连续两次都没有才清空
+                empties += 1
+                if empties > 1 { text = ""; layer = nil; source = "" } else { signature = [] }
+                return
+            }
+            empties = 0
+            let same = Self.isSame(source, recognized.text)
+            if same, !covers { return }
+            var units = recognized.units(for: recognized.text)
+            let context = TextLanguage.Context(recognized.text), languages = units.map { TextLanguage.identify($0.text, in: context) }
+            let main = TextLanguage.dominant(zip(languages, units).map { ($0, $1.text) })
+            if userTarget == nil { target = TranslateLanguages.defaultTarget(forSource: main) }
+            let target = target
+            var done = Set<Int>()
+            for language in Set(languages.compactMap { $0 }).sorted() where language != target {
+                let indices = languages.indices.filter { languages[$0] == language }
+                let missing = indices.filter { cache[Self.key(language, target, units[$0].text)] == nil }
+                if !missing.isEmpty {
+                    let replies = try await translate(missing.map { units[$0].text }, language, target)
+                    if cache.count > 800 { cache.removeAll() }
+                    for (i, reply) in zip(missing, replies) { cache[Self.key(language, target, units[i].text)] = reply }
+                }
+                for i in indices { if let reply = cache[Self.key(language, target, units[i].text)] { units[i].text = reply; done.insert(i) } }
+            }
+            guard !Task.isCancelled else { return }
+            source = recognized.text
+            problem = nil
+            text = units.map { $0.lead + $0.text }.joined().trimmingCharacters(in: .whitespacesAndNewlines)
+            if covers {
+                let shown = done.sorted().map { units[$0] }.filter { !$0.lines.isEmpty }
+                layer = shown.isEmpty ? nil : await Task.detached(priority: .userInitiated) { TranslationOverlay.render(shown, on: image) }.value
+            } else { layer = nil }
+        } catch is CancellationError {
+        } catch { problem = error.localizedDescription; signature = [] }
+    }
+
+    private static func key(_ a: String, _ b: String, _ text: String) -> String { "\(a)>\(b)|\(text)" }
+
+    /// 缩到很小的灰度图，用来判断画面有没有变
+    static func signature(_ image: CGImage) -> [UInt8] {
+        let w = 96, h = max(8, min(96, image.height * 96 / max(image.width, 1)))
+        var data = [UInt8](repeating: 0, count: w * h)
+        data.withUnsafeMutableBytes { raw in
+            guard let ctx = CGContext(data: raw.baseAddress, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w, space: CGColorSpaceCreateDeviceGray(), bitmapInfo: CGImageAlphaInfo.none.rawValue) else { return }
+            ctx.interpolationQuality = .medium
+            ctx.draw(image, in: CGRect(x: 0, y: 0, width: w, height: h))
+        }
+        return data
+    }
+
+    static func changed(_ a: [UInt8], _ b: [UInt8]) -> Bool { a.count != b.count || zip(a, b).contains { abs(Int($0) - Int($1)) > 6 } }
+
+    /// 视频画面上的字幕每次识别会差一两个字符，差得很少就当没变
+    static func isSame(_ a: String, _ b: String) -> Bool {
+        func clean(_ s: String) -> [Character] { s.lowercased().filter { $0.isLetter || $0.isNumber } }
+        let x = clean(a), y = clean(b)
+        guard !x.isEmpty, abs(x.count - y.count) <= max(1, x.count / 20) else { return false }
+        if x == y { return true }
+        guard x.count >= 20, x.count < 1500 else { return false }
+        return y.difference(from: x).count <= x.count / 12
+    }
+}
+
+/// 屏幕翻译的浮窗：选区外的虚线框、译文条，以及盖在原位的译文
+@MainActor
+final class LiveTranslation {
+    private(set) static var current: LiveTranslation?
+    let model: LiveTranslationModel
+    private let translator = UnitTranslator()
+    private let region: CGRect
+    private let frame: FloatingPanel
+    private let bar: FloatingPanel
+    private let cover = CALayer()
+
+    static func open(region: CGRect, on screen: NSScreen) {
+        current?.close()
+        current = LiveTranslation(region: region, screen: screen) { try await grab(region, on: screen) }
+    }
+
+    init(region: CGRect, screen: NSScreen, capture: @escaping () async throws -> CGImage) {
+        self.region = region
+        let translator = translator
+        model = LiveTranslationModel(capture: capture) { try await translator.translate($0, from: $1, to: $2) }
+        frame = FloatingPanel(rect: region.insetBy(dx: -3, dy: -3), level: .statusBar)
+        let width = min(max(region.width, 380), screen.visibleFrame.width - 24)
+        bar = FloatingPanel(rect: CGRect(x: region.midX - width / 2, y: region.minY - 90, width: width, height: 80), level: .statusBar)
+        let outline = NSView(frame: CGRect(origin: .zero, size: frame.frame.size)), border = CAShapeLayer()
+        outline.wantsLayer = true
+        cover.frame = outline.bounds.insetBy(dx: 3, dy: 3)
+        cover.contentsGravity = .resize
+        outline.layer?.addSublayer(cover)
+        border.path = CGPath(rect: outline.bounds.insetBy(dx: 1, dy: 1), transform: nil)
+        border.fillColor = nil
+        border.strokeColor = NSColor.controlAccentColor.cgColor
+        border.lineWidth = 1.5
+        border.lineDashPattern = [6, 4]
+        outline.layer?.addSublayer(border)
+        frame.contentView = outline
+        frame.hasShadow = false
+        frame.ignoresMouseEvents = true
+        let visible = screen.visibleFrame
+        let host = NSHostingView(rootView: LiveTranslationBar(model: model, translator: translator, width: width) { [weak self] size in self?.place(size, in: visible) } onLayer: { [weak self] in self?.show($0) }
+            onClose: { [weak self] in self?.close() })
+        host.sizingOptions = []
+        bar.contentView = host
+        bar.isMovableByWindowBackground = true
+        frame.orderFrontRegardless()
+        bar.orderFrontRegardless()
+        model.start()
+    }
+
+    private var placed = false
+
+    /// 译文条紧贴选区下方，放不下时放到上方；用户拖走后只随文字增减高度
+    private func place(_ height: CGFloat, in visible: CGRect) {
+        let h = min(max(height, 44), visible.height * 0.45)
+        var r = bar.frame
+        if !placed {
+            placed = true
+            r.origin.x = min(max(region.midX - r.width / 2, visible.minX + 12), visible.maxX - r.width - 12)
+            r.origin.y = region.minY - 10 - h >= visible.minY + 6 ? region.minY - 10 - h : min(region.maxY + 10, visible.maxY - h - 6)
+        } else if r.maxY <= region.minY || r.minY < region.maxY { r.origin.y = r.maxY - h }   // 在下方时向下长，在上方时向上长
+        r.size.height = h
+        bar.setFrame(r, display: true)
+    }
+
+    private func show(_ image: CGImage?) {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        cover.contents = image
+        CATransaction.commit()
+    }
+
+    func close() {
+        model.stop()
+        translator.cancel()
+        frame.close()
+        bar.close()
+        if Self.current === self { Self.current = nil }
+    }
+
+    var windows: [NSWindow] { [frame, bar] }
+
+    /// 截取区域，自己的窗口不算在内，否则会把译文又翻译一遍
+    static func grab(_ region: CGRect, on screen: NSScreen) async throws -> CGImage {
+        let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+        guard let display = content.displays.first(where: { $0.displayID == ScreenSnapshotter.displayID(of: screen) }) else { throw CaptionMaker.Failure("这块屏幕已经断开。") }
+        let filter = try await ScreenSnapshotter.filterExcludingSelf(display: display), config = SCStreamConfiguration(), scale = screen.backingScaleFactor
+        config.sourceRect = ScreenSnapshotter.sourceRect(forLocal: region.offsetBy(dx: -screen.frame.minX, dy: -screen.frame.minY), screenHeight: screen.frame.height)
+        config.width = max(2, Int(region.width * scale))
+        config.height = max(2, Int(region.height * scale))
+        config.showsCursor = false
+        return try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config)
+    }
+}
+
+private struct LiveTranslationBar: View {
+    @ObservedObject var model: LiveTranslationModel
+    @ObservedObject var translator: UnitTranslator
+    let width: CGFloat
+    let onSize: (CGFloat) -> Void
+    let onLayer: (CGImage?) -> Void
+    let onClose: () -> Void
+
+    var body: some View {
+        ScrollView {
+            HStack(alignment: .top, spacing: 10) {
+                Text(content).font(.system(size: 17, weight: .medium)).foregroundStyle(model.text.isEmpty || model.problem != nil ? .secondary : .primary)
+                    .textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading).fixedSize(horizontal: false, vertical: true)
+                Button { model.paused.toggle() } label: { Image(systemName: model.paused ? "play.fill" : "pause.fill") }.help(model.paused ? "继续翻译" : "暂停翻译")
+                Menu {
+                    Picker("译文位置", selection: $model.covers) {
+                        Text("只显示在这里").tag(false)
+                        Text("同时盖在原位").tag(true)
+                    }
+                    Picker("翻译为", selection: Binding { model.target } set: { model.setTarget($0) }) {
+                        ForEach(TranslateLanguages.common, id: \.self) { Text(TranslateLanguages.displayName($0)).tag($0) }
+                    }
+                    Picker("刷新间隔", selection: $model.interval) { ForEach(LiveTranslationModel.intervals, id: \.self) { Text("\($0.formatted()) 秒").tag($0) } }
+                    Button("拷贝译文") {
+                        NSPasteboard.general.clearContents()
+                        NSPasteboard.general.setString(model.text, forType: .string)
+                    }
+                    .disabled(model.text.isEmpty)
+                } label: { Image(systemName: "ellipsis.circle") }
+                .menuStyle(.button).menuIndicator(.hidden).fixedSize().help("译文位置、语言和刷新间隔")
+                Button(action: onClose) { Image(systemName: "xmark") }.help("结束屏幕翻译")
+            }
+            .buttonStyle(.plain)
+            .padding(12)
+            .frame(width: width)
+            .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { onSize($0) }
+        }
+        .scrollIndicators(.never)
+        .background(Color(white: 0.1, opacity: 0.92), in: .rect(cornerRadius: 12))
+        .environment(\.colorScheme, .dark)
+        .onChange(of: model.layer) { _, layer in onLayer(layer) }
+        .translationTask(translator.config) { session in await translator.run(session) }
+    }
+
+    private var content: String { model.problem.map { "翻译失败：\($0)" } ?? (model.text.isEmpty ? "正在等待文字…" : model.text) }
+}

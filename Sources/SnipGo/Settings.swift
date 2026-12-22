@@ -18,6 +18,8 @@ enum SettingsKey {
     static let recordFPS = "recordFPS"
     static let gifFPS = "gifFPS"
     static let recordMicrophoneID = "recordMicrophoneID"   // 指定的麦克风，空为系统默认
+    static let recordCameraID = "recordCameraID"   // 指定的摄像头，空为系统默认
+    static let savedCopy = "savedCopy"   // SavedCopy
     static let allowsAutomation = "allowsAutomation"   // 允许命令行和 AI 客户端截图，默认关闭
     static let lastRecording = "lastRecording"   // 上次录制的区域（相对所在屏幕），整屏为 full
     static let recordEditableCursor = "recordEditableCursor"   // 鼠标单独记录，录完可以调整
@@ -117,6 +119,11 @@ enum AppSettings {
         get { let v = defaults.integer(forKey: SettingsKey.gifFPS); return gifRates.contains(v) ? v : 15 }
         set { defaults.set(newValue, forKey: SettingsKey.gifFPS) }
     }
+    static var recordCameraID: String? {
+        get { defaults.string(forKey: SettingsKey.recordCameraID).flatMap { $0.isEmpty ? nil : $0 } }
+        set { defaults.set(newValue, forKey: SettingsKey.recordCameraID) }
+    }
+    static var savedCopy: SavedCopy { SavedCopy(rawValue: defaults.string(forKey: SettingsKey.savedCopy) ?? "") ?? .none }
     static var allowsAutomation: Bool { defaults.bool(forKey: SettingsKey.allowsAutomation) }
     static var recordMicrophoneID: String? {
         get { defaults.string(forKey: SettingsKey.recordMicrophoneID).flatMap { $0.isEmpty ? nil : $0 } }
@@ -214,6 +221,40 @@ enum ImageFormat: String, CaseIterable {
 }
 
 /// 保存位置下按日期分的子文件夹
+/// 保存截图后往剪贴板放什么
+enum SavedCopy: String, CaseIterable {
+    case none, path, markdown
+
+    var title: String {
+        switch self {
+        case .none: return "不复制"
+        case .path: return "文件路径"
+        case .markdown: return "Markdown 图片"
+        }
+    }
+
+    func text(for url: URL) -> String? {
+        switch self {
+        case .none: return nil
+        case .path: return url.path
+        case .markdown:
+            // 空格和括号会让 Markdown 提前结束，按网址的方式转义
+            let path = url.path.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed.subtracting(CharacterSet(charactersIn: "()"))) ?? url.path
+            return "![\(url.deletingPathExtension().lastPathComponent)](\(path))"
+        }
+    }
+
+    /// 按偏好设置复制，返回提示文字
+    @MainActor @discardableResult
+    static func apply(_ url: URL, to pasteboard: NSPasteboard = .general) -> String? {
+        let kind = AppSettings.savedCopy
+        guard let text = kind.text(for: url) else { return nil }
+        pasteboard.clearContents()
+        pasteboard.setString(text, forType: .string)
+        return "已保存并复制\(kind.title)"
+    }
+}
+
 enum DateFolders: String, CaseIterable {
     case none, month, day
 
@@ -257,12 +298,15 @@ enum LastRecording: Equatable {
 enum HotKeyAction: String, CaseIterable {
     case capture
     case fullScreen
+    case currentWindow
     case delayed
     case repeatLast
     case scroll
     case recognize
     case pinClipboard
     case livePin
+    case liveTranslate
+    case ruler
     case recent
     case editLast
     case openFile
@@ -282,12 +326,15 @@ enum HotKeyAction: String, CaseIterable {
         switch self {
         case .capture: return "截图"
         case .fullScreen: return "全屏截图"
+        case .currentWindow: return "截取当前窗口"
         case .delayed: return "延时截图"
         case .repeatLast: return "重复上次区域"
         case .scroll: return "长截图"
         case .recognize: return "截图识字"
         case .pinClipboard: return "钉住剪贴板内容"
         case .livePin: return "实时贴窗"
+        case .liveTranslate: return "屏幕翻译"
+        case .ruler: return "屏幕标尺"
         case .recent: return "最近截图"
         case .editLast: return "编辑最近一张"
         case .openFile: return "打开图片或录屏"

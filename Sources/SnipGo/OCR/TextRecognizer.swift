@@ -77,7 +77,7 @@ enum TextRecognizer {
         return fragments
     }
 
-    enum Redaction { case sensitive, faces, allText }
+    enum Redaction { case sensitive, faces, people, allText }
 
     /// 需要打码的区域（像素，左上角为原点），以及命中的类别名称
     static func redactions(in image: CGImage, _ target: Redaction) async throws -> (rects: [CGRect], kinds: [String]) {
@@ -88,7 +88,7 @@ enum TextRecognizer {
                 try autoreleasepool {
                     let area = CGRect(x: 0, y: tile.lowerBound, width: image.width, height: tile.count)
                     guard let part = image.cropping(to: area) else { throw CocoaError(.fileReadUnknown) }
-                    let found = target == .faces ? try faces(in: part) : try textRects(in: part, sensitiveOnly: target == .sensitive, kinds: &kinds)
+                    let found = target == .faces ? try faces(in: part) : target == .people ? try people(in: part) : try textRects(in: part, sensitiveOnly: target == .sensitive, kinds: &kinds)
                     for var rect in found {
                         rect = rect.offsetBy(dx: 0, dy: area.minY).insetBy(dx: -rect.height * 0.12, dy: -rect.height * 0.1).integral.intersection(full)
                         // 分段的重叠区会识别两次
@@ -104,6 +104,18 @@ enum TextRecognizer {
         let request = VNDetectFaceRectanglesRequest()
         try VNImageRequestHandler(cgImage: image, options: [:]).perform([request])
         return (request.results ?? []).map { pixels($0.boundingBox, in: image).insetBy(dx: -CGFloat(image.width) * $0.boundingBox.width * 0.08, dy: -CGFloat(image.height) * $0.boundingBox.height * 0.12) }
+    }
+
+    /// 整个人，看不到脸的也算；坐着或只露上半身时系统可能只给出上半身
+    private static func people(in image: CGImage) throws -> [CGRect] {
+        let whole = VNDetectHumanRectanglesRequest(), upper = VNDetectHumanRectanglesRequest()
+        whole.upperBodyOnly = false
+        upper.upperBodyOnly = true
+        try VNImageRequestHandler(cgImage: image, options: [:]).perform([whole, upper])
+        let bodies = (whole.results ?? []).map(\.boundingBox)
+        // 只在全身没有覆盖到的地方补上半身
+        let extra = (upper.results ?? []).map(\.boundingBox).filter { box in !bodies.contains { let r = $0.intersection(box); return !r.isNull && r.width * r.height > box.width * box.height * 0.6 } }
+        return (bodies + extra).map { pixels($0, in: image) }
     }
 
     private static func textRects(in source: CGImage, sensitiveOnly: Bool, kinds: inout [String]) throws -> [CGRect] {

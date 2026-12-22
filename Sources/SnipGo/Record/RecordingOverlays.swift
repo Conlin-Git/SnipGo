@@ -73,32 +73,41 @@ final class KeystrokeOverlay {
     }
 }
 
-/// 录屏时叠加的圆形摄像头画面，默认在选区右下角，可以拖动
+enum Camera {
+    /// 可用的摄像头，包括附近的 iPhone；列出名称不会打开摄像头
+    static var devices: [AVCaptureDevice] {
+        AVCaptureDevice.DiscoverySession(deviceTypes: [.builtInWideAngleCamera, .continuityCamera, .external, .deskViewCamera], mediaType: .video, position: .unspecified).devices
+    }
+
+    /// 用户选的摄像头；没选或已断开时用系统默认
+    static var selected: AVCaptureDevice? {
+        AppSettings.recordCameraID.flatMap { id in devices.first { $0.uniqueID == id } } ?? AVCaptureDevice.default(for: .video)
+    }
+}
+
+/// 录屏时叠加的圆形摄像头画面，默认在选区右下角，可以拖动。
+/// 单独录制时它只给自己看，不会录进画面，剪辑时按最后停留的位置叠上去。
 @MainActor
 final class CameraOverlay {
-    private let panel: FloatingPanel
-    private let session = AVCaptureSession()
-    private let queue = DispatchQueue(label: "snipgo.camera")
+    static var makeFeed: (_ separate: Bool) -> CameraFeed? = { DeviceCameraFeed(separate: $0) }
+    let panel: NSPanel
+    let recorder: CameraRecorder?
+    private let feed: CameraFeed
 
-    init?(region: CGRect) {
-        guard let device = AVCaptureDevice.default(for: .video), let input = try? AVCaptureDeviceInput(device: device),
-              session.canAddInput(input) else { return nil }
-        session.addInput(input)
+    /// separateFile：单独录制时写到哪里
+    init?(region: CGRect, separateFile: URL? = nil) {
+        guard let feed = Self.makeFeed(separateFile != nil) else { return nil }
+        self.feed = feed
+        recorder = separateFile.map(CameraRecorder.init)
         let side = min(200, max(80, min(region.width, region.height) * 0.28))
-        panel = FloatingPanel(rect: CGRect(x: region.maxX - side - 20, y: region.minY + 20, width: side, height: side), level: .statusBar)
+        let panel = FloatingPanel(rect: CGRect(x: region.maxX - side - 20, y: region.minY + 20, width: side, height: side), level: .statusBar)
+        self.panel = panel
         panel.isMovableByWindowBackground = true
         panel.canHide = false
         let view = NSView(frame: CGRect(x: 0, y: 0, width: side, height: side))
-        let preview = AVCaptureVideoPreviewLayer(session: session)
-        preview.videoGravity = .resizeAspectFill
-        preview.frame = view.bounds
-        // 和照镜子一样左右翻转，指向屏幕内容时方向才对
-        if let connection = preview.connection, connection.isVideoMirroringSupported {
-            connection.automaticallyAdjustsVideoMirroring = false
-            connection.isVideoMirrored = true
-        }
+        feed.layer.frame = view.bounds
         view.wantsLayer = true
-        view.layer?.addSublayer(preview)
+        view.layer?.addSublayer(feed.layer)
         view.layer?.cornerRadius = side / 2
         view.layer?.masksToBounds = true
         view.layer?.backgroundColor = .black
@@ -106,11 +115,23 @@ final class CameraOverlay {
         view.layer?.borderWidth = 2
         panel.contentView = view
         panel.orderFrontRegardless()
-        queue.async { [session] in session.startRunning() }
+        if let recorder { feed.onFrame = { recorder.append($0, at: $1) } }
+        feed.start()
+    }
+
+    /// 现在的位置和大小换算成剪辑方案
+    func placement(in region: CGRect) -> RecordingProject.Camera {
+        var camera = RecordingProject.Camera()
+        guard region.width > 0, region.height > 0 else { return camera }
+        camera.x = min(max((panel.frame.midX - region.minX) / region.width, 0), 1)
+        camera.y = min(max((panel.frame.midY - region.minY) / region.height, 0), 1)
+        camera.size = min(max(panel.frame.height / min(region.width, region.height), 0.08), 1)
+        return camera
     }
 
     func close() {
+        feed.onFrame = nil
+        feed.stop()
         panel.close()
-        queue.async { [session] in session.stopRunning() }
     }
 }

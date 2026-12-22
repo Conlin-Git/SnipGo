@@ -70,7 +70,7 @@ final class RecordingBoundary: NSPanel {
         setFrame(frame, display: false)
     }
 
-    static func captureFilter(for display: SCDisplay, excluding boundaries: [RecordingBoundary]) async throws -> SCContentFilter {
+    static func captureFilter(for display: SCDisplay, excluding boundaries: [NSWindow]) async throws -> SCContentFilter {
         let content = try await SCShareableContent.currentProcess
         let ids = Set(boundaries.map { CGWindowID($0.windowNumber) })
         let overlays = content.windows.filter { ids.contains($0.windowID) }

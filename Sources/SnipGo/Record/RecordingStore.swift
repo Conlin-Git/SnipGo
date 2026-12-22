@@ -6,6 +6,9 @@ struct RecordingPackage: Sendable {
     let id: UUID
     let folder: URL
     var source: URL { folder.appendingPathComponent("source.mp4") }
+    var camera: URL { folder.appendingPathComponent("camera.mp4") }
+    /// 摄像头画面和它的开始时间
+    var cameraAsset: (asset: AVAsset, offset: Double)? { info.camera.map { (AVURLAsset(url: camera), $0) } }
     var info: RecordingInfo
     var project: RecordingProject
     /// 视频文件里已经包含的方案；nil 表示还没合成过
@@ -21,16 +24,17 @@ enum RecordingStore {
     private static let attribute = "local.snipgo.project"
 
     /// 由录像新建工程。同一磁盘上复制不占额外空间（APFS 克隆），成片改动后才各占一份。
-    static func create(from video: URL, info: RecordingInfo, edit: (inout RecordingProject) -> Void = { _ in }) async throws -> RecordingPackage {
+    static func create(from video: URL, camera: URL? = nil, info: RecordingInfo, edit: (inout RecordingProject) -> Void = { _ in }) async throws -> RecordingPackage {
         let length = try await AVURLAsset(url: video).load(.duration).seconds
         guard length > 0 else { throw RecordingWriter.error("视频内容为空。") }
         let id = UUID(), folder = directory.appendingPathComponent(id.uuidString, isDirectory: true)
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         var project = RecordingProject(length: length)
         edit(&project)
-        let package = RecordingPackage(id: id, folder: folder, info: info, project: project, rendered: info.cursor == nil ? project : nil)
+        let package = RecordingPackage(id: id, folder: folder, info: info, project: project, rendered: info.needsRendering ? nil : project)
         do {
             try FileManager.default.copyItem(at: video, to: package.source)
+            if let camera, info.camera != nil { try FileManager.default.copyItem(at: camera, to: package.camera) }
             try JSONEncoder().encode(info).write(to: folder.appendingPathComponent("info.json"), options: .atomic)
             try save(package)
         } catch {
@@ -86,14 +90,16 @@ enum RecordingExporter {
                        progress: @escaping @Sendable (Double) -> Void = { _ in }) async throws -> URL {
         let project = project ?? package.project
         let draft = target.deletingLastPathComponent().appendingPathComponent(".snipgo-\(UUID().uuidString).mp4")
-        if project.isUntouched, package.info.cursor == nil {
+        let asset = AVURLAsset(url: package.source)
+        if project.isUntouched, !package.info.needsRendering, try await asset.loadTracks(withMediaType: .audio).count < 2 {
             try FileManager.default.copyItem(at: package.source, to: draft)
             return draft
         }
-        let asset = AVURLAsset(url: package.source)
-        let timeline = try await RecordingCompositor.timeline(asset, project: project)
+        let camera = package.cameraAsset
+        let timeline = try await RecordingCompositor.timeline(asset, camera: camera, project: project)
         guard let session = AVAssetExportSession(asset: timeline, presetName: AVAssetExportPresetHighestQuality) else { throw RecordingWriter.error("无法导出视频。") }
         session.videoComposition = try await RecordingCompositor.effects(for: timeline, project: project, info: package.info)
+        session.audioMix = try await RecordingCompositor.mix(for: timeline, project: project)
         session.audioTimePitchAlgorithm = .spectral   // 变速不变调
         session.shouldOptimizeForNetworkUse = true
         let monitor = Task {
@@ -101,7 +107,7 @@ enum RecordingExporter {
                 if case .exporting(let value) = state { progress(value.fractionCompleted) }
             }
         }
-        defer { monitor.cancel(); withExtendedLifetime(asset) {} }
+        defer { monitor.cancel(); withExtendedLifetime((asset, camera?.asset)) {} }
         do { try await session.export(to: draft, as: .mp4) } catch {
             try? FileManager.default.removeItem(at: draft)
             throw error

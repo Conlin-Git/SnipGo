@@ -1,9 +1,9 @@
 import AppKit
 import Combine
 
-/// 剪辑时间线：时间尺、片段、缩放、字幕四行。横轴是成片时间。
+/// 剪辑时间线：时间尺、片段、缩放、文字、字幕五行。横轴是成片时间。
 final class TimelineView: NSView {
-    static let height: CGFloat = 150
+    static let height: CGFloat = 178
     private let model: RecordingEditorModel
     private var changes: AnyCancellable?
     private static let inset: CGFloat = 14
@@ -20,7 +20,7 @@ final class TimelineView: NSView {
         case clip(id: UUID, start: CGFloat, moved: Bool)
         case trim(id: UUID, head: Bool, start: CGFloat, old: RecordingProject)
         case zoom(id: UUID, edge: Int, start: CGFloat, speed: Double, old: RecordingProject)   // edge：-1 头、0 整体、1 尾
-        case caption(id: UUID, edge: Int, start: CGFloat, speed: Double, old: RecordingProject)
+        case span(id: UUID, isTitle: Bool, edge: Int, start: CGFloat, speed: Double, old: RecordingProject)
     }
     private var drag = Drag.none
     private var dropIndex: Int?
@@ -48,7 +48,8 @@ final class TimelineView: NSView {
     func time(at x: CGFloat) -> Double { Double((x + scroll - Self.inset) / scale) }
     private var clipsY: CGFloat { Row.ruler + Row.gap }
     private var zoomY: CGFloat { clipsY + Row.clips + Row.gap }
-    private var captionY: CGFloat { zoomY + Row.item + 4 }
+    private var titleY: CGFloat { zoomY + Row.item + 4 }
+    private var captionY: CGFloat { titleY + Row.item + 4 }
 
     func clipRect(_ index: Int) -> NSRect {
         let a = x(at: project.starts[index]), b = x(at: project.starts[index] + project.clips[index].duration)
@@ -56,6 +57,7 @@ final class TimelineView: NSView {
     }
 
     func zoomRects(_ zoom: RecordingProject.Zoom) -> [(clip: Int, rect: NSRect)] { rects(zoom.start, zoom.end, zoomY) }
+    func titleRects(_ title: RecordingProject.Title) -> [(clip: Int, rect: NSRect)] { rects(title.start, title.end, titleY) }
     func captionRects(_ caption: RecordingProject.Caption) -> [(clip: Int, rect: NSRect)] { rects(caption.start, caption.end, captionY) }
 
     private func rects(_ start: Double, _ end: Double, _ y: CGFloat) -> [(clip: Int, rect: NSRect)] {
@@ -72,6 +74,10 @@ final class TimelineView: NSView {
         lane(zoomY, "单击空白处添加缩放", project.zooms.isEmpty)
         for zoom in project.zooms {
             for (_, r) in zoomRects(zoom) { block(r, color: .systemPurple, title: "\((zoom.scale * 10).rounded() / 10)×", selected: model.selection == .zoom(zoom.id)) }
+        }
+        lane(titleY, "单击空白处添加文字", project.titles.isEmpty)
+        for title in project.titles {
+            for (_, r) in titleRects(title) { block(r, color: .systemOrange, title: title.text, selected: model.selection == .title(title.id)) }
         }
         lane(captionY, "在右侧生成字幕", project.captions.isEmpty)
         for caption in project.captions {
@@ -196,10 +202,22 @@ let source = clip.start + Double((min(left + w / 2, r.maxX) - r.minX) / scale) *
                 drag = .none
                 return
             }
+        } else if p.y >= titleY, p.y < titleY + Row.item {
+            for title in project.titles.reversed() { for (clip, r) in titleRects(title) where r.insetBy(dx: -2, dy: 0).contains(p) {
+                model.selection = .title(title.id)
+                drag = .span(id: title.id, isTitle: true, edge: edge(p, r), start: p.x, speed: project.clips[clip].speed, old: project)
+                return
+            } }
+            if (0...project.duration).contains(time(at: p.x)) {
+                model.seek(to: time(at: p.x))
+                model.addTitle()
+                drag = .none
+                return
+            }
         } else if p.y >= captionY, p.y < captionY + Row.item {
             for caption in project.captions { for (clip, r) in captionRects(caption) where r.contains(p) {
                 model.selection = .caption(caption.id)
-                drag = .caption(id: caption.id, edge: edge(p, r), start: p.x, speed: project.clips[clip].speed, old: project)
+                drag = .span(id: caption.id, isTitle: false, edge: edge(p, r), start: p.x, speed: project.clips[clip].speed, old: project)
                 return
             } }
         }
@@ -239,12 +257,18 @@ let source = clip.start + Double((min(left + w / 2, r.maxX) - r.minX) / scale) *
                 next.setZoom(id, start: a, end: a + span)
             }
             model.drag(to: next)
-        case .caption(let id, let edge, let start, let speed, let old):
-            guard edge != 0, let i = old.captions.firstIndex(where: { $0.id == id }) else { return }
+        case .span(let id, let isTitle, let edge, let start, let speed, let old):
             var next = old
             let moved = delta(start) * speed
-            if edge < 0 { next.captions[i].start = min(max(0, old.captions[i].start + moved), old.captions[i].end - 0.2) }
-            else { next.captions[i].end = max(min(old.length, old.captions[i].end + moved), old.captions[i].start + 0.2) }
+            func shifted(_ a: Double, _ b: Double) -> (Double, Double) {
+                switch edge {
+                case -1: return (min(max(0, a + moved), b - 0.2), b)
+                case 1: return (a, max(min(old.length, b + moved), a + 0.2))
+                default: let d = min(max(moved, -a), old.length - b); return (a + d, b + d)
+                }
+            }
+            if isTitle, let i = old.titles.firstIndex(where: { $0.id == id }) { (next.titles[i].start, next.titles[i].end) = shifted(old.titles[i].start, old.titles[i].end) }
+            if !isTitle, let i = old.captions.firstIndex(where: { $0.id == id }) { (next.captions[i].start, next.captions[i].end) = shifted(old.captions[i].start, old.captions[i].end) }
             model.drag(to: next)
         }
     }
@@ -256,7 +280,7 @@ let source = clip.start + Double((min(left + w / 2, r.maxX) - r.minX) / scale) *
             if moved, let dropIndex, let from = project.clips.firstIndex(where: { $0.id == id }) {
                 model.edit { $0.moveClip(id, to: dropIndex > from ? dropIndex - 1 : dropIndex) }
             } else { model.seek(to: time(at: p.x)) }
-        case .trim(_, _, _, let old), .zoom(_, _, _, _, let old), .caption(_, _, _, _, let old): model.finishDrag(from: old)
+        case .trim(_, _, _, let old), .zoom(_, _, _, _, let old), .span(_, _, _, _, _, let old): model.finishDrag(from: old)
         case .none, .scrub: break
         }
         drag = .none

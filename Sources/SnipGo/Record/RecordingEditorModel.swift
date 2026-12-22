@@ -4,7 +4,7 @@ import SwiftUI
 /// 剪辑窗口的状态：方案、选中项、播放和撤销
 @MainActor
 final class RecordingEditorModel: ObservableObject {
-    enum Selection: Equatable { case clip(UUID), zoom(UUID), caption(UUID) }
+    enum Selection: Equatable { case clip(UUID), zoom(UUID), title(UUID), caption(UUID) }
 
     let player = AVPlayer()
     @Published private(set) var package: RecordingPackage
@@ -14,7 +14,11 @@ final class RecordingEditorModel: ObservableObject {
     /// 成片中的播放位置（秒）
     @Published private(set) var playhead = 0.0
     @Published private(set) var isPlaying = false
-    @Published private(set) var hasAudio = false
+    /// 音轨数量；0 为没有声音
+    @Published private(set) var soundCount = 0
+    var hasAudio: Bool { soundCount > 0 }
+    /// 刚完成的操作说明，显示在底部
+    @Published private(set) var notice: String?
     @Published private(set) var thumbnails: [CGImage] = []
     @Published private(set) var status: String?
     @Published private(set) var progress: Double?
@@ -22,6 +26,7 @@ final class RecordingEditorModel: ObservableObject {
 
     private var undoStack: [RecordingProject] = [], redoStack: [RecordingProject] = []
     private let asset: AVURLAsset
+    private let camera: (asset: AVAsset, offset: Double)?
     private var observer: Any?
     private var refresh: Task<Void, Never>?
     private var needsTimeline = true
@@ -33,6 +38,7 @@ final class RecordingEditorModel: ObservableObject {
         self.url = url
         project = package.project
         asset = AVURLAsset(url: package.source)
+        camera = package.cameraAsset
         player.actionAtItemEnd = .pause
         observer = player.addPeriodicTimeObserver(forInterval: CMTime(value: 1, timescale: 30), queue: .main) { [weak self] time in
             MainActor.assumeIsolated {
@@ -55,7 +61,7 @@ final class RecordingEditorModel: ObservableObject {
     }
 
     private func loadMedia() async {
-        hasAudio = (try? await asset.loadTracks(withMediaType: .audio))?.isEmpty == false
+        soundCount = (try? await asset.loadTracks(withMediaType: .audio))?.count ?? 0
         let generator = AVAssetImageGenerator(asset: asset)
         generator.maximumSize = CGSize(width: 0, height: 96)
         generator.requestedTimeToleranceBefore = .positiveInfinity
@@ -98,6 +104,12 @@ final class RecordingEditorModel: ObservableObject {
         apply(next)
     }
 
+    /// 音轨名称；只有一条时不必区分
+    func soundTitle(_ track: Int) -> String {
+        guard soundCount > 1, let sounds = package.info.sounds, sounds.indices.contains(track) else { return "音量" }
+        return sounds[track].title
+    }
+
     private func push(_ old: RecordingProject) {
         undoStack.append(old)
         if undoStack.count > 100 { undoStack.removeFirst() }
@@ -136,10 +148,12 @@ final class RecordingEditorModel: ObservableObject {
         switch selection {
         case .clip(let id) where !next.clips.contains { $0.id == id }: selection = nil
         case .zoom(let id) where !next.zooms.contains { $0.id == id }: selection = nil
+        case .title(let id) where !next.titles.contains { $0.id == id }: selection = nil
         case .caption(let id) where !next.captions.contains { $0.id == id }: selection = nil
         default: break
         }
         playhead = min(playhead, next.duration)
+        notice = nil
         package.project = next
         try? RecordingStore.save(package)   // 随改随存，直接关窗口也不丢
         rebuild(timeline: old.clips != next.clips || old.muted != next.muted)
@@ -154,6 +168,27 @@ final class RecordingEditorModel: ObservableObject {
         if let id { selection = .zoom(id) } else { NSSound.beep() }
     }
 
+    func addTitle() {
+        let source = project.locate(playhead).source
+        var id: UUID?
+        edit { id = $0.addTitle(at: source) }
+        if let id { selection = .title(id) }
+    }
+
+    /// 去掉没有动静的片段，合成一步撤销
+    func removeIdle(_ mode: IdleFinder.Mode) {
+        let package = package, length = project.length
+        run("正在查找没有动静的片段…") { [weak self] report in
+            let ranges = try await IdleFinder.find(in: package.source, info: package.info, length: length, mode: mode, progress: report)
+            guard let self else { return }
+            var removed = 0.0, next = project
+            removed = next.remove(ranges)
+            guard removed > 0.05 else { notice = "没有找到超过 \(IdleFinder.shortest.formatted()) 秒的空闲"; return }
+            edit { $0 = next }
+            notice = String(format: "去掉了 %.1f 秒空闲，⌘Z 撤销", removed)
+        }
+    }
+
     func addZoomsFromClicks() {
         edit { $0.zooms = AutoZoom.zooms(for: package.info.clicks, length: $0.length) }
     }
@@ -162,6 +197,7 @@ final class RecordingEditorModel: ObservableObject {
         switch selection {
         case .clip(let id): if project.clips.count > 1 { edit { $0.removeClip(id) } } else { NSSound.beep() }
         case .zoom(let id): edit { $0.zooms.removeAll { $0.id == id } }
+        case .title(let id): edit { $0.titles.removeAll { $0.id == id } }
         case .caption(let id): edit { $0.captions.removeAll { $0.id == id } }
         case nil: NSSound.beep()
         }
@@ -195,12 +231,13 @@ final class RecordingEditorModel: ObservableObject {
         refresh = Task {
             do {
                 if needsTimeline {
-                    let content = try await RecordingCompositor.timeline(asset, project: project)
+                    let content = try await RecordingCompositor.timeline(asset, camera: camera, project: project)
                     let effects = try await RecordingCompositor.effects(for: content, project: project, info: info)
                     guard !Task.isCancelled else { return }
                     let item = AVPlayerItem(asset: content)
                     item.audioTimePitchAlgorithm = .spectral
                     item.videoComposition = effects
+                    item.audioMix = try await RecordingCompositor.mix(for: content, project: project)
                     let resume = player.rate != 0
                     player.replaceCurrentItem(with: item)
                     needsTimeline = false
@@ -210,6 +247,7 @@ final class RecordingEditorModel: ObservableObject {
                     let effects = try await RecordingCompositor.effects(for: item.asset, project: project, info: info)
                     guard !Task.isCancelled else { return }
                     item.videoComposition = effects
+                    item.audioMix = try await RecordingCompositor.mix(for: item.asset, project: project)
                     if player.rate == 0 { seek(to: playhead) }   // 暂停时也要重画当前画面
                 }
             } catch { if !Task.isCancelled { status = "预览失败：\(error.localizedDescription)" } }
@@ -237,9 +275,9 @@ final class RecordingEditorModel: ObservableObject {
     func cancelJob() { job?.cancel() }
 
     func makeCaptions() {
-        let source = package.source, language = captionLanguage
+        let source = package.source, language = captionLanguage, microphone = package.info.sounds?.firstIndex(of: .microphone)
         run("正在准备声音…") { [weak self] _ in
-            let captions = try await CaptionMaker.make(from: source, language: language) { text in Task { @MainActor in if self?.job != nil { self?.status = text } } }
+            let captions = try await CaptionMaker.make(from: source, microphone: microphone, language: language) { text in Task { @MainActor in if self?.job != nil { self?.status = text } } }
             try Task.checkCancellation()
             self?.edit { $0.captions = captions; $0.showsCaptions = true }
         }

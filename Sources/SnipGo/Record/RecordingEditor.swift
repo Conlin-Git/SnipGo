@@ -97,6 +97,7 @@ private final class EditorWindow: NSWindow {
         case 124: model.player.pause(); model.seek(to: model.playhead + step)
         case 1: model.split()
         case 6: model.addZoom()
+        case 17: model.addTitle()
         case 53: model.selection = nil
         default: super.keyDown(with: event)
         }
@@ -151,7 +152,8 @@ private struct RecordingEditorView: View {
             Spacer()
             Button { model.split() } label: { Label("切开", systemImage: "scissors") }.help("在播放头处切开（S 或 ⌘B）")
             Button { model.addZoom() } label: { Label("缩放", systemImage: "plus.magnifyingglass") }.help("在播放头处添加缩放（Z）")
-            Button { model.deleteSelection() } label: { Label("删除", systemImage: "trash") }.help("删除选中的片段、缩放或字幕（⌫）").disabled(model.selection == nil)
+            Button { model.addTitle() } label: { Label("文字", systemImage: "t.square") }.help("在播放头处添加文字（T）")
+            Button { model.deleteSelection() } label: { Label("删除", systemImage: "trash") }.help("删除选中的片段、缩放、文字或字幕（⌫）").disabled(model.selection == nil)
             Divider().frame(height: 16)
             Button { model.undo() } label: { Image(systemName: "arrow.uturn.backward") }.help("撤销（⌘Z）").disabled(!model.canUndo)
             Button { model.redo() } label: { Image(systemName: "arrow.uturn.forward") }.help("重做（⇧⌘Z）").disabled(!model.canRedo)
@@ -170,7 +172,7 @@ private struct RecordingEditorView: View {
                     Button("取消") { model.cancelJob() }
                 }
             } else {
-                Text("拖动片段可换顺序，拖动选中片段的两端可裁剪").foregroundStyle(.tertiary).lineLimit(1)
+                Text(model.notice ?? "拖动片段可换顺序，拖动选中片段的两端可裁剪").foregroundStyle(model.notice == nil ? .tertiary : .secondary).lineLimit(1)
             }
             Spacer()
             Button("在访达中显示") { NSWorkspace.shared.activateFileViewerSelecting([model.url]) }
@@ -220,11 +222,13 @@ private struct EditorInspector: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 18) {
                 selected
+                tidy
                 zooms
                 pointer
+                camera
                 background
                 captions
-                if model.hasAudio { group("声音") { Toggle("去掉声音", isOn: bind(\.muted)) } }
+                if model.hasAudio { sound }
             }
             .padding(14)
             .frame(maxWidth: .infinity, alignment: .leading)
@@ -278,12 +282,65 @@ private struct EditorInspector: View {
                 }
                 Divider()
             }
+        case .title(let id):
+            if let i = model.project.titles.firstIndex(where: { $0.id == id }) {
+                group("选中的文字") { TitleEditor(model: model, title: model.project.titles[i]) }
+                Divider()
+            }
         case .caption(let id):
             if model.project.captions.contains(where: { $0.id == id }) {
                 group("选中的字幕") { CaptionField(model: model, id: id) }
                 Divider()
             }
         case nil: EmptyView()
+        }
+    }
+
+    private var tidy: some View {
+        group("精简") {
+            Menu("去掉空闲片段") {
+                ForEach(IdleFinder.Mode.allCases, id: \.self) { mode in Button(mode.title) { model.removeIdle(mode) }.disabled(mode == .silence && !model.hasAudio) }
+            }
+            .fixedSize()
+            note("超过 \(IdleFinder.shortest.formatted()) 秒没有动静的地方会被剪掉，可以撤销。")
+        }
+    }
+
+    @ViewBuilder private var camera: some View {
+        if model.package.info.camera != nil {
+            group("摄像头") {
+                Toggle("隐藏摄像头", isOn: bind(\.camera.hidden))
+                Group {
+                    Picker("形状", selection: bind(\.camera.shape)) { ForEach(RecordingProject.Camera.Shape.allCases, id: \.self) { Text($0.title).tag($0) } }
+                    HStack {
+                        Text("大小")
+                        Slider(value: bind(\.camera.size, key: "camera"), in: 0.12...1)
+                    }
+                    Toggle("左右翻转", isOn: bind(\.camera.mirrored))
+                    PlacePad(image: model.thumbnail(at: model.project.locate(model.playhead).source), x: model.project.camera.x, y: model.project.camera.y) { x, y in
+                        model.edit("camera") { $0.camera.x = x; $0.camera.y = y }
+                    }
+                    note("在缩略图上拖动，调整摄像头的位置。")
+                }
+                .disabled(model.project.camera.hidden)
+            }
+        }
+    }
+
+    private var sound: some View {
+        group("声音") {
+            Toggle("去掉声音", isOn: bind(\.muted))
+            ForEach(0..<model.soundCount, id: \.self) { track in
+                HStack {
+                    Text(model.soundTitle(track)).frame(width: 62, alignment: .leading)
+                    Slider(value: Binding { model.project.volume(track) } set: { value in
+                        // 靠近原始大小时吸附，免得差一点点也要重新编码
+                        model.edit("volume-\(track)") { $0.setVolume(abs(value - 1) < 0.04 ? 1 : value, track: track) }
+                    }, in: 0...2)
+                    Text("\(Int((model.project.volume(track) * 100).rounded()))%").monospacedDigit().frame(width: 40, alignment: .trailing)
+                }
+            }
+            .disabled(model.project.muted)
         }
     }
 
@@ -319,17 +376,11 @@ private struct EditorInspector: View {
 
     private var background: some View {
         group("背景") {
-            Picker("底色", selection: Binding { model.project.backdrop?.preset ?? -1 } set: { value in
-                model.edit {
-                    var backdrop = $0.backdrop ?? Backdrop.saved   // 留白、圆角先沿用截图背景的设置
-                    backdrop.preset = value
-                    $0.backdrop = value < 0 ? nil : backdrop
-                }
-            }) {
-                Text("无").tag(-1)
-                ForEach(Backdrop.presets.indices, id: \.self) { Text(Backdrop.presets[$0].name).tag($0) }
-            }
+            Toggle("加背景", isOn: Binding { model.project.backdrop != nil } set: { on in
+                model.edit { $0.backdrop = on ? Backdrop.saved : nil }   // 先沿用截图背景的设置
+            })
             if let backdrop = model.project.backdrop {
+                BackdropSwatches(value: Binding { model.project.backdrop ?? backdrop } set: { value in model.edit { $0.backdrop = value } })
                 HStack {
                     Text("留白")
                     Slider(value: Binding { backdrop.padding } set: { value in model.edit("padding") { $0.backdrop?.padding = value } }, in: 0...160)
@@ -393,6 +444,64 @@ private struct CaptionField: View {
         }, axis: .vertical)
         .lineLimit(2...4)
         .textFieldStyle(.roundedBorder)
+    }
+}
+
+/// 选中文字的内容、样式和位置
+private struct TitleEditor: View {
+    @ObservedObject var model: RecordingEditorModel
+    let title: RecordingProject.Title
+
+    private func change(_ key: String? = nil, _ body: @escaping (inout RecordingProject.Title) -> Void) {
+        model.edit(key.map { "title-\(title.id)-\($0)" }) { project in
+            if let i = project.titles.firstIndex(where: { $0.id == title.id }) { body(&project.titles[i]) }
+        }
+    }
+
+    var body: some View {
+        TextField("文字", text: Binding { title.text } set: { value in change("text") { $0.text = value } }, axis: .vertical).lineLimit(1...4).textFieldStyle(.roundedBorder)
+        HStack {
+            Text("大小")
+            Slider(value: Binding { title.size } set: { value in change("size") { $0.size = value } }, in: 0.03...0.25)
+        }
+        HStack(spacing: 7) {
+            ForEach(AnnotationPalette.colors.map(AnnotationPalette.hex), id: \.self) { hex in
+                Button { change { $0.color = hex } } label: {
+                    Circle().fill(Color(nsColor: AnnotationPalette.color(hex: hex) ?? .white)).frame(width: 18, height: 18)
+                        .overlay(Circle().strokeBorder(Color.primary.opacity(0.25), lineWidth: 0.5))
+                        .overlay(Circle().strokeBorder(Color.accentColor, lineWidth: title.color == hex ? 2 : 0).padding(-3))
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        Toggle("加底色", isOn: Binding { title.filled } set: { value in change { $0.filled = value } })
+        PlacePad(image: model.thumbnail(at: (title.start + title.end) / 2), x: title.x, y: title.y) { x, y in change("place") { $0.x = x; $0.y = y } }
+        Text("在缩略图上拖动，调整文字的位置。").font(.caption).foregroundStyle(.secondary)
+    }
+}
+
+/// 在缩略图上拖动圆点选位置，靠近中线时吸附
+private struct PlacePad: View {
+    let image: CGImage?
+    let x: Double
+    let y: Double
+    let changed: (Double, Double) -> Void
+
+    var body: some View {
+        ZStack {
+            if let image { Image(decorative: image, scale: 1).resizable() } else { Color.black }
+            GeometryReader { area in
+                let w = area.size.width, h = area.size.height
+                Circle().fill(Color.yellow.opacity(0.35)).overlay(Circle().strokeBorder(Color.yellow, lineWidth: 2)).frame(width: 20, height: 20).position(x: x * w, y: (1 - y) * h)
+                Color.clear.contentShape(.rect).gesture(DragGesture(minimumDistance: 0).onChanged { drag in
+                    func snap(_ v: Double) -> Double { let v = min(max(v, 0), 1); return abs(v - 0.5) < 0.02 ? 0.5 : v }
+                    changed(snap(drag.location.x / w), snap(1 - drag.location.y / h))
+                })
+            }
+        }
+        .aspectRatio(image.map { CGFloat($0.width) / CGFloat($0.height) } ?? 16 / 9, contentMode: .fit)
+        .frame(maxHeight: 150)
+        .clipShape(.rect(cornerRadius: 6))
     }
 }
 

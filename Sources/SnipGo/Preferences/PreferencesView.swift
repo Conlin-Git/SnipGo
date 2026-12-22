@@ -29,6 +29,8 @@ struct PreferencesView: View {
     @AppStorage(SettingsKey.recordFPS) private var recordFPS = 60
     @AppStorage(SettingsKey.gifFPS) private var gifFPS = 15
     @AppStorage(SettingsKey.recordMicrophoneID) private var microphoneID = ""
+    @AppStorage(SettingsKey.recordCameraID) private var cameraID = ""
+    @AppStorage(SettingsKey.savedCopy) private var savedCopy = SavedCopy.none
     @AppStorage(SettingsKey.recordOpensEditor) private var recordOpensEditor = true
     @AppStorage(SettingsKey.filePrefix) private var filePrefix = "SnipGo_"
     @AppStorage(SettingsKey.saveDirectory) private var saveDirectory = AppSettings.defaultSaveDirectory
@@ -105,12 +107,18 @@ struct PreferencesView: View {
                     .disabled(!recordMicrophone)
                     Toggle("显示鼠标指针", isOn: $recordShowCursor)
                     Toggle("点击时显示描边圆环", isOn: $recordShowClicks)
-                    Toggle("录完可调整鼠标大小、平滑或隐藏", isOn: $recordEditableCursor)
-                        .disabled(!recordShowCursor || !recordOpensEditor || recordFormat == "gif")
-                        .help("录完要多花一点时间把鼠标合成进视频")
+                    Toggle("录完可调整鼠标和摄像头", isOn: $recordEditableCursor)
+                        .disabled(!(recordShowCursor || recordCamera) || !recordOpensEditor || recordFormat == "gif")
+                        .help("鼠标和摄像头画面单独录制，剪辑时可以改大小、位置或隐藏；录完要多花一点时间合成")
                     Toggle("显示快捷键按键（需要辅助功能权限）", isOn: $recordShowKeys)
                         .onChange(of: recordShowKeys) { _, on in if on { KeystrokeOverlay.requestAccess() } }
                     Toggle("显示摄像头画面", isOn: $recordCamera)
+                    Picker("摄像头", selection: $cameraID) {
+                        Text("系统默认").tag("")
+                        ForEach(Camera.devices, id: \.uniqueID) { Text($0.localizedName).tag($0.uniqueID) }
+                    }
+                    .fixedSize()
+                    .disabled(!recordCamera)
                     Toggle("录制前倒计时 3 秒", isOn: $countdown)
                     Toggle("录完打开剪辑窗口", isOn: $recordOpensEditor)
                     Picker("录制格式", selection: $recordFormat) {
@@ -193,6 +201,10 @@ struct PreferencesView: View {
                         }
                     }
                     .controlSize(.large)
+                    Picker("保存截图后复制", selection: $savedCopy) {
+                        ForEach(SavedCopy.allCases, id: \.self) { Text($0.title).tag($0) }
+                    }
+                    .fixedSize()
                     Picker("按日期建子文件夹", selection: $dateFolders) {
                         ForEach(DateFolders.allCases, id: \.self) { Text($0.title).tag($0) }
                     }

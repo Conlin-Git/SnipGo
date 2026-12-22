@@ -130,12 +130,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         switch action {
         case .capture: captureScreenshot()
         case .fullScreen: capture.start(mode: .screenshot, intent: .fullScreen)
+        case .currentWindow: capture.start(mode: .screenshot, intent: .currentWindow)
         case .delayed: capture.start(mode: .screenshot, delay: AppSettings.captureDelay)
         case .repeatLast: capture.start(mode: .screenshot, intent: .repeatLast)
         case .scroll: capture.start(mode: .screenshot, intent: .scroll)
         case .recognize: capture.start(mode: .screenshot, intent: .recognize)
         case .pinClipboard: if !capture.isActive { ClipboardPin.pin() }
         case .livePin: capture.start(mode: .screenshot, intent: .livePin)
+        case .liveTranslate: if let running = LiveTranslation.current { running.close() } else { capture.start(mode: .screenshot, intent: .liveTranslate) }
+        case .ruler: ScreenRuler.toggle()
         case .recent: showRecent()
         case .editLast: RecentCaptures.shared.editLast()
         case .openFile: FileOpener.choose()
@@ -289,6 +292,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         applyShortcut(.capture, to: cap)
         menu.addItem(cap)
         addAction(.fullScreen, symbol: "rectangle.inset.filled")
+        addAction(.currentWindow, symbol: "macwindow")
         let delayed = menu.addItem(withTitle: "延时截图", action: nil, keyEquivalent: "")
         delayed.image = NSImage(systemSymbolName: "timer", accessibilityDescription: nil)
         let delays = NSMenu()
@@ -307,6 +311,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         addAction(.recognize, symbol: "text.viewfinder")
         addAction(.pinClipboard, symbol: "pin")
         addAction(.livePin, symbol: "macwindow.on.rectangle")
+        addAction(.liveTranslate, symbol: "character.bubble")
+        addAction(.ruler, symbol: "ruler")
 
         if !RecordingSession.isRecording {
             let rec = NSMenuItem(title: "新建录屏", action: #selector(toggleRecording), keyEquivalent: "")
@@ -370,5 +376,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         edit.addItem(NSMenuItem(title: "全选", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a"))
         editItem.submenu = edit
         NSApp.mainMenu = main
+    }
+}
+
+extension AppDelegate: NSMenuItemValidation {
+    /// 打开菜单时更新标题：屏幕翻译进行中时，同一项用来停止
+    func validateMenuItem(_ item: NSMenuItem) -> Bool {
+        if item.representedObject as? String == HotKeyAction.liveTranslate.rawValue {
+            item.title = LiveTranslation.current == nil ? HotKeyAction.liveTranslate.title : "停止屏幕翻译"
+        }
+        return true
     }
 }

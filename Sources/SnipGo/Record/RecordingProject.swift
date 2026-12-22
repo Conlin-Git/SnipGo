@@ -36,6 +36,45 @@ struct RecordingProject: Codable, Equatable, Sendable {
         var showsClicks = true
     }
 
+    /// 画面上的文字
+    struct Title: Codable, Equatable, Identifiable, Sendable {
+        var id = UUID()
+        var start: Double
+        var end: Double
+        var text = "文字"
+        /// 中心位置，按画面比例，左下角为原点
+        var x = 0.5
+        var y = 0.8
+        /// 字号占画面高度的比例
+        var size = 0.07
+        var color = "#FFFFFF"
+        var filled = true
+    }
+
+    /// 单独录下的摄像头画面怎么摆
+    struct Camera: Codable, Equatable, Sendable {
+        enum Shape: String, Codable, CaseIterable, Sendable {
+            case circle, rounded, square, wide
+
+            var title: String {
+                switch self {
+                case .circle: return "圆形"
+                case .rounded: return "圆角"
+                case .square: return "方形"
+                case .wide: return "原比例"
+                }
+            }
+        }
+
+        var x = 0.88
+        var y = 0.16
+        /// 边长占画面短边的比例
+        var size = 0.28
+        var shape = Shape.circle
+        var mirrored = true
+        var hidden = false
+    }
+
     /// 原录像时长
     var length: Double
     var clips: [Clip]
@@ -47,6 +86,10 @@ struct RecordingProject: Codable, Equatable, Sendable {
     var cursor = Cursor()
     var backdrop: Backdrop?
     var muted = false
+    var titles: [Title] = []
+    var camera = Camera()
+    /// 每条音轨的音量，1 为原始大小；没写的按 1 算
+    var volumes: [Double] = []
 
     static let minimum = 0.1
 
@@ -55,12 +98,37 @@ struct RecordingProject: Codable, Equatable, Sendable {
         clips = [Clip(start: 0, end: length)]
     }
 
+    /// 旧版本存下的工程没有后来新增的内容，缺的用默认值
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        length = try c.decode(Double.self, forKey: .length)
+        clips = try c.decode([Clip].self, forKey: .clips)
+        zooms = try c.decodeIfPresent([Zoom].self, forKey: .zooms) ?? []
+        captions = try c.decodeIfPresent([Caption].self, forKey: .captions) ?? []
+        showsCaptions = try c.decodeIfPresent(Bool.self, forKey: .showsCaptions) ?? true
+        captionSize = try c.decodeIfPresent(Int.self, forKey: .captionSize) ?? 1
+        cursor = try c.decodeIfPresent(Cursor.self, forKey: .cursor) ?? Cursor()
+        backdrop = try c.decodeIfPresent(Backdrop.self, forKey: .backdrop)
+        muted = try c.decodeIfPresent(Bool.self, forKey: .muted) ?? false
+        titles = try c.decodeIfPresent([Title].self, forKey: .titles) ?? []
+        camera = try c.decodeIfPresent(Camera.self, forKey: .camera) ?? Camera()
+        volumes = try c.decodeIfPresent([Double].self, forKey: .volumes) ?? []
+    }
+
+    func volume(_ track: Int) -> Double { volumes.indices.contains(track) ? volumes[track] : 1 }
+
+    mutating func setVolume(_ value: Double, track: Int) {
+        while volumes.count <= track { volumes.append(1) }
+        volumes[track] = value
+    }
+
     var duration: Double { clips.reduce(0) { $0 + $1.duration } }
 
     /// 画面和声音都与原录像一致，可以直接复制文件
     var isUntouched: Bool {
         clips.count == 1 && abs(clips[0].start) < 0.02 && abs(clips[0].end - length) < 0.02 && clips[0].speed == 1
             && zooms.isEmpty && (captions.isEmpty || !showsCaptions) && backdrop == nil && !muted
+            && titles.isEmpty && volumes.allSatisfy { $0 == 1 }
     }
 
     // MARK: 时间换算
@@ -110,6 +178,37 @@ struct RecordingProject: Codable, Equatable, Sendable {
         guard clips.count > 1, let i = clips.firstIndex(where: { $0.id == id }) else { return false }
         clips.remove(at: i)
         return true
+    }
+
+    /// 去掉原录像中的若干段，片段的顺序和速度不变；会全部去光时不动，返回去掉的成片时长
+    @discardableResult
+    mutating func remove(_ ranges: [ClosedRange<Double>]) -> Double {
+        var kept: [Clip] = []
+        for clip in clips {
+            var parts = [(clip.start, clip.end)]
+            for range in ranges {
+                parts = parts.flatMap { a, b -> [(Double, Double)] in
+                    guard range.upperBound > a, range.lowerBound < b else { return [(a, b)] }
+                    return [(a, range.lowerBound), (range.upperBound, b)].filter { $0.1 > $0.0 }
+                }
+            }
+            for (i, part) in parts.filter({ ($0.1 - $0.0) / clip.speed >= Self.minimum }).enumerated() {
+                kept.append(Clip(id: i == 0 ? clip.id : UUID(), start: part.0, end: part.1, speed: clip.speed))
+            }
+        }
+        guard !kept.isEmpty else { return 0 }
+        let before = duration
+        clips = kept
+        return before - duration
+    }
+
+    /// 在原录像的某一刻加一段文字
+    @discardableResult
+    mutating func addTitle(at source: Double) -> UUID {
+        let start = min(max(source, 0), max(0, length - 0.5)), title = Title(start: start, end: min(length, start + 3))
+        titles.append(title)
+        titles.sort { $0.start < $1.start }
+        return title.id
     }
 
     mutating func moveClip(_ id: UUID, to index: Int) {

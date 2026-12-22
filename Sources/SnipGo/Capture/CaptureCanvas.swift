@@ -16,6 +16,11 @@ final class CaptureCanvas {
             redraw()
         }
     }
+    /// 选区里各行文字的位置，供荧光笔贴合；选区变了就作废
+    private var lines: (selection: CGRect, rects: [CGRect])?
+    func textLines(in selection: CGRect?) -> [CGRect]? { lines?.selection == selection ? lines?.rects : nil }
+    func setTextLines(_ rects: [CGRect], in selection: CGRect) { lines = (selection, rects) }
+
     /// 盖在原图上的译文，位于标注之下
     var translation: (rect: CGRect, image: CGImage)? { didSet { redraw() } }
     /// 单击选中的窗口及其轮廓；选区一旦移动或调整就按普通矩形处理

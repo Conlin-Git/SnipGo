@@ -8,8 +8,10 @@ enum CaptureIntent {
     case scroll        // 选好区域直接开始长截图
     case recognize     // 选好区域直接提取文字
     case fullScreen    // 不选区域，复制鼠标所在的整个屏幕
+    case currentWindow // 不选区域，复制当前应用最前面的窗口
     case repeatLast    // 恢复上次的选区
     case livePin       // 选窗口，贴出它的实时画面
+    case liveTranslate // 选区域，持续翻译里面的文字
 }
 
 /// 截图 / 录屏选区流程的调度中心
@@ -35,6 +37,7 @@ final class CaptureCoordinator: SelectionViewDelegate {
     func start(mode: CaptureMode, intent: CaptureIntent = .select, delay: Int = 0) {
         guard !isActive, !isOutputInProgress else { return }
         guard Permissions.ensureScreenCapture() else { return }
+        ScreenRuler.current?.close()
         RecentCaptures.shared.dismissThumbnail()
         isActive = true
         self.mode = mode
@@ -47,8 +50,15 @@ final class CaptureCoordinator: SelectionViewDelegate {
                     try await CaptureCountdown.run(seconds: delay)
                     rememberFrontApp()
                 }
-                async let captured = ScreenSnapshotter.captureAll()
                 let windows = ScreenSnapshotter.orderedWindows()
+                if intent == .currentWindow {
+                    let result = try await Self.captureWindow(Self.currentWindow(windows, front: previousApp?.processIdentifier), style: AppSettings.windowStyle)
+                    guard !Task.isCancelled else { return }
+                    self.isActive = false
+                    self.deliver(result.image, pointSize: result.size)
+                    return
+                }
+                async let captured = ScreenSnapshotter.captureAll()
                 let snapshots = try await captured
                 guard !Task.isCancelled else { return }
                 guard !snapshots.isEmpty else { throw NSError(domain: "SnipGo", code: 1, userInfo: [NSLocalizedDescriptionKey: "没有可用的显示器"]) }
@@ -66,6 +76,30 @@ final class CaptureCoordinator: SelectionViewDelegate {
                 Self.showError("截屏失败", error)
             }
         }
+    }
+
+    /// 当前应用最前面的窗口；它没有窗口时取屏幕上最前面的
+    static func currentWindow(_ windows: [CapturableWindow], front: pid_t?) -> CapturableWindow? {
+        windows.first { $0.pid == front } ?? windows.first
+    }
+
+    /// 单独截取一个窗口，被其他窗口挡住也完整；圆角和阴影与单击窗口截图一致
+    static func captureWindow(_ window: CapturableWindow?, style: WindowStyle) async throws -> (image: CGImage, size: NSSize) {
+        let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+        guard let window, let target = content.windows.first(where: { $0.windowID == window.id }) else {
+            throw NSError(domain: "SnipGo", code: 5, userInfo: [NSLocalizedDescriptionKey: "没有可以截取的窗口。"])
+        }
+        let filter = SCContentFilter(desktopIndependentWindow: target), config = SCStreamConfiguration(), scale = CGFloat(filter.pointPixelScale)
+        let size = NSSize(width: target.frame.width, height: target.frame.height)
+        config.width = Int((size.width * scale).rounded())
+        config.height = Int((size.height * scale).rounded())
+        config.showsCursor = false
+        config.ignoreShadowsSingleWindow = true
+        config.shouldBeOpaque = style == .plain
+        config.captureResolution = .best
+        let image = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config)
+        guard style != .plain, let mask = WindowShape.mask(from: image) else { return (image, size) }
+        return WindowShape.apply(mask, windowRect: CGRect(origin: .zero, size: size), to: image, pointSize: size, style: style) ?? (image, size)
     }
 
     private func rememberFrontApp() {
@@ -138,6 +172,7 @@ final class CaptureCoordinator: SelectionViewDelegate {
         case .scroll: canvas.hint = "拖拽选择要长截图的区域，松开后开始 · 单击选择窗口 · Esc 取消"
         case .recognize: canvas.hint = "拖拽选择要提取文字的区域 · 单击选择窗口 · Esc 取消"
         case .livePin: canvas.hint = "单击要实时贴出的窗口，或在窗口里拖出一块区域 · Esc 取消"
+        case .liveTranslate: canvas.hint = "拖拽选择要持续翻译的区域 · 单击选择窗口 · Esc 取消"
         default: break
         }
         let key = show(snapshots, on: canvas)
@@ -245,6 +280,17 @@ final class CaptureCoordinator: SelectionViewDelegate {
             }
             finish()
             LiveWindowPin.open(window, region: sel)
+        case .liveTranslate:
+            guard let canvas, let sel = canvas.selection else { return }
+            guard let owner = canvas.singleScreenView(for: sel) else {
+                canvas.selection = nil
+                intent = .liveTranslate
+                canvas.flash("请把区域放在同一块屏幕内")
+                return
+            }
+            let screen = owner.snapshot.screen
+            finish()
+            LiveTranslation.open(region: sel, on: screen)
         case .recognize:
             if AppSettings.recognizeCopies { recognizeAndCopy(view) } else { canvas?.barOwner?.recognizeText() }
         default: break
@@ -368,9 +414,10 @@ final class CaptureCoordinator: SelectionViewDelegate {
                 let file = try? await ImageOutput.prepare(img, pointSize: size)
                 let directory = AppSettings.outputDirectory
                 do {
-                    _ = try await ImageOutput.save(img, pointSize: size, prepared: file, directory: directory)
+                    let url = try await ImageOutput.save(img, pointSize: size, prepared: file, directory: directory)
                     outputSucceeded(file, edit: edit)
                     if !needsGuide { finish() }
+                    if let done = SavedCopy.apply(url) { CopyToast.show(done, near: NSEvent.mouseLocation) }
                 } catch {
                     if needsGuide, let file { RecentCaptures.shared.add(file, edit: edit) }
                     Self.showError("保存失败", error, level: .screenSaver)
@@ -476,6 +523,7 @@ final class CaptureCoordinator: SelectionViewDelegate {
                     let url = try await ImageOutput.save(image, pointSize: pointSize, prepared: file,
                                                          directory: directory, format: .png)
                     outputSucceeded(file)
+                    if let done = SavedCopy.apply(url) { CopyToast.show(done, near: NSEvent.mouseLocation) }
                     NSWorkspace.shared.activateFileViewerSelecting([url])
                 }
                 return

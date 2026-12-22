@@ -8,6 +8,8 @@ struct Backdrop: Codable, Equatable, Sendable {
     var radius: CGFloat = 10
     var shadow = true
     var ratio = Ratio.auto
+    /// 图片背景的编号；nil 或图片已被删掉时用预设颜色
+    var picture: String?
 
     enum Ratio: String, Codable, CaseIterable, Sendable {
         case auto = "自动", square = "1:1", classic = "4:3", wide = "16:9", tall = "9:16"
@@ -50,8 +52,18 @@ struct Backdrop: Codable, Equatable, Sendable {
         return (canvas, CGRect(origin: origin, size: size))
     }
 
-    /// 铺满底色或渐变
+    /// 铺满图片、底色或渐变
     func fill(_ ctx: CGContext, size: CGSize) {
+        if let image = picture.flatMap(BackdropPicture.image) {
+            // 等比放大到铺满，多出的部分裁掉
+            let k = max(size.width / CGFloat(image.width), size.height / CGFloat(image.height)), w = CGFloat(image.width) * k, h = CGFloat(image.height) * k
+            ctx.saveGState()
+            ctx.clip(to: CGRect(origin: .zero, size: size))
+            ctx.interpolationQuality = .high
+            ctx.draw(image, in: CGRect(x: (size.width - w) / 2, y: (size.height - h) / 2, width: w, height: h))
+            ctx.restoreGState()
+            return
+        }
         let colors = colors.map(\.cgColor)
         if colors.count > 1, let space = ctx.colorSpace, let gradient = CGGradient(colorsSpace: space, colors: colors as CFArray, locations: nil) {
             ctx.drawLinearGradient(gradient, start: CGPoint(x: 0, y: size.height), end: CGPoint(x: size.width, y: 0), options: [])
@@ -136,18 +148,7 @@ struct BackdropCardView: View {
                 if let preview = model.preview { Image(nsImage: preview).resizable().scaledToFit() } else { Color.clear }
             }
             .frame(maxWidth: .infinity).frame(height: 150)
-            LazyVGrid(columns: Array(repeating: GridItem(.fixed(34), spacing: 11), count: 6), spacing: 8) {
-                ForEach(Backdrop.presets.indices, id: \.self) { i in
-                    Button { model.value.preset = i } label: {
-                        RoundedRectangle(cornerRadius: 7)
-                            .fill(LinearGradient(colors: Backdrop(preset: i).colors.map(Color.init(nsColor:)), startPoint: .topLeading, endPoint: .bottomTrailing))
-                            .overlay(RoundedRectangle(cornerRadius: 7).strokeBorder(Color.primary.opacity(0.15), lineWidth: 0.5))
-                            .overlay(RoundedRectangle(cornerRadius: 9).strokeBorder(Color.accentColor, lineWidth: model.value.preset == i ? 2 : 0).padding(-3))
-                            .frame(width: 34, height: 26)
-                    }
-                    .buttonStyle(.plain).help(Backdrop.presets[i].name).accessibilityLabel(Backdrop.presets[i].name)
-                }
-            }
+            ScrollView { BackdropSwatches(value: $model.value).padding(3) }.frame(height: 100)
             slider("留白", value: $model.value.padding, in: 0...160)
             slider("圆角", value: $model.value.radius, in: 0...40)
             Picker("", selection: $model.value.ratio) {
@@ -179,7 +180,7 @@ struct BackdropCardView: View {
 /// 贴在选区旁的背景卡片。卡片开着时，复制、保存和钉图都带上背景。
 @MainActor
 final class BackdropCard: NSView {
-    static let size = NSSize(width: 312, height: 420)
+    static let size = NSSize(width: 312, height: 462)
     let model = BackdropModel()
     var onClose: (() -> Void)?
     var onCopy: (() -> Void)?

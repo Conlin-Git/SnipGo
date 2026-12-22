@@ -23,12 +23,20 @@ enum CaptionMaker {
         return languages.first { code.prefix(2) == $0.id.prefix(2) }?.id ?? "zh-CN"
     }
 
-    static func make(from video: URL, language: String, status: @escaping @Sendable (String) -> Void = { _ in }) async throws -> [RecordingProject.Caption] {
+    /// microphone：麦克风所在的音轨，有的话只听这一条，不受系统声音干扰
+    static func make(from video: URL, microphone: Int? = nil, language: String, status: @escaping @Sendable (String) -> Void = { _ in }) async throws -> [RecordingProject.Caption] {
         let asset = AVURLAsset(url: video)
         guard try await !asset.loadTracks(withMediaType: .audio).isEmpty else { throw Failure("这段录屏没有声音。") }
         let audio = FileManager.default.temporaryDirectory.appendingPathComponent("snipgo-caption-\(UUID().uuidString).m4a")
         defer { try? FileManager.default.removeItem(at: audio) }
-        guard let session = AVAssetExportSession(asset: asset, presetName: AVAssetExportPresetAppleM4A) else { throw Failure("无法读取声音。") }
+        var input: AVAsset = asset
+        let tracks = try await asset.loadTracks(withMediaType: .audio)
+        if let microphone, tracks.count > 1, tracks.indices.contains(microphone) {
+            let only = AVMutableComposition(), track = tracks[microphone], range = try await track.load(.timeRange)
+            try only.addMutableTrack(withMediaType: .audio, preferredTrackID: kCMPersistentTrackID_Invalid)?.insertTimeRange(range, of: track, at: range.start)
+            input = only
+        }
+        guard let session = AVAssetExportSession(asset: input, presetName: AVAssetExportPresetAppleM4A) else { throw Failure("无法读取声音。") }
         try await session.export(to: audio, as: .m4a)
         let words = try await transcribe(audio, language: language, status: status)
         let length = try await asset.load(.duration).seconds

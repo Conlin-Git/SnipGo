@@ -157,7 +157,7 @@ final class RecentCaptures: NSObject, NSTableViewDataSource, NSTableViewDelegate
             actions: [
                 .edit: { CaptureCoordinator.shared.edit(file) },
                 .copy: { [weak self] in self?.quick("已复制") { try await ImageOutput.copy(file) } },
-                .save: { [weak self] in self?.quick("已保存") { try await Self.save(file) } },
+                .save: { [weak self] in self?.quick(AppSettings.savedCopy == .none ? "已保存" : "已保存并复制\(AppSettings.savedCopy.title)") { try await Self.save(file) } },
                 .pin: { [weak self] in self?.dismissThumbnail(); Self.pin(file) },
                 .delete: { [weak self] in self?.remove(file) },
             ],
@@ -184,7 +184,7 @@ final class RecentCaptures: NSObject, NSTableViewDataSource, NSTableViewDelegate
     private static func save(_ file: CaptureFile) async throws {
         SaveLocationGuide.runIfNeeded()
         guard let (image, size) = image(file) else { throw CocoaError(.fileReadCorruptFile) }
-        _ = try await ImageOutput.save(image, pointSize: size, prepared: file)
+        SavedCopy.apply(try await ImageOutput.save(image, pointSize: size, prepared: file))
     }
 
     private static func pin(_ file: CaptureFile) {

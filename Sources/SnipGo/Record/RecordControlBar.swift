@@ -1,4 +1,5 @@
 import AppKit
+import AVFoundation
 
 /// QuickTime「新建录屏」风格的底部控制条：✕ | 录制整个屏幕 · 录制所选部分 · 录制窗口 | 选项 ⌄ · 录制
 final class RecordControlBar: NSVisualEffectView {
@@ -184,30 +185,35 @@ final class RecordControlBar: NSVisualEffectView {
         menu.addItem(.separator())
         menu.addItem(NSMenuItem.sectionHeader(title: "声音"))
         toggle("录制麦克风", AppSettings.recordMicrophone, #selector(toggleMic))
-        let source = NSMenuItem(title: "选择麦克风", action: nil, keyEquivalent: "")
-        let sources = NSMenu()
-        for (title, id) in [("系统默认", "")] + Microphone.devices.map({ ($0.localizedName, $0.uniqueID) }) {
-            let item = sources.addItem(withTitle: title, action: #selector(selectMicrophone(_:)), keyEquivalent: "")
-            item.target = self
-            item.representedObject = id
-            item.state = (AppSettings.recordMicrophoneID ?? "") == id ? .on : .off
-        }
-        source.submenu = sources
-        menu.addItem(source)
+        menu.addItem(submenu("选择麦克风", Microphone.devices, selected: AppSettings.recordMicrophoneID, #selector(selectMicrophone(_:))))
         toggle("录制系统声音", AppSettings.recordSystemAudio, #selector(toggleAudio))
         menu.addItem(.separator())
         menu.addItem(NSMenuItem.sectionHeader(title: "选项"))
         toggle("显示鼠标指针", AppSettings.recordShowCursor, #selector(toggleCursor))
         toggle("点击时显示描边圆环", AppSettings.recordShowClicks, #selector(toggleClicks))
-        toggle("录完可调整鼠标", AppSettings.recordEditableCursor, #selector(toggleEditableCursor))
+        toggle("录完可调整鼠标和摄像头", AppSettings.recordEditableCursor, #selector(toggleEditableCursor))
         toggle("显示快捷键按键", AppSettings.recordShowKeys, #selector(toggleKeys))
         toggle("显示摄像头画面", AppSettings.recordCamera, #selector(toggleCamera))
+        menu.addItem(submenu("选择摄像头", Camera.devices, selected: AppSettings.recordCameraID, #selector(selectCamera(_:))))
         menu.addItem(.separator())
         menu.addItem(NSMenuItem.sectionHeader(title: "存储位置"))
         let path = NSMenuItem(title: (AppSettings.saveDirectory.path as NSString).abbreviatingWithTildeInPath, action: nil, keyEquivalent: "")
         path.isEnabled = false
         menu.addItem(path)
         menu.popUp(positioning: nil, at: NSPoint(x: 0, y: optionsButton.bounds.height + 4), in: optionsButton)
+    }
+
+    /// 「系统默认」加上现在连着的设备
+    private func submenu(_ title: String, _ devices: [AVCaptureDevice], selected: String?, _ action: Selector) -> NSMenuItem {
+        let item = NSMenuItem(title: title, action: nil, keyEquivalent: ""), list = NSMenu()
+        for (name, id) in [("系统默认", "")] + devices.map({ ($0.localizedName, $0.uniqueID) }) {
+            let device = list.addItem(withTitle: name, action: action, keyEquivalent: "")
+            device.target = self
+            device.representedObject = id
+            device.state = (selected ?? "") == id ? .on : .off
+        }
+        item.submenu = list
+        return item
     }
 
     @objc private func selectResolution(_ item: NSMenuItem) {
@@ -217,6 +223,10 @@ final class RecordControlBar: NSVisualEffectView {
 
     @objc private func selectMP4() { AppSettings.recordsGIF = false }
     @objc private func selectGIF() { AppSettings.recordsGIF = true }
+    @objc private func selectCamera(_ item: NSMenuItem) {
+        AppSettings.recordCameraID = item.representedObject as? String
+        AppSettings.recordCamera = true
+    }
     @objc private func toggleCamera() { AppSettings.recordCamera.toggle() }
     @objc private func toggleEditableCursor() { AppSettings.recordEditableCursor.toggle() }
     @objc private func toggleKeys() {

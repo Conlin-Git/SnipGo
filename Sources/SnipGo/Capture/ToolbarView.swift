@@ -333,7 +333,7 @@ final class TextToolBarView: HUDBackgroundView {
 
     private func showRedactions(from button: NSButton) {
         let menu = NSMenu()
-        for (i, title) in ["敏感信息（电话、证件号、密钥等）", "人脸", "全部文字"].enumerated() {
+        for (i, title) in ["敏感信息（电话、证件号、密钥等）", "人脸", "整个人", "全部文字"].enumerated() {
             let item = menu.addItem(withTitle: title, action: #selector(redact(_:)), keyEquivalent: "")
             item.target = self
             item.tag = i
@@ -342,7 +342,7 @@ final class TextToolBarView: HUDBackgroundView {
     }
 
     @objc private func redact(_ item: NSMenuItem) {
-        onCommand?(.redact([.sensitive, .faces, .allText][item.tag]))
+        onCommand?(.redact([.sensitive, .faces, .people, .allText][item.tag]))
     }
 
     /// 高亮当前结果卡片对应的按钮

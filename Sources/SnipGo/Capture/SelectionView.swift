@@ -833,7 +833,7 @@ final class SelectionView: NSView {
             if finishedText { return }
             if let tool, sel.contains(p) {
                 if tool == .step {
-                    placeStep(at: p)
+                    beginStep(at: p)
                     return
                 }
                 if tool == .stamp {
@@ -882,14 +882,15 @@ final class SelectionView: NSView {
         }
     }
 
-    private func placeStep(at point: CGPoint) {
+    /// 单击放一个编号，按住拖出去则带上指向的箭头
+    private func beginStep(at point: CGPoint) {
         guard stepIndex(at: point) == nil else { return }
         let number = annotations.filter { $0.tool == .step }.count + 1
         let font = AnnotationPalette.stepFontSizes[AppSettings.annotationSize]
-        let step = Annotation(tool: .step, color: AnnotationPalette.color(AppSettings.annotationColorIndex),
-                              width: 1, points: [point], fontSize: font, number: number)
-        canvas.changeAnnotations { $0.append(step) }
-        showBars()
+        current = Annotation(tool: .step, color: AnnotationPalette.color(AppSettings.annotationColorIndex),
+                             width: 1, points: [point, point], fontSize: font, number: number)
+        drag = .drawing
+        lastDragPoint = point
     }
 
     private func placeStamp(at point: CGPoint) {
@@ -1056,7 +1057,12 @@ final class SelectionView: NSView {
                 selection = nil
             }
         case .drawing:
-            if let c = current, c.isMeaningful { canvas.changeAnnotations { $0.append(c) } }
+            if var c = current, c.isMeaningful {
+                if c.tool == .highlighter, c.variant == 0, !event.modifierFlags.contains(.command), let lines = canvas.textLines(in: selection),
+                   let snapped = HighlighterSnap.snap(c.points, to: lines) { (c.points, c.width) = snapped }
+                if c.tool == .step, c.pointer == nil { c.points = [c.points[0]] }
+                canvas.changeAnnotations { $0.append(c) }
+            }
             current = nil
         case .movingAnnotations(let index, let start, let originals, _):
             if !didDrag, originals.count == 1, originals[index]?.tool == .text, !event.modifierFlags.contains(.option) {
@@ -1384,7 +1390,7 @@ final class SelectionView: NSView {
             let found = try? await TextRecognizer.redactions(in: image, target)
             guard let self, self.selection == sel, self.canvas.revision == revision else { return }
             guard let found, !found.rects.isEmpty else {
-                self.canvas.flash(found == nil ? "识别失败，请手动打码" : target == .faces ? "没有找到人脸" : "没有找到需要打码的内容，请自行检查")
+                self.canvas.flash(found == nil ? "识别失败，请手动打码" : target == .faces ? "没有找到人脸" : target == .people ? "没有找到人物" : "没有找到需要打码的内容，请自行检查")
                 return
             }
             let scale = sel.width / CGFloat(image.width)
@@ -1632,7 +1638,18 @@ final class SelectionView: NSView {
         }
     }
 
+    /// 荧光笔要贴合文字，选中工具时先在后台认出各行的位置
+    private func findTextLines() {
+        guard let sel = selection, canvas.textLines(in: sel) == nil, let image = renderResult(translated: false, annotated: false) else { return }
+        Task { [weak self] in
+            guard let fragments = try? await TextRecognizer.recognize(image) else { return }
+            let k = sel.width / CGFloat(image.width)
+            self?.canvas.setTextLines(fragments.map { CGRect(x: sel.minX + $0.minX * k, y: sel.maxY - $0.maxY * k, width: ($0.maxX - $0.minX) * k, height: ($0.maxY - $0.minY) * k) }, in: sel)
+        }
+    }
+
     private func setTool(_ t: AnnotationTool?) {
+        if t == .highlighter { findTextLines() }
         canvas.commitPendingText()
         canvas.selectedIndex = nil
         tool = t

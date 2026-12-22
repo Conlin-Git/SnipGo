@@ -67,7 +67,7 @@ enum AnnotationTool: Int, CaseIterable, Codable {
     /// 样式行里可切换的画法，第一个是默认；空表示只有一种
     var variants: [(symbol: String, title: String)] {
         switch self {
-        case .rect: return [("square", "描边"), ("square.fill", "填充"), ("square.dashed", "虚线")]
+        case .rect: return [("square", "描边"), ("square.fill", "填充"), ("square.dashed", "虚线"), ("app", "圆角")]
         case .ellipse: return [("circle", "描边"), ("circle.fill", "填充"), ("circle.dashed", "虚线")]
         case .line: return [("minus", "实线"), ("ellipsis", "虚线")]
         case .arrow: return [("arrow.right", "单向"), ("arrow.left.and.right", "双向"), ("ellipsis", "虚线"), ("arrow.turn.up.right", "弯曲")]
@@ -76,7 +76,8 @@ enum AnnotationTool: Int, CaseIterable, Codable {
         case .stamp: return ["👍", "👎", "✅", "❌", "⭐️", "🔥", "❤️", "👀", "❗️", "❓", "🎉", "😂"].map { ($0, $0) }
         case .text: return [("textformat", "无底色"), ("a.square.fill", "带底色")]
         case .spotlight: return [("rectangle", "矩形"), ("circle", "椭圆")]
-        case .pen, .highlighter, .step, .magnifier, .ruler: return []
+        case .highlighter: return [("text.line.first.and.arrowtriangle.forward", "贴合文字行"), ("scribble", "自由涂抹")]
+        case .pen, .step, .magnifier, .ruler: return []
         }
     }
 
@@ -109,6 +110,25 @@ struct Annotation {
     var isErase: Bool { tool == .mosaic && variant == 2 }
     private var isDashed: Bool { [.rect, .ellipse, .arrow].contains(tool) && variant == 2 || tool == .line && variant == 1 }
     var isFilled: Bool { [.rect, .ellipse].contains(tool) && variant == 1 }
+    /// 圆角矩形的半径，随粗细变化
+    var cornerRadius: CGFloat {
+        guard tool == .rect, variant == 3, let a = points.first, let b = points.last else { return 0 }
+        return min(width * 3 + 4, abs(a.x - b.x) / 2, abs(a.y - b.y) / 2)
+    }
+
+    /// 编号指向的位置；离编号太近时没有箭头
+    var pointer: CGPoint? {
+        guard tool == .step, points.count > 1, let c = points.first, let p = points.last, hypot(p.x - c.x, p.y - c.y) > stepDiameter / 2 + 8 else { return nil }
+        return p
+    }
+
+    /// 编号的箭头：从圆边指向目标
+    var pointerArrow: Annotation? {
+        guard let p = pointer, let c = points.first else { return nil }
+        let length = hypot(p.x - c.x, p.y - c.y), k = (stepDiameter / 2 - 1) / length
+        return Annotation(tool: .arrow, color: color, width: max(2, fontSize * 0.15), points: [CGPoint(x: c.x + (p.x - c.x) * k, y: c.y + (p.y - c.y) * k), p])
+    }
+
     /// 虚线的线段和间隔，实线为空
     var dash: [CGFloat] { isDashed ? [width * 2.5 + 3, width * 2 + 4] : [] }
 
@@ -223,6 +243,10 @@ struct Annotation {
             return [CGPoint(x: r.minX, y: r.minY), CGPoint(x: r.maxX, y: r.minY),
                     CGPoint(x: r.maxX, y: r.maxY), CGPoint(x: r.minX, y: r.maxY)]
         case .ruler: return [a, b]
+        case .step:
+            // 还没有箭头时，手柄在右下角，拖出去就有了
+            let r = stepDiameter / 2 * 0.72 + 5
+            return [pointer ?? CGPoint(x: a.x + r, y: a.y - r)]
         default: return []
         }
     }
@@ -230,12 +254,18 @@ struct Annotation {
     /// 拖动控制点时保持不动的那一点
     func anchor(forHandle i: Int) -> CGPoint {
         let h = handles
+        if tool == .step { return points[0] }
         return h.count == 4 ? h[(i + 2) % 4] : i == 2 ? h[0] : h[1 - i]
     }
 
     func resized(handle i: Int, to p: CGPoint) -> Annotation {
         var result = self
         let fixed = anchor(forHandle: i)
+        if tool == .step {
+            result.points = [points[0], p]
+            if result.pointer == nil { result.points = [points[0]] }   // 拖回编号上就去掉箭头
+            return result
+        }
         if tool == .stamp, let c = points.first {
             // 贴纸以中心为准等比缩放
             let old = hypot(handles[i].x - c.x, handles[i].y - c.y)
@@ -298,8 +328,9 @@ struct Annotation {
             return CGPath(rect: stampBounds, transform: nil)
         case .step:
             let radius = stepDiameter / 2 + tolerance
-            return CGPath(ellipseIn: CGRect(x: a.x - radius, y: a.y - radius, width: 2 * radius, height: 2 * radius), transform: nil)
-        case .rect: path = CGPath(rect: box, transform: nil)
+            let circle = CGPath(ellipseIn: CGRect(x: a.x - radius, y: a.y - radius, width: 2 * radius, height: 2 * radius), transform: nil)
+            return pointerArrow.map { circle.union($0.hitPath) } ?? circle
+        case .rect: path = CGPath(roundedRect: box, cornerWidth: cornerRadius, cornerHeight: cornerRadius, transform: nil)
         case .ellipse, .magnifier: path = CGPath(ellipseIn: box, transform: nil)
         case .spotlight: path = AnnotationRenderer.spotlightShape(self)
         case .pen, .mosaic, .blur, .highlighter: path = AnnotationRenderer.smoothPath(points)
@@ -450,7 +481,11 @@ enum AnnotationRenderer {
         guard let p0 = a.points.first, let p1 = a.points.last else { return }
         switch a.tool {
         case .rect:
-            if a.isFilled { ctx.fill(rect(p0, p1)) } else { ctx.stroke(rect(p0, p1)) }
+            if a.isFilled { ctx.fill(rect(p0, p1)) }
+            else if a.cornerRadius > 0 {
+                ctx.addPath(CGPath(roundedRect: rect(p0, p1), cornerWidth: a.cornerRadius, cornerHeight: a.cornerRadius, transform: nil))
+                ctx.strokePath()
+            } else { ctx.stroke(rect(p0, p1)) }
         case .ellipse:
             if a.isFilled { ctx.fillEllipse(in: rect(p0, p1)) } else { ctx.strokeEllipse(in: rect(p0, p1)) }
         case .line:
@@ -486,6 +521,10 @@ enum AnnotationRenderer {
             ctx.interpolationQuality = a.tool == .blur ? .high : .none
             ctx.draw(texture, in: base.rect)
         case .step:
+            if var arrow = a.pointerArrow {
+                arrow.color = stepColor(a)
+                draw(arrow, in: ctx, masks: [], base: base)
+            }
             drawStep(a, at: p0, in: ctx)
         case .magnifier:
             drawMagnifier(a, in: ctx, masks: masks, base: base)
@@ -577,14 +616,18 @@ enum AnnotationRenderer {
         }
     }
 
+    /// 白色数字压在正红上不够清楚，编号用深一点的红
+    private static func stepColor(_ a: Annotation) -> NSColor {
+        a.color == AnnotationPalette.colors[0] ? NSColor(srgbRed: 0.79, green: 0.12, blue: 0.16, alpha: 1) : a.color
+    }
+
     private static func drawStep(_ a: Annotation, at point: CGPoint, in ctx: CGContext) {
         let diameter = a.stepDiameter
         let bounds = CGRect(x: point.x - diameter / 2, y: point.y - diameter / 2,
                             width: diameter, height: diameter)
         ctx.setFillColor(NSColor(white: 0, alpha: 0.62).cgColor)
         ctx.fillEllipse(in: bounds)
-        let isRed = a.color == AnnotationPalette.colors[0]
-        let fill = isRed ? NSColor(srgbRed: 0.79, green: 0.12, blue: 0.16, alpha: 1) : a.color
+        let isRed = a.color == AnnotationPalette.colors[0], fill = stepColor(a)
         ctx.setFillColor(fill.cgColor)
         ctx.fillEllipse(in: bounds.insetBy(dx: 0.75, dy: 0.75))
 

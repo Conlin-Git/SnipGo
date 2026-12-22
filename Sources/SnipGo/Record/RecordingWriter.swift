@@ -99,6 +99,11 @@ final class RecordingWriter: NSObject, SCStreamOutput, @unchecked Sendable {
         NSError(domain: "SnipGo.Recording", code: 1, userInfo: [NSLocalizedDescriptionKey: message])
     }
 
+    /// 各条音轨的来源，顺序与文件里的一致
+    var sounds: [RecordingInfo.Sound] {
+        [(SCStreamOutputType.audio, RecordingInfo.Sound.system), (.microphone, .microphone)].compactMap { audio[$0.0] == nil ? nil : $0.1 }
+    }
+
     /// 视频零点对应的系统时钟（已扣除暂停）；写完后再读
     var origin: CMTime? { queue.sync { firstTime } }
 
