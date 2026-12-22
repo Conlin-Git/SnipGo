@@ -257,8 +257,28 @@ final class SelectionView: NSView {
 
     // MARK: - 绘制
 
+    /// 上次画尺寸标签的位置，选区变了要擦掉
+    private var drawnLabel = CGRect.null
+
+    func redrawSelection(from old: CGRect, to new: CGRect) {
+        let area = changedArea(from: old, to: new)
+        if !area.isNull { setNeedsDisplay(area) }
+    }
+
+    /// 选区变化影响到的范围：新旧选区和尺寸标签附近；都不在这块屏幕上时为空
+    func changedArea(from old: CGRect, to new: CGRect) -> CGRect {
+        var area = drawnLabel
+        for r in [old, new] {
+            let shown = toView(r).insetBy(dx: -8, dy: -8)   // 边框和节点比选区大一圈
+            if shown.intersects(bounds) { area = area.union(shown) }
+        }
+        if canvas.labelOwner === self { area = area.union(sizeLabel(new).box) }
+        return area.isNull ? area : area.insetBy(dx: -1, dy: -1).integral
+    }
+
     override func draw(_ dirtyRect: NSRect) {
         guard let ctx = NSGraphicsContext.current?.cgContext else { return }
+        drawnLabel = .null
         let hole: CGRect? = (selection ?? (isScrolling ? nil : hoverRect)).map(toView)
 
         // 遮罩
@@ -281,7 +301,7 @@ final class SelectionView: NSView {
                 current.tool == .spotlight || annotations.contains { $0.tool == .spotlight || current.tool == .magnifier && $0.tool.hides }
             } ?? false
             if let current, together { draw(canvas.visibleAnnotations + [current], in: ctx, selection: sel) }
-            else if dirtyRect.intersects(sel) { drawCommitted(in: ctx, selection: sel) }
+            else if dirtyRect.intersects(toView(sel)) { drawCommitted(in: ctx, selection: sel) }
             let shown = canvas.visibleAnnotations
             for i in canvas.selectedIndices where canvas.editingTextIndex == nil {
                 let item = shown[i], primary = i == canvas.selectedIndex && canvas.selectedIndices.count == 1
@@ -425,6 +445,7 @@ final class SelectionView: NSView {
 
     private func drawSizeLabel(_ sel: CGRect) {
         let (box, text, attrs) = sizeLabel(sel)
+        drawnLabel = box
         (mode == .record ? NSColor(white: 0.15, alpha: 0.85) : NSColor(white: 1, alpha: 0.95)).setFill()   // 截图：白底深色字
         NSBezierPath(roundedRect: box, xRadius: 5, yRadius: 5).fill()
         (text as NSString).draw(at: CGPoint(x: box.minX + 6, y: box.minY + 3), withAttributes: attrs)
@@ -627,16 +648,7 @@ final class SelectionView: NSView {
         let p = location(event), inView = toView(p)
         canvas.cursor = p
         if selection == nil, !isScrolling {
-            let target = canvas.windows.first(where: { $0.rect.contains(p) })
-            if mode == .screenshot, AppSettings.picksElements, let target, ElementPicker.isTrusted {
-                // 结果稍后返回，先沿用仍包含鼠标的范围，避免闪回整个窗口
-                if hoverRect.map({ !$0.contains(p) }) ?? true { hoverRect = target.rect.intersection(canvas.unionRect) }
-                canvas.picker.onChange = { [weak self] in self?.showElements($0) }
-                canvas.picker.look(at: p, in: target)
-            } else {
-                canvas.elements = []
-                hoverRect = target?.rect.intersection(canvas.unionRect) ?? (canvas.recordPicksWindow ? nil : imageRect)
-            }
+            updateHover(at: p)
             NSCursor.crosshair.set()
         } else if let sel = selection {
             // 鼠标在工具栏、按钮、结果卡片等子视图上时，光标交给子视图（按钮显示手形）
@@ -659,6 +671,20 @@ final class SelectionView: NSView {
             } else {
                 NSCursor.arrow.set()
             }
+        }
+    }
+
+    /// 找出鼠标下的窗口或控件，单击时选中它
+    func updateHover(at p: CGPoint) {
+        let target = canvas.windows.first(where: { $0.rect.contains(p) })
+        if mode == .screenshot, AppSettings.picksElements, let target, ElementPicker.isTrusted {
+            // 结果稍后返回，先沿用仍包含鼠标的范围，避免闪回整个窗口
+            if hoverRect.map({ !$0.contains(p) }) ?? true { hoverRect = target.rect.intersection(canvas.unionRect) }
+            canvas.picker.onChange = { [weak self] in self?.showElements($0) }
+            canvas.picker.look(at: p, in: target)
+        } else {
+            canvas.elements = []
+            hoverRect = target?.rect.intersection(canvas.unionRect) ?? (canvas.recordPicksWindow ? nil : imageRect)
         }
     }
 
@@ -767,11 +793,7 @@ final class SelectionView: NSView {
         var updated = annotations
         guard updated.indices.contains(sender.tag), updated[sender.tag].tool == .step else { return }
         updated.remove(at: sender.tag)
-        var next = 1
-        for index in updated.indices where updated[index].tool == .step {
-            updated[index].number = next
-            next += 1
-        }
+        CaptureCanvas.renumber(&updated)
         canvas.changeAnnotations { $0 = updated }
         showBars()
     }
@@ -878,6 +900,11 @@ final class SelectionView: NSView {
             if tool == nil, annotations.isEmpty {
                 // 在选区外拖拽：重新选择（可以在另一块屏幕上）
                 selection = nil
+                if mode == .screenshot {
+                    // 有选区时没有跟踪鼠标，记着的可能还是之前的窗口
+                    if let old = hoverRect, canvas.windows.first(where: { $0.rect.contains(p) })?.rect.contains(old) != true { hoverRect = nil }
+                    updateHover(at: p)
+                }
                 drag = .creating(start: p)
                 canvas.isAdjusting = true
                 hideBars()
@@ -1271,6 +1298,15 @@ final class SelectionView: NSView {
     }
 
     override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        // 焦点在结果卡片内：⌘C 复制文字，其余（⌘A / ⌘V / ⌘Z 等）交给文本框
+        if let card = textCard, !card.isHidden, card.containsFirstResponder {
+            if event.modifierFlags.intersection([.command, .shift, .option, .control]) == .command,
+               event.charactersIgnoringModifiers?.lowercased() == "c" {
+                card.copyText()
+                return true
+            }
+            return super.performKeyEquivalent(with: event)
+        }
         // ⌘A：选中所有屏幕（同时截取多块屏幕）
         if mode == .screenshot, !isScrolling, !canvas.hasPendingText, annotations.isEmpty, magnification == 1,
            event.modifierFlags.intersection([.command, .shift, .option, .control]) == .command,
@@ -1280,15 +1316,6 @@ final class SelectionView: NSView {
             showBars()
             delegate?.selectionViewDidSelect(self)
             return true
-        }
-        // 焦点在结果卡片内：⌘C 复制文字，其余（⌘A / ⌘V / ⌘Z 等）交给文本框
-        if let card = textCard, !card.isHidden, card.containsFirstResponder {
-            if event.modifierFlags.intersection([.command, .shift, .option, .control]) == .command,
-               event.charactersIgnoringModifiers?.lowercased() == "c" {
-                card.copyText()
-                return true
-            }
-            return super.performKeyEquivalent(with: event)
         }
         guard !canvas.hasPendingText, event.modifierFlags.contains(.command), selection != nil else {
             return super.performKeyEquivalent(with: event)
@@ -1728,7 +1755,7 @@ final class SelectionView: NSView {
         }
         for view in canvas.views {
             view.styleBar?.refresh(tool: activeStyleTool, selected: canvas.selectedAnnotation)
-            view.toolbar?.setUndoEnabled(canvas.canUndo)
+            view.toolbar?.setUndoEnabled(canvas.canUndo || canvas.canRestoreCut)
         }
     }
 

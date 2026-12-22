@@ -52,6 +52,9 @@ public enum SensitiveText {
         }
     }
 
+    private static let secretName = #"(?:密码|口令|密钥|验证码|password|passwd|\bpwd|secret(?:[ _-]?key)?|token|api[ _-]?key|access[ _-]?key)"#
+    private static let placeholders: Set<String> = ["null", "none", "true", "false", "undefined", "string", "number", "boolean", "required", "optional", "password", "token", "secret"]
+
     /// 按顺序匹配，先命中的优先（身份证号也满足银行卡的位数）
     nonisolated(unsafe) private static let rules: [Rule] = [
         // 居民身份证：地区码 + 出生日期 + 顺序码
@@ -60,7 +63,10 @@ public enum SensitiveText {
         // 常见平台的密钥前缀
         Rule(.secret, #"\b(?:sk|pk|rk)[-_][A-Z0-9_-]{16,}|\bgh[pousr]_[A-Z0-9]{20,}|\bgithub_pat_[A-Z0-9_]{20,}|\bglpat-[A-Z0-9_-]{16,}|\bxox[abeprs]-[A-Z0-9-]{10,}|\bAKIA[0-9A-Z]{16}\b|\bAIza[A-Z0-9_-]{30,}|\beyJ[A-Z0-9_-]{10,}\.[A-Z0-9_-]{5,}(?:\.[A-Z0-9_-]+)?"#),
         // 「密码：xxx」只打值；值里有汉字多半是说明文字
-        Rule(.secret, #"(?:密码|口令|密钥|验证码|password|passwd|\bpwd|secret|token|api[ _-]?key|access[ _-]?key)\s*[:：=]\s*[¦\s]*["']?([^\s¦"'\u3000-\u303F\u4E00-\u9FFF\uFF00-\uFFEF]{4,})"#, group: 1),
+        Rule(.secret, secretName + #"\s*[:：=]\s*[¦\s]*["']?([^\s¦"'\u3000-\u303F\u4E00-\u9FFF\uFF00-\uFFEF]{4,})"#, group: 1),
+        // JSON 等带引号的键，值也要带引号；null、数字和占位的类型名不算
+        Rule(.secret, secretName + #"["'“”‘’]\s*[:：=]\s*[¦\s]*["'“”‘’]([^\s¦"'“”‘’\u3000-\u303F\u4E00-\u9FFF\uFF00-\uFFEF]{4,})(?=["'“”‘’]|\s*$)"#, group: 1, accepts: { !placeholders.contains($0.lowercased()) }),
+        Rule(.secret, #"\bauthorization["'“”‘’]?\s*[:：=]\s*["'“”‘’]?(?:bearer|basic|token)[¦\s]+([A-Z0-9._~+/=-]{8,})"#, group: 1, accepts: isCredential),
         Rule(.email, #"[A-Z0-9._%+-]+@[A-Z0-9-]+(?:\.[A-Z0-9-]+)+"#),
         // 中国大陆手机、座机，带国家码的号码，北美写法
         Rule(.phone, #"(?<![0-9.])(?:\+?86[\s-]?)?1[3-9][0-9][\s-]?[0-9]{4}[\s-]?[0-9]{4}(?![0-9])"#),
@@ -118,6 +124,11 @@ public enum SensitiveText {
             }
         }
         return result
+    }
+
+    /// 请求头里的凭据总带数字或大小写混排，普通单词和 YOUR_TOKEN 这类占位不算
+    static func isCredential(_ text: String) -> Bool {
+        text.count >= 32 || text.contains(where: \.isNumber) || text.contains(where: \.isLowercase) && text.dropFirst().contains(where: \.isUppercase)
     }
 
     /// 连写的号码要通过 Luhn 校验；按四位分组书写的，识别错一位也照样打码

@@ -74,6 +74,34 @@ final class RecordingProjectTests: XCTestCase {
         XCTAssertEqual(english.map(\.text), ["Hello world."])
     }
 
+    /// macOS 15 的语音识别接口没法在这里实跑，只验证取消和交回结果的规则
+    func testCancellingSpeechRecognitionEndsAtOnce() async {
+        func run(_ job: CaptionMaker.SpeechJob, _ begin: @escaping () -> () -> Void) async throws -> [CaptionMaker.Word] {
+            try await withTaskCancellationHandler { try await withCheckedThrowingContinuation { job.start($0, begin) } } onCancel: { job.cancel() }
+        }
+        let word = CaptionMaker.Word(start: 0, end: 1, text: "好")
+        // 正常识别完；多余的回调不会再交回一次
+        let normal = CaptionMaker.SpeechJob()
+        let words = try? await run(normal) {
+            DispatchQueue.global().async { normal.finish(.success([word])); normal.finish(.failure(CocoaError(.fileReadUnknown))) }
+            return {}
+        }
+        XCTAssertEqual(words, [word])
+        // 识别要很久，中途取消
+        let slow = CaptionMaker.SpeechJob(), stopped = expectation(description: "停止识别"), start = Date()
+        let task = Task { try await run(slow) { { stopped.fulfill() } } }
+        try? await Task.sleep(for: .milliseconds(100))
+        task.cancel()
+        do { _ = try await task.value; XCTFail("应当取消") } catch { XCTAssertTrue(error is CancellationError) }
+        await fulfillment(of: [stopped], timeout: 2)
+        XCTAssertLessThan(Date().timeIntervalSince(start), 2)
+        slow.finish(.success([word]))   // 晚到的结果
+        // 还没开始就取消
+        let early = CaptionMaker.SpeechJob()
+        early.cancel()
+        do { _ = try await run(early) { XCTFail("不该开始"); return {} }; XCTFail("应当取消") } catch { XCTAssertTrue(error is CancellationError) }
+    }
+
     func testSRTFollowsTheEditedTimeline() {
         var project = RecordingProject(length: 10)
         project.captions = [.init(start: 1, end: 2, text: "开头"), .init(start: 4.5, end: 5.5, text: "剪掉"), .init(start: 7, end: 8, text: "结尾")]

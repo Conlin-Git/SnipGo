@@ -312,7 +312,7 @@ final class RecordingEditorModel: ObservableObject {
         run("正在生成 GIF…") { report in
             var silent = package.project
             silent.muted = true
-            let draft = try await RecordingExporter.export(package, project: silent, nextTo: target) { report($0 * 0.5) }
+            let draft = try await RecordingExporter.export(package, project: silent, nextTo: target, full: false) { report($0 * 0.5) }
             defer { try? FileManager.default.removeItem(at: draft) }
             let gif = ImageOutput.uniqueURL(ext: "gif")
             try await GIFExporter.export(draft, to: gif) { report(0.5 + $0 * 0.5) }

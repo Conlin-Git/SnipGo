@@ -19,6 +19,8 @@ struct RecordingInfo: Codable, Equatable, Sendable {
     var sounds: [Sound]?
     /// 有值时摄像头画面在单独的文件里；数值是它的第一帧对应的录像时间
     var camera: Double?
+    /// 录制时设定的帧率；旧工程里没有，按视频的平均帧率估计
+    var rate: Int?
 
     enum Sound: String, Codable, Sendable {
         case system, microphone
@@ -63,12 +65,12 @@ struct RecordingRenderer: @unchecked Sendable {
     private let camera: (box: CGRect, mask: CIImage, rim: CIImage)?
     private static let ring = makeRing()
 
-    init(project: RecordingProject, info: RecordingInfo, size: CGSize) {
+    init(project: RecordingProject, info: RecordingInfo, size: CGSize, limit: CGFloat = RecordingCompositor.limit) {
         self.project = project
         self.size = size
         density = info.density
         clicks = info.clicks
-        (render, content) = RecordingCompositor.layout(for: size, backdrop: project.backdrop, density: info.density)
+        (render, content) = RecordingCompositor.layout(for: size, backdrop: project.backdrop, density: info.density, limit: limit)
         let path = info.cursor.map { CursorPath($0, smooth: project.cursor.smooth, clicks: info.clicks) }
         self.path = path
         zoom = ZoomTrack(zooms: project.zooms, clicks: info.clicks, pointer: path.map { path in { path.position(at: $0) ?? CGPoint(x: 0.5, y: 0.5) } })
@@ -272,14 +274,17 @@ final class RecordingLayerCompositor: NSObject, AVVideoCompositing, @unchecked S
 }
 
 enum RecordingCompositor {
-    /// 输出尺寸和画面所在位置（像素，左下角为原点）。宽高取偶数，长边不超过 3840，H.264 编码器才能处理。
-    static func layout(for size: CGSize, backdrop: Backdrop?, density: CGFloat) -> (render: CGSize, content: CGRect) {
+    /// 长边不超过 3840，H.264 编码器才能处理
+    static let limit: CGFloat = 3840
+
+    /// 输出尺寸和画面所在位置（像素，左下角为原点）。宽高取偶数，长边不超过 limit。
+    static func layout(for size: CGSize, backdrop: Backdrop?, density: CGFloat, limit: CGFloat = limit) -> (render: CGSize, content: CGRect) {
         var canvas = size, content = CGRect(origin: .zero, size: size)
         if var backdrop {
             backdrop.padding *= density
             (canvas, content) = backdrop.layout(for: size)
         }
-        let k = min(1, 3840 / max(canvas.width, canvas.height))
+        let k = min(1, limit / max(canvas.width, canvas.height))
         let render = CGSize(width: max(2, (canvas.width * k / 2).rounded() * 2), height: max(2, (canvas.height * k / 2).rounded() * 2))
         return (render, CGRect(x: (content.minX * k).rounded(), y: (content.minY * k).rounded(), width: (content.width * k).rounded(), height: (content.height * k).rounded()))
     }
@@ -293,13 +298,19 @@ enum RecordingCompositor {
             let available = try await track.load(.timeRange)
             guard let copy = result.addMutableTrack(withMediaType: track.mediaType, preferredTrackID: kCMPersistentTrackID_Invalid)
             else { throw RecordingWriter.error("无法创建媒体轨道。") }
-            for (clip, start) in zip(project.clips, project.starts) {
-                let part = CMTimeRange(start: time(clip.start - offset), end: time(clip.end - offset)).intersection(available)
+            // 各片段的边界统一取整，前一段的终点就是后一段的起点；分别取整会差出 1/60000 秒的缝，缝里取不到画面
+            let edges = (project.starts + [project.duration]).map(time)
+            for (i, clip) in project.clips.enumerated() {
+                let from = time(clip.start - offset), length = clip.speed == 1 ? edges[i + 1] - edges[i] : time(clip.end - offset) - from
+                let whole = CMTimeRange(start: from, duration: length), part = whole.intersection(available)
                 guard part.duration > .zero else { continue }
-                let at = time(start + (part.start.seconds + offset - clip.start) / clip.speed)
+                let at = part.start == whole.start ? edges[i] : time(edges[i].seconds + (part.start - whole.start).seconds / clip.speed)
                 try copy.insertTimeRange(part, of: track, at: at)
-                if clip.speed != 1 {
-                    copy.scaleTimeRange(CMTimeRange(start: at, duration: part.duration), toDuration: time(part.duration.seconds / clip.speed))
+                // 录像末尾的取整误差也补齐；这条轨道中途才开始或提前结束时照实留空
+                let reaches = (whole.end - part.end).seconds < 0.002
+                let end = reaches ? edges[i + 1] : at + time(part.duration.seconds / clip.speed)
+                if clip.speed != 1 || (reaches && track.mediaType == .video && i < project.clips.count - 1 && at + part.duration != end) {
+                    copy.scaleTimeRange(CMTimeRange(start: at, duration: part.duration), toDuration: end - at)
                 }
             }
         }
@@ -325,11 +336,47 @@ enum RecordingCompositor {
         return mix
     }
 
-    static func effects(for timeline: AVAsset, project: RecordingProject, info: RecordingInfo) async throws -> AVVideoComposition? {
+    /// 成片的编码、帧率和长边上限
+    struct Output: Equatable {
+        var hevc = false
+        var rate: Int
+        var limit = RecordingCompositor.limit
+    }
+
+    /// 存成片时保住录制的帧率。预览、GIF 和没有记帧率的旧工程仍按平均帧率估计；静止画面会把它拉低，录的是 60 帧也可能只算出 20。
+    static func output(for timeline: AVAsset, project: RecordingProject, info: RecordingInfo) async throws -> Output {
+        guard let track = try await timeline.loadTracks(withMediaType: .video).first else { return Output(rate: 30) }
+        let (size, average) = try await track.load(.naturalSize, .nominalFrameRate)
+        return output(size: size, average: average, project: project, info: info)
+    }
+
+    static func output(size: CGSize, average: Float, project: RecordingProject, info: RecordingInfo) -> Output {
+        let estimated = estimate(average, info)
+        guard let recorded = info.rate else { return Output(rate: estimated) }
+        // 录像本身就超过 3840 时按原来的大小存
+        let limit = max(limit, size.width, size.height), render = layout(for: size, backdrop: project.backdrop, density: info.density, limit: limit).render
+        // 只剪切时没有固定帧率，按录像本身的平均帧率算
+        let needed = draws(project, info) ? Double(recorded) : Double(average)
+        return Output(hevc: needsHEVC(render, rate: needed), rate: max(estimated, recorded), limit: limit)
+    }
+
+    private static func estimate(_ average: Float, _ info: RecordingInfo) -> Int { average > 70 ? 120 : average > 35 || info.needsRendering ? 60 : 30 }
+
+    /// 何时改用 HEVC 只看这里。系统的 H.264 预设到 5.1 级为止，实测每秒超过 983040 个宏块就把帧率减半再减半，
+    /// 例如 3024×1964 的 60 帧变 30 帧。界限略低一点；1080p 120 帧、1440p 60 帧和 4K 30 帧都在界内，继续用 H.264。
+    /// 长边超过 3840 时 H.264 预设会缩小画面，也改用 HEVC。
+    static func needsHEVC(_ size: CGSize, rate: Double) -> Bool { max(size.width, size.height) > limit || (size.width / 16).rounded(.up) * (size.height / 16).rounded(.up) * rate > 980_000 }
+
+    /// 要逐帧合成，而不只是剪切、变速
+    private static func draws(_ project: RecordingProject, _ info: RecordingInfo) -> Bool {
+        info.needsRendering || !project.zooms.isEmpty || project.backdrop != nil || (project.showsCaptions && !project.captions.isEmpty) || !project.titles.isEmpty
+    }
+
+    static func effects(for timeline: AVAsset, project: RecordingProject, info: RecordingInfo, output: Output? = nil) async throws -> AVVideoComposition? {
         let videos = try await timeline.loadTracks(withMediaType: .video)
         guard let track = videos.first else { return nil }
         let (size, rate) = try await track.load(.naturalSize, .nominalFrameRate)
-        let renderer = RecordingRenderer(project: project, info: info, size: size)
+        let renderer = RecordingRenderer(project: project, info: info, size: size, limit: output?.limit ?? limit)
         guard renderer.isNeeded || videos.count > 1 else { return nil }
         let composition: AVMutableVideoComposition
         if videos.count > 1 {
@@ -345,7 +392,7 @@ enum RecordingCompositor {
         composition.renderSize = renderer.render
         // 静止画面的录像帧数很少，按原帧率合成时缩放和指针会一卡一卡，改用固定帧率
         composition.sourceTrackIDForFrameTiming = kCMPersistentTrackID_Invalid
-        composition.frameDuration = CMTime(value: 1, timescale: rate > 70 ? 120 : rate > 35 || info.needsRendering ? 60 : 30)
+        composition.frameDuration = CMTime(value: 1, timescale: CMTimeScale(output?.rate ?? estimate(rate, info)))
         return composition
     }
 

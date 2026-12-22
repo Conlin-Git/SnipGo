@@ -100,6 +100,60 @@ final class RecordingExportTests: XCTestCase {
         XCTAssertEqual(try decode(gif).reduce(0) { $0 + $1.delay }, 1, accuracy: 0.06)
     }
 
+    /// 按给定的时刻放方块；第 n 格的左边缘在 20 + 40n
+    private func makeSteps(_ steps: [(time: Double, cell: Int)], length: Double) async throws -> URL {
+        let url = folder.appending(path: "\(UUID().uuidString).mp4"), writer = try RecordingWriter(url: url, width: 640, height: 360, fps: 60, color: .rec709, pointer: nil, systemAudio: false, microphone: false) { XCTFail("\($0)") }
+        for (time, cell) in steps {
+            let frame = RecordingLayersTests.buffer(640, 360) { ctx in
+                ctx.setFillColor(CGColor(gray: 1, alpha: 1)); ctx.fill(CGRect(x: 0, y: 0, width: 640, height: 360))
+                ctx.setFillColor(CGColor(srgbRed: 0.8, green: 0, blue: 0, alpha: 1)); ctx.fill(CGRect(x: 20 + cell * 40, y: 100, width: 40, height: 100))
+            }
+            writer.queue.sync { writer.appendScreen(frame, at: CMTime(seconds: 100 + time, preferredTimescale: 60_000)) }
+            try await Task.sleep(for: .milliseconds(12))
+        }
+        try await writer.finish(at: CMTime(seconds: 100 + length, preferredTimescale: 60_000))
+        return url
+    }
+
+    private func cells(_ gif: URL) throws -> [(cell: Int, delay: Double)] {
+        try decode(gif).map { frame in
+            let pixels = SmartPixels(frame.image), left = (0..<640).first { pixels.green(at: $0, 210) < 110 } ?? -1
+            return (Int((Double(left - 20) / 40).rounded()), frame.delay)
+        }
+    }
+
+    func testGIFStopsOnTheLastPicture() async throws {
+        let gif = folder.appending(path: "s.gif")
+        // 一次操作带来两帧变化：先到第 5 格，1/60 秒后到第 12 格，然后静止
+        try await GIFExporter.export(try await makeSteps([(0, 0), (1, 5), (1 + 1.0 / 60, 12), (3, 2)], length: 4), to: gif, framesPerSecond: 15)
+        let found = try cells(gif)
+        XCTAssertEqual(found.map(\.cell), [0, 5, 12, 2])
+        for (delay, expected) in zip(found.map(\.delay), [1, 0.07, 1.93, 1]) { XCTAssertEqual(delay, expected, accuracy: 0.03, "\(found)") }
+        // 停到结尾也一样
+        try await GIFExporter.export(try await makeSteps([(0, 0), (1, 5), (1 + 1.0 / 60, 12)], length: 1.5), to: gif, framesPerSecond: 15)
+        XCTAssertEqual(try cells(gif).map(\.cell), [0, 5, 12])
+        // 又变回原样时不多写一帧
+        try await GIFExporter.export(try await makeSteps([(0, 0), (1, 5), (1 + 1.0 / 60, 5), (3, 2)], length: 4), to: gif, framesPerSecond: 15)
+        XCTAssertEqual(try cells(gif).map(\.cell), [0, 5, 2])
+    }
+
+    func testGIFOfSteadyMotionIsUnchanged() async throws {
+        let gif = folder.appending(path: "m.gif")
+        for source in [60, 30, 24] {
+            let video = try await makeSteps((0..<source).map { (Double($0) / Double(source), $0 % 15) }, length: 1)
+            for rate in [10, 15, 20] {
+                try await GIFExporter.export(video, to: gif, framesPerSecond: rate)
+                let found = try cells(gif), step = Double(source) / Double(rate)
+                // 每隔若干帧取一帧，与以前相同
+                var expected: [Int] = [], last = -1.0
+                for n in 0..<source where last < 0 || (Double(n) - last) >= step * 0.95 { expected.append(n % 15); last = Double(n) }
+                XCTAssertEqual(found.count, expected.count, accuracy: 1, "\(source) 帧转 \(rate) 帧")
+                XCTAssertEqual(Array(found.map(\.cell).prefix(expected.count - 1)), Array(expected.dropLast()))
+                XCTAssertEqual(found.reduce(0) { $0 + $1.delay }, 1, accuracy: 1 / Double(rate))
+            }
+        }
+    }
+
     /// 所有窗口都能建起来并关掉；设置了 SNIPGO_SNAPSHOTS 时存一份界面图
     @MainActor
     func testWindowsOpenAndClose() async throws {

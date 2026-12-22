@@ -95,18 +95,43 @@ enum CaptionMaker {
         request.requiresOnDeviceRecognition = true
         request.shouldReportPartialResults = false
         request.addsPunctuation = true
-        return try await withCheckedThrowingContinuation { done in
-            var finished = false
-            recognizer.recognitionTask(with: request) { result, error in
-                guard !finished else { return }
-                if let result, result.isFinal {
-                    finished = true
-                    done.resume(returning: result.bestTranscription.segments.map { Word(start: $0.timestamp, end: $0.timestamp + $0.duration, text: $0.substring) })
-                } else if let error {
-                    finished = true
-                    done.resume(throwing: error)
+        let job = SpeechJob()
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { done in
+                job.start(done) {
+                    let task = recognizer.recognitionTask(with: request) { result, error in
+                        if let result, result.isFinal {
+                            job.finish(.success(result.bestTranscription.segments.map { Word(start: $0.timestamp, end: $0.timestamp + $0.duration, text: $0.substring) }))
+                        } else if let error { job.finish(.failure(error)) }
+                    }
+                    return { [recognizer] in withExtendedLifetime(recognizer) { task.cancel() } }
                 }
             }
+        } onCancel: { job.cancel() }
+    }
+
+    /// 只交回一次结果。取消时马上结束等待，晚到的识别结果不再理会。
+    final class SpeechJob: @unchecked Sendable {
+        private let lock = NSLock()
+        private var done: CheckedContinuation<[Word], Error>?
+        private var stop: (() -> Void)?
+        private var cancelled = false
+
+        /// begin 开始识别并返回停止的办法
+        func start(_ done: CheckedContinuation<[Word], Error>, _ begin: () -> () -> Void) {
+            guard lock.withLock({ if !cancelled { self.done = done }; return !cancelled }) else { done.resume(throwing: CancellationError()); return }
+            let stop = begin()
+            if lock.withLock({ if !cancelled { self.stop = stop }; return cancelled }) { stop() }
+        }
+
+        func finish(_ result: Result<[Word], Error>) {
+            let done = lock.withLock { defer { self.done = nil; stop = nil }; return self.done }
+            done?.resume(with: result)
+        }
+
+        func cancel() {
+            lock.withLock { cancelled = true; return stop }?()
+            finish(.failure(CancellationError()))
         }
     }
 

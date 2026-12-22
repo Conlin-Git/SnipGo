@@ -85,8 +85,11 @@ enum RecordingStore {
 }
 
 enum RecordingExporter {
+    static var hevcPreset = AVAssetExportPresetHEVCHighestQuality
+
     /// 导出成片到 target 同目录的临时文件。没有任何改动时直接复制；否则重新编码，剪掉的画面不会留在文件里。
-    static func export(_ package: RecordingPackage, project: RecordingProject? = nil, nextTo target: URL,
+    /// full 为 false 时只供转成 GIF，不必保留录制的帧率。
+    static func export(_ package: RecordingPackage, project: RecordingProject? = nil, nextTo target: URL, full: Bool = true,
                        progress: @escaping @Sendable (Double) -> Void = { _ in }) async throws -> URL {
         let project = project ?? package.project
         let draft = target.deletingLastPathComponent().appendingPathComponent(".snipgo-\(UUID().uuidString).mp4")
@@ -97,20 +100,28 @@ enum RecordingExporter {
         }
         let camera = package.cameraAsset
         let timeline = try await RecordingCompositor.timeline(asset, camera: camera, project: project)
-        guard let session = AVAssetExportSession(asset: timeline, presetName: AVAssetExportPresetHighestQuality) else { throw RecordingWriter.error("无法导出视频。") }
-        session.videoComposition = try await RecordingCompositor.effects(for: timeline, project: project, info: package.info)
-        session.audioMix = try await RecordingCompositor.mix(for: timeline, project: project)
-        session.audioTimePitchAlgorithm = .spectral   // 变速不变调
-        session.shouldOptimizeForNetworkUse = true
-        let monitor = Task {
-            for await state in session.states(updateInterval: 0.2) {
-                if case .exporting(let value) = state { progress(value.fractionCompleted) }
+        func write(_ output: RecordingCompositor.Output?) async throws {
+            guard let session = AVAssetExportSession(asset: timeline, presetName: output?.hevc == true ? hevcPreset : AVAssetExportPresetHighestQuality) else { throw RecordingWriter.error("无法导出视频。") }
+            session.videoComposition = try await RecordingCompositor.effects(for: timeline, project: project, info: package.info, output: output)
+            session.audioMix = try await RecordingCompositor.mix(for: timeline, project: project)
+            session.audioTimePitchAlgorithm = .spectral   // 变速不变调
+            session.shouldOptimizeForNetworkUse = true
+            let monitor = Task {
+                for await state in session.states(updateInterval: 0.2) {
+                    if case .exporting(let value) = state { progress(value.fractionCompleted) }
+                }
+            }
+            defer { monitor.cancel(); withExtendedLifetime((asset, camera?.asset)) {} }
+            do { try await session.export(to: draft, as: .mp4) } catch {
+                try? FileManager.default.removeItem(at: draft)
+                throw error
             }
         }
-        defer { monitor.cancel(); withExtendedLifetime((asset, camera?.asset)) {} }
-        do { try await session.export(to: draft, as: .mp4) } catch {
-            try? FileManager.default.removeItem(at: draft)
-            throw error
+        let output = full ? try await RecordingCompositor.output(for: timeline, project: project, info: package.info) : nil
+        do { try await write(output) } catch {
+            // 这台 Mac 不能用 HEVC 时退回 H.264，帧率会低一些，但不能存不了
+            guard output?.hevc == true, !(error is CancellationError), !Task.isCancelled else { throw error }
+            try await write(nil)
         }
         return draft
     }

@@ -123,16 +123,21 @@ final class TextPanelModel: ObservableObject {
 
     private func recognize(_ image: CGImage) async {
         do {
-            let fragments = try await TextRecognizer.recognize(image)
-            recognized = TextLayout.analyze(fragments)
+            let fragments = try await TextRecognizer.recognize(image), layout = await Self.layOut(fragments)
+            recognized = layout.text
             onRecognized?(fragments)
-            table = TextLayout.tableRows(fragments)
+            table = layout.table
             sourceText = recognized.text
         } catch {
             recognizeError = "识别失败：\(error.localizedDescription)"
         }
         isRecognizing = false
         if mode == .translate { startTranslation() }
+    }
+
+    /// 长截图可能有上千行，排版放到后台。每张卡片只识别一次，不会有先后两次结果互相覆盖。
+    nonisolated static func layOut(_ fragments: [TextFragment]) async -> (text: RecognizedText, table: [[String]]) {
+        await Task.detached(priority: .userInitiated) { (TextLayout.analyze(fragments), TextLayout.tableRows(fragments)) }.value
     }
 
     private func loadTargetOptions() async {
@@ -172,7 +177,7 @@ final class TextPanelModel: ObservableObject {
         }
         guard !groups.isEmpty else {
             isTranslating = false
-            translatedText = ""
+            clearTranslation()
             translateError = source == nil ? "没有需要翻译的文字"
                 : "原文已经是\(TranslateLanguages.displayName(target))，请换一种目标语言"
             return
@@ -188,13 +193,20 @@ final class TextPanelModel: ObservableObject {
             guard run == translationRun else { return }
             guard !available.isEmpty else {
                 isTranslating = false
-                translatedText = ""
+                clearTranslation()
                 translateError = "系统不支持 \(Self.names(skipped)) → \(TranslateLanguages.displayName(target)) 的翻译"
                 return
             }
             job = TranslationJob(run: run, target: target, units: units, groups: available, skipped: skipped)
             requestSession()
         }
+    }
+
+    /// 没有可用的译文时，连同盖在图上的旧译文一起撤下
+    private func clearTranslation() {
+        translatedText = ""
+        translatedUnits = []
+        if covers { onCover?(nil) }
     }
 
     /// 为下一组文字申请翻译会话；macOS 15 只能通过更新 .translationTask 的配置取得

@@ -379,11 +379,7 @@ enum HotKeyAction: String, CaseIterable {
         get {
             let d = AppSettings.defaults
             if d.object(forKey: defaultsKey) == nil { return defaultShortcut }
-            guard let dict = d.dictionary(forKey: defaultsKey),
-                  let code = dict["keyCode"] as? Int,
-                  let mods = dict["modifiers"] as? Int,
-                  let key = dict["key"] as? String else { return nil } // 存的是空 → 已清除
-            return Shortcut(keyCode: UInt32(code), modifiers: NSEvent.ModifierFlags(rawValue: UInt(mods)), key: key)
+            return d.dictionary(forKey: defaultsKey).flatMap(Shortcut.init(saved:)) // 存的是空 → 已清除
         }
         nonmutating set {
             if let s = newValue {
@@ -405,6 +401,13 @@ struct Shortcut: Equatable {
         self.keyCode = keyCode
         self.modifiers = modifiers.intersection([.command, .shift, .option, .control])
         self.key = key
+    }
+
+    /// 偏好设置里存的样子；缺项或数值不合理（文件损坏）时返回 nil
+    init?(saved: [String: Any]) {
+        guard let code = (saved["keyCode"] as? Int).flatMap(UInt32.init(exactly:)), let mods = (saved["modifiers"] as? Int).flatMap(UInt.init(exactly:)),
+              let key = saved["key"] as? String else { return nil }
+        self.init(keyCode: code, modifiers: NSEvent.ModifierFlags(rawValue: mods), key: key)
     }
 
     var carbonModifiers: UInt32 {

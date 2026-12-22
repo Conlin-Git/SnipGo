@@ -239,6 +239,243 @@ final class RecordingLayersTests: XCTestCase {
         XCTAssertGreaterThan(gone.min()!, 245)
     }
 
+    /// 切口落在任意小数位置时，合成轨道里不能有缝：缝里取不到画面，会闪黑或导出失败
+    func testCutsLeaveNoGapsBetweenClips() async throws {
+        let video = try await makeVideo(6) { ctx, t in Self.fill(ctx, 0.9, CGFloat(t / 12), 0.2) }, asset = AVURLAsset(url: video), length = try await asset.load(.duration).seconds
+        let camera = AVURLAsset(url: try await makeVideo(6.5) { ctx, _ in Self.fill(ctx, 0, 0, 1) })   // 比录像早开始、晚结束
+        var seed: UInt64 = 7
+        func random(_ range: ClosedRange<Double>) -> Double {
+            seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17
+            return range.lowerBound + (range.upperBound - range.lowerBound) * Double(seed % 1_000_003) / 1_000_003
+        }
+        for run in 0..<60 {
+            var project = RecordingProject(length: length), x = 0.0, cuts: [ClosedRange<Double>] = []
+            while x < 5.5 { let end = x + random(0.05...0.15); cuts.append(x...end); x = end + random(0.12...0.3) }
+            project.remove(cuts)
+            if run % 3 == 1 { for i in project.clips.indices where i % 2 == 0 { project.clips[i].speed = [0.75, 1.25, 1.5, 3][i / 2 % 4] } }
+            if run % 3 == 2 { project.moveClip(project.clips.last!.id, to: 0) }   // 录像的结尾放到中间
+            let timeline = try await RecordingCompositor.timeline(asset, camera: (camera, -0.0123), project: project)
+            for (n, track) in timeline.tracks(withMediaType: .video).enumerated() {
+                XCTAssertTrue(track.segments.allSatisfy { !$0.isEmpty }, "第 \(run) 次，轨道 \(n)")
+                XCTAssertEqual(track.segments.count, project.clips.count, "没有多出来的碎片")
+                XCTAssertEqual(track.timeRange.duration.seconds, project.duration, accuracy: 0.001)
+                for (segment, (clip, start)) in zip(track.segments, zip(project.clips, project.starts)) {
+                    XCTAssertEqual(segment.timeMapping.target.start.seconds, start, accuracy: 0.0001, "切口位置不变")
+                    XCTAssertEqual(segment.timeMapping.source.start.seconds, clip.start + (n == 1 ? 0.0123 : 0), accuracy: 0.0001)
+                    XCTAssertEqual(segment.timeMapping.source.end.seconds, n == 1 ? clip.end + 0.0123 : min(clip.end, length), accuracy: 0.0001)
+                }
+            }
+        }
+    }
+
+    func testManyCutsExportWithCamera() async throws {
+        let video = try await makeVideo(6) { ctx, _ in Self.fill(ctx, 1, 1, 1) }
+        var info = RecordingInfo(density: 1)
+        info.camera = 0
+        let package = try await RecordingStore.create(from: video, camera: video, info: info)
+        var project = package.project
+        // 以前第二段前面会留出 1/60000 秒的缝，正好落在取样时刻
+        project.clips = Self.gapped
+        let result = try await RecordingExporter.export(package, project: project, nextTo: folder.appending(path: "a.mp4"))
+        let seconds = try await AVURLAsset(url: result).load(.duration).seconds
+        XCTAssertEqual(seconds, project.duration, accuracy: 0.05)
+        project.camera.hidden = true
+        project.titles = [.init(start: 0, end: 0.4)]
+        var plain = package
+        plain.info.camera = nil
+        let titled = try await RecordingExporter.export(plain, project: project, nextTo: folder.appending(path: "a.mp4"))
+        let asset = AVURLAsset(url: titled), reader = try AVAssetReader(asset: asset), track = try await asset.loadTracks(withMediaType: .video)[0]
+        let output = AVAssetReaderTrackOutput(track: track, outputSettings: [kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA])
+        reader.add(output)
+        reader.startReading()
+        var count = 0
+        while let sample = output.copyNextSampleBuffer() {
+            guard let buffer = sample.imageBuffer else { continue }
+            CVPixelBufferLockBaseAddress(buffer, .readOnly)
+            XCTAssertGreaterThan(CVPixelBufferGetBaseAddress(buffer)!.assumingMemoryBound(to: UInt8.self)[4], 200, "第 \(count) 帧是黑的")
+            CVPixelBufferUnlockBaseAddress(buffer, .readOnly)
+            count += 1
+        }
+        XCTAssertGreaterThan(count, 40)
+    }
+
+    private static let gapped = [(0.12300758011402287, 0.32211546276533876), (0.37673988663345404, 0.527906033051512), (0.6567504223151909, 0.8274267539274092),
+                                 (0.9725455374335302, 1.248080274608234), (1.3938953279291837, 1.5629359764461832), (1.666070724821519, 1.8258932914147359),
+                                 (1.938833350265373, 2.1968481989519435), (2.272409009493126, 2.4773281943460264)].map { RecordingProject.Clip(start: $0.0, end: $0.1) }
+
+    /// 每 3 秒动 1 秒的录像：平均帧率远低于录制帧率
+    private func makeBursts(rate: Int, _ width: Int = 640, _ height: Int = 360) async throws -> URL {
+        let url = folder.appending(path: "\(UUID().uuidString).mp4"), writer = try RecordingWriter(url: url, width: width, height: height, fps: rate, color: .rec709, pointer: nil, systemAudio: false, microphone: false) { XCTFail("\($0)") }
+        let frames = (0..<2).map { i in Self.buffer(width, height) { Self.fill($0, i == 0 ? 0.9 : 0.4, 0.5, 0.5) } }
+        for second in [0, 3] { for n in 0..<rate {
+            writer.queue.sync { writer.appendScreen(frames[n % 2], at: CMTime(value: CMTimeValue((100 + second) * rate + n), timescale: CMTimeScale(rate))) }
+            try await Task.sleep(for: .milliseconds(8))
+        } }
+        try await writer.finish(at: CMTime(value: 106, timescale: 1))
+        return url
+    }
+
+    private func frameCount(_ url: URL, before end: Double) async throws -> Int {
+        let asset = AVURLAsset(url: url), reader = try AVAssetReader(asset: asset), output = AVAssetReaderTrackOutput(track: try await asset.loadTracks(withMediaType: .video)[0], outputSettings: nil)
+        reader.add(output)
+        reader.startReading()
+        var count = 0
+        while let sample = output.copyNextSampleBuffer() { if sample.numSamples > 0, sample.presentationTimeStamp.seconds < end { count += 1 } }
+        return count
+    }
+
+    func testSavedVideoKeepsTheRecordedFrameRate() async throws {
+        for rate in [60, 120] {
+            let video = try await makeBursts(rate: rate)
+            var info = RecordingInfo(density: 1), project = RecordingProject(length: try await AVURLAsset(url: video).load(.duration).seconds)
+            project.titles = [.init(start: 0, end: 2)]
+            let timeline = try await RecordingCompositor.timeline(AVURLAsset(url: video), project: project)
+            func preview() async throws -> CMTime? { try await RecordingCompositor.effects(for: timeline, project: project, info: info)?.frameDuration }
+            func saved() async throws -> Double {
+                let package = try await RecordingStore.create(from: video, info: info)
+                return Double(try await frameCount(try await RecordingExporter.export(package, project: project, nextTo: folder.appending(path: "a.mp4")), before: 1))
+            }
+            let unknown = try await preview(), old = Double(try XCTUnwrap(unknown).timescale), before = try await saved()
+            XCTAssertLessThanOrEqual(old, Double(rate) / 2, "平均帧率被静止画面拉低")
+            XCTAssertEqual(before, old, accuracy: 2, "旧工程没有记帧率，和以前一样")
+            info.rate = rate
+            let known = try await preview(), after = try await saved()
+            XCTAssertEqual(after, Double(rate), accuracy: 4, "\(rate) 帧录的，存完仍是 \(rate) 帧")
+            XCTAssertEqual(known, unknown, "预览和 GIF 不变")
+        }
+        XCTAssertNil(try JSONDecoder().decode(RecordingInfo.self, from: Data(#"{"clicks":[],"density":2}"#.utf8)).rate)
+        XCTAssertEqual(try JSONDecoder().decode(RecordingInfo.self, from: JSONEncoder().encode(RecordingInfo(rate: 60))).rate, 60)
+    }
+
+    /// 实测系统的 H.264 预设每秒最多 983040 个宏块，超过就把帧率减半
+    func testHEVCIsUsedOnlyWhereH264DropsFrames() {
+        func hevc(_ width: CGFloat, _ height: CGFloat, _ rate: Int?, average: Float = 20, _ edit: (inout RecordingProject) -> Void = { $0.titles = [.init(start: 0, end: 1)] }) -> Bool {
+            var project = RecordingProject(length: 2)
+            edit(&project)
+            return RecordingCompositor.output(size: CGSize(width: width, height: height), average: average, project: project, info: RecordingInfo(rate: rate)).hevc
+        }
+        for (width, height, rate) in [(1920, 1080, 120), (2560, 1440, 60), (2560, 1632, 60), (2720, 1536, 60), (3024, 1964, 30), (3456, 2234, 30), (3840, 2160, 30), (3840, 2176, 30)] {
+            XCTAssertFalse(hevc(CGFloat(width), CGFloat(height), rate), "\(width)x\(height) \(rate) 帧仍用 H.264")
+        }
+        for (width, height, rate) in [(2064, 1024, 120), (2560, 1440, 120), (2560, 1648, 60), (3024, 1964, 60), (3456, 2234, 60), (3840, 2160, 60), (3840, 2160, 120)] {
+            XCTAssertTrue(hevc(CGFloat(width), CGFloat(height), rate), "\(width)x\(height) \(rate) 帧用 H.264 会减半")
+            XCTAssertFalse(hevc(CGFloat(width), CGFloat(height), nil), "旧工程没有记帧率，按原来的办法")
+        }
+        XCTAssertTrue(hevc(3456, 2234, 30) { $0.backdrop = Backdrop(padding: 48) }, "加背景后画布变大，30 帧也会减半")
+        // 只剪切：平均帧率低时系统原样搬运，不用换编码
+        XCTAssertFalse(hevc(3024, 1964, 60, average: 20) { $0.clips[0].end = 1 })
+        XCTAssertTrue(hevc(3024, 1964, 60, average: 60) { $0.clips[0].end = 1 })
+    }
+
+    private func codec(_ url: URL) async throws -> (name: String, colors: [String]) {
+        let track = try await AVURLAsset(url: url).loadTracks(withMediaType: .video)[0], format = try await track.load(.formatDescriptions)[0], info = CMFormatDescriptionGetExtensions(format) as? [String: Any], type = CMFormatDescriptionGetMediaSubType(format)
+        return (String([24, 16, 8, 0].map { Character(UnicodeScalar(UInt8(type >> $0 & 255))) }), ["CVImageBufferColorPrimaries", "CVImageBufferTransferFunction", "CVImageBufferYCbCrMatrix"].map { info?[$0] as? String ?? "" })
+    }
+
+    func testRetinaRecordingKeepsItsFrameRate() async throws {
+        let video = try await makeBursts(rate: 60, 3024, 1964)
+        var project = RecordingProject(length: try await AVURLAsset(url: video).load(.duration).seconds)
+        project.titles = [.init(start: 0, end: 2)]
+        let package = try await RecordingStore.create(from: video, info: RecordingInfo(density: 2, rate: 60))
+        func export() async throws -> (url: URL, frames: Int, codec: String, colors: [String], seconds: Double) {
+            let url = try await RecordingExporter.export(package, project: project, nextTo: folder.appending(path: "a.mp4")), kind = try await codec(url)
+            return (url, try await frameCount(url, before: 1), kind.name, kind.colors, try await AVURLAsset(url: url).load(.duration).seconds)
+        }
+        let saved = try await export()
+        XCTAssertEqual(saved.codec, "hvc1")
+        XCTAssertEqual(Double(saved.frames), 60, accuracy: 3)
+        // 存出来的还能再剪、能转 GIF
+        let again = try await RecordingStore.create(from: saved.url, info: RecordingInfo(rate: 60))
+        var second = again.project
+        second.clips[0].end = 1
+        second.titles = [.init(start: 0, end: 1)]
+        let resaved = try await RecordingExporter.export(again, project: second, nextTo: folder.appending(path: "b.mp4")), length = try await AVURLAsset(url: resaved).load(.duration).seconds
+        XCTAssertEqual(length, 1, accuracy: 0.05)
+        let gif = folder.appending(path: "a.gif")
+        try await GIFExporter.export(saved.url, to: gif, framesPerSecond: 10)
+        XCTAssertGreaterThan(CGImageSourceGetCount(try XCTUnwrap(CGImageSourceCreateWithURL(gif as CFURL, nil))), 5)
+        // 不能用 HEVC 时退回 H.264，不能存不了
+        let preset = RecordingExporter.hevcPreset
+        defer { RecordingExporter.hevcPreset = preset }
+        RecordingExporter.hevcPreset = "没有这个预设"
+        let old = try await export()
+        XCTAssertEqual(old.codec, "avc1")
+        XCTAssertEqual(Double(old.frames), 30, accuracy: 2)
+        XCTAssertEqual(old.colors, saved.colors, "两种编码的颜色标记一致")
+        XCTAssertEqual(old.seconds, saved.seconds, accuracy: 0.05)
+    }
+
+    func testLargeRecordingKeepsItsSize() async throws {
+        let video = folder.appending(path: "5k.mp4"), writer = try RecordingWriter(url: video, width: 5120, height: 2880, fps: 60, color: .rec709, pointer: nil, systemAudio: false, microphone: false) { XCTFail("\($0)") }
+        let frame = Self.buffer(5120, 2880) { Self.fill($0, 0.2, 0.6, 0.3); Self.fill($0, 1, 0, 0, CGRect(x: 0, y: 0, width: 200, height: 200)) }
+        for n in 0..<10 { writer.queue.sync { writer.appendScreen(frame, at: CMTime(value: CMTimeValue(1000 + n), timescale: 10)) }; try await Task.sleep(for: .milliseconds(20)) }
+        try await writer.finish(at: CMTime(value: 1010, timescale: 10))
+        func export(_ rate: Int?, _ edit: (inout RecordingProject) -> Void) async throws -> (size: CGSize, codec: String, seconds: Double) {
+            let package = try await RecordingStore.create(from: video, info: RecordingInfo(density: 2, rate: rate))
+            var project = package.project
+            edit(&project)
+            let url = try await RecordingExporter.export(package, project: project, nextTo: folder.appending(path: "a.mp4")), asset = AVURLAsset(url: url)
+            return (try await asset.loadTracks(withMediaType: .video)[0].load(.naturalSize), try await codec(url).name, try await asset.load(.duration).seconds)
+        }
+        let edits: [(inout RecordingProject) -> Void] = [{ $0.clips[0].end = 0.5 }, { $0.clips[0].end = 0.5; $0.titles = [.init(start: 0, end: 1)] }]
+        for edit in edits {
+            let saved = try await export(60, edit), old = try await export(nil, edit)
+            XCTAssertEqual(saved.size, CGSize(width: 5120, height: 2880))
+            XCTAssertEqual(saved.codec, "hvc1")
+            XCTAssertEqual(saved.seconds, 0.5, accuracy: 0.05)
+            XCTAssertEqual(old.size, CGSize(width: 3840, height: 2160), "旧工程照旧")
+            XCTAssertEqual(old.codec, "avc1")
+        }
+        let framed = try await export(60) { $0.backdrop = Backdrop(padding: 48) }
+        XCTAssertEqual(framed.size.width, 5120, "加背景后长边不超过原来的大小")
+        let preset = RecordingExporter.hevcPreset
+        defer { RecordingExporter.hevcPreset = preset }
+        RecordingExporter.hevcPreset = "没有这个预设"
+        let fallback = try await export(60, edits[1])
+        XCTAssertEqual(fallback.size, CGSize(width: 3840, height: 2160), "不能用 HEVC 时和以前一样")
+        // 边界：正好 3840 不变
+        func output(_ width: CGFloat, _ height: CGFloat) -> RecordingCompositor.Output { RecordingCompositor.output(size: CGSize(width: width, height: height), average: 20, project: RecordingProject(length: 1), info: RecordingInfo(rate: 30)) }
+        XCTAssertEqual(output(3840, 2160), .init(rate: 30))
+        XCTAssertEqual(output(3842, 1000), .init(hevc: true, rate: 30, limit: 3842))
+        XCTAssertEqual(output(1000, 3842), .init(hevc: true, rate: 30, limit: 3842))
+    }
+
+    @MainActor
+    func testRenderingCanBeSkipped() async throws {
+        QuietWindows.install()
+        var skips = 0
+        let panel = RenderPanel { skips += 1 }
+        func buttons(_ view: NSView) -> [NSButton] { (view as? NSButton).map { [$0] } ?? view.subviews.flatMap(buttons) }
+        let button = try XCTUnwrap(buttons(try XCTUnwrap(panel.window.contentView)).first)
+        XCTAssertEqual(button.title, "跳过")
+        button.performClick(nil)
+        XCTAssertEqual(skips, 1)
+        panel.close()
+        XCTAssertFalse(panel.window.isVisible)
+
+        // 与录完后的步骤相同：建工程、合成到一半取消，原始录像作为成片
+        let raw = try await makeVideo(6) { ctx, t in Self.fill(ctx, CGFloat(t / 6), 0.5, 0.5) }
+        var info = RecordingInfo(density: 1, rate: 30)
+        info.cursor = CursorTrack(samples: [.init(time: 0, x: 0.5, y: 0.5, image: 0), .init(time: 6, x: 0.6, y: 0.5, image: 0)], images: [])
+        let package = try await RecordingStore.create(from: raw, info: info), bytes = try Data(contentsOf: raw)
+        let bake = Task { try await RecordingExporter.export(package, nextTo: raw) }
+        try await Task.sleep(for: .milliseconds(60))
+        bake.cancel()
+        do { _ = try await bake.value; XCTFail("应当取消") } catch { XCTAssertTrue(error is CancellationError, "\(error)") }
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: folder.path).filter { $0.hasPrefix(".snipgo-") }, [], "没有留下半个文件")
+        XCTAssertEqual(try Data(contentsOf: raw), bytes, "原始录像原样保留")
+        let target = folder.appending(path: "录屏.mp4")
+        try FileManager.default.moveItem(at: raw, to: target)
+        RecordingStore.link(target, to: package.id)
+        let opened = try XCTUnwrap(RecordingStore.package(for: target))
+        XCTAssertNil(opened.rendered, "打开剪辑窗口后仍可存储，那时再合成")
+        let model = RecordingEditorModel(package: opened, url: target)
+        XCTAssertTrue(model.isDirty)
+        model.close()
+        let saved = try await RecordingExporter.export(opened, nextTo: target), length = try await AVURLAsset(url: saved).load(.duration).seconds
+        XCTAssertEqual(length, 6, accuracy: 0.05)
+    }
+
     func testCameraBoxStaysInsideThePicture() {
         for shape in RecordingProject.Camera.Shape.allCases {
             for (x, y, size) in [(0.0, 0.0, 0.3), (1, 1, 0.3), (0.5, 0.5, 1)] {

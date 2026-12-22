@@ -62,6 +62,8 @@ final class RecordingSession: NSObject, SCStreamDelegate {
     private var rendering = false
     private var leaving = false
     private var bake: Task<URL, Error>?
+    private var renderPanel: RenderPanel?
+    private var skipsRendering = false
     private var boundaries: [RecordingBoundary] = []
     private var keys: KeystrokeOverlay?
     private var camera: CameraOverlay?
@@ -77,11 +79,14 @@ final class RecordingSession: NSObject, SCStreamDelegate {
     /// 只录这个窗口；被挡住、移动都不影响
     private let window: CapturableWindow?
     private var windowFrame: CGRect?
+    /// 窗口改变比例后，画面四周有留白时才有值
+    private var placement: WindowPlacement?
     private var tracker: Timer?
     private var stream: SCStream?
     private let rawURL: URL
     private var cameraURL: URL { rawURL.deletingPathExtension().appendingPathExtension("camera.mp4") }
     private var recorder: RecordingWriter?
+    private var draft: RecordingDraft?
     private var mixAudio = false
     private var streamEnded = false
     private var stopError: Error?
@@ -112,6 +117,7 @@ final class RecordingSession: NSObject, SCStreamDelegate {
                 session.recorder?.cancel()
                 session.camera?.recorder?.cancel()
                 try? FileManager.default.removeItem(at: session.rawURL)
+                session.draft?.close()
                 session.hideBoundaries()
                 current = nil
                 NotificationCenter.default.post(name: .recordingStateChanged, object: nil)
@@ -213,9 +219,11 @@ final class RecordingSession: NSObject, SCStreamDelegate {
         guard screens.contains(where: { ScreenSnapshotter.displayID(of: $0) == display.displayID }) else {
             throw NSError(domain: "SnipGo", code: 4, userInfo: [NSLocalizedDescriptionKey: "录制屏幕已断开，请重新选择屏幕。"])
         }
+        var overlayScale: CGFloat?
         if plan == nil {
             // 画布也要在开始采集前铺好，才能排除在画面之外
             let k = AppSettings.recordResolution.outputSize(for: CGSize(width: region.width * snapshot.screen.backingScaleFactor, height: region.height * snapshot.screen.backingScaleFactor)).width / max(region.width, 1)
+            overlayScale = k
             doodle = RecordingDoodle(region: region, scale: k) { [weak self] in self?.recorder?.setOverlay($0) }
             // 排除不掉的话宁可不提供画标注，也不能让工具条入镜，或连累按键提示录不进去
             if window == nil, let panels = doodle?.windows, !(await RecordingBoundary.canExclude(panels)) {
@@ -267,17 +275,19 @@ final class RecordingSession: NSObject, SCStreamDelegate {
 
         let s = SCStream(filter: filter, configuration: cfg, delegate: self)
         let recorder = try RecordingWriter(url: rawURL, width: cfg.width, height: cfg.height, fps: fps, color: color,
-                                           pointer: pointer, systemAudio: cfg.capturesAudio, microphone: useMic, fillsCorners: window != nil) { [weak self] error in
+                                           pointer: pointer, systemAudio: cfg.capturesAudio, microphone: useMic, fillsCorners: window != nil, overlayScale: overlayScale) { [weak self] error in
             Task { @MainActor in self?.requestStop(error: error) }
         }
         self.recorder = recorder
+        if plan == nil { draft = RecordingDraft(rawURL) }
+        recorder.onPlacement = { [weak self] value in Task { @MainActor in self?.placement = value } }
         mixAudio = cfg.capturesAudio && useMic
         try s.addStreamOutput(recorder, type: .screen, sampleHandlerQueue: recorder.queue)
         if cfg.capturesAudio { try s.addStreamOutput(recorder, type: .audio, sampleHandlerQueue: recorder.queue) }
         if useMic { try s.addStreamOutput(recorder, type: .microphone, sampleHandlerQueue: recorder.queue) }
         stream = s
         if editsCursor {
-            cursor = CursorRecorder(region: { [weak self] in self?.region ?? .zero }, isOver: { [weak self] in self?.isOver($0) ?? false }) { [weak self] in self?.clock }
+            cursor = CursorRecorder(region: { [weak self] in self?.region ?? .zero }, isOver: { [weak self] in self?.isOver($0) ?? false }, place: { [weak self] in self?.placement?.place($0) ?? $0 }) { [weak self] in self?.clock }
         }
         if window != nil { followWindow() }
         try await s.startCapture()
@@ -286,6 +296,7 @@ final class RecordingSession: NSObject, SCStreamDelegate {
         if stopping { finishRecording(); return }
         // 记下点击位置，剪辑时可以据此自动放大
         info.density = CGFloat(cfg.width) / max(extent.width, 1)
+        info.rate = fps
         let note: (NSEvent) -> Void = { [weak self] _ in MainActor.assumeIsolated { self?.noteClick(NSEvent.mouseLocation) } }
         if let global = NSEvent.addGlobalMonitorForEvents(matching: .leftMouseDown, handler: note) { monitors.append(global) }
         if let local = NSEvent.addLocalMonitorForEvents(matching: .leftMouseDown, handler: { note($0); return $0 }) { monitors.append(local) }
@@ -316,7 +327,8 @@ final class RecordingSession: NSObject, SCStreamDelegate {
 
     private func noteClick(_ point: CGPoint) {
         guard let clock, !isDrawing, region.contains(point), isOver(point) else { return }
-        info.clicks.append(RecordedClick(time: clock, point: CGPoint(x: (point.x - region.minX) / region.width, y: (point.y - region.minY) / region.height)))
+        let at = CGPoint(x: (point.x - region.minX) / region.width, y: (point.y - region.minY) / region.height)
+        info.clicks.append(RecordedClick(time: clock, point: placement?.place(at) ?? at))
     }
 
     /// 鼠标下面确实是录制的窗口，而不是挡在上面的其他窗口
@@ -394,11 +406,16 @@ final class RecordingSession: NSObject, SCStreamDelegate {
             do {
                 try await recorder.finish(at: end)
             } catch {
-                try? FileManager.default.removeItem(at: rawURL)
-                face?.recorder?.cancel()
-                complete(saved: false, error: error)
-                if plan == nil { CaptureCoordinator.showError("无法完成录屏", error) }
-                return
+                // 磁盘写满等情况下，前面写好的部分通常还能打开，留下来当成正常录屏
+                let usable = plan == nil ? await RecordingDraft.isPlayable(rawURL) : false
+                guard usable else {
+                    try? FileManager.default.removeItem(at: rawURL)
+                    face?.recorder?.cancel()
+                    complete(saved: false, error: error)
+                    if plan == nil { CaptureCoordinator.showError("无法完成录屏", error) }
+                    return
+                }
+                stopError = stopError ?? error
             }
             let origin = recorder.origin?.seconds ?? 0
             info.clicks = info.clicks.map { RecordedClick(time: max(0, $0.time - origin), point: $0.point) }
@@ -416,7 +433,7 @@ final class RecordingSession: NSObject, SCStreamDelegate {
                         if let placement { $0.camera = placement }
                     }
                     if info.needsRendering { video = try await renderLayers() }
-                } catch { if !leaving, info.needsRendering { renderError = error } }
+                } catch { if !leaving, !skipsRendering, info.needsRendering { renderError = error } }
             }
             var mixError: Error?
             if mixAudio, video == rawURL {
@@ -466,15 +483,35 @@ final class RecordingSession: NSObject, SCStreamDelegate {
             Task { @MainActor in
                 guard let self, Self.current === self else { return }
                 self.progress = max(1, Int(value * 100))
+                self.renderPanel?.progress = value
                 self.tick()
             }
         } }
         bake = task
+        // 短录屏一下就好，不必闪一下窗口
+        let delay = Task { [weak self] in
+            try await Task.sleep(for: .seconds(1))
+            try Task.checkCancellation()   // 刚好同时完成时不再打开
+            self?.renderPanel = RenderPanel { self?.skipRendering() }
+        }
+        defer {
+            delay.cancel()
+            renderPanel?.close()
+            renderPanel = nil
+        }
         let video = try await task.value
         package.rendered = package.project
         try? RecordingStore.save(package)
         self.package = package
         return video
+    }
+
+    /// 不等合成：原始录像直接作为成片，工程保留，剪辑窗口里随时可以再合成
+    private func skipRendering() {
+        skipsRendering = true
+        rendering = false
+        progress = 0
+        bake?.cancel()
     }
 
     private func showBoundaries() {
@@ -517,6 +554,8 @@ final class RecordingSession: NSObject, SCStreamDelegate {
         timer?.invalidate()
         stream = nil
         recorder = nil
+        draft?.close()
+        draft = nil
         Self.current = nil
         NotificationCenter.default.post(name: .recordingStateChanged, object: nil)
         if let plan {

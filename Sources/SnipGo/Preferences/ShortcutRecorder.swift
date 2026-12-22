@@ -27,7 +27,11 @@ final class ShortcutRecorderControl: NSView {
             clearButton.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -6),
             clearButton.centerYAnchor.constraint(equalTo: centerYAnchor),
         ])
+        NotificationCenter.default.addObserver(self, selector: #selector(shortcutsChanged), name: .shortcutsChanged, object: nil)
     }
+
+    /// 导入设置后换成新的快捷键
+    @objc private func shortcutsChanged() { needsDisplay = true }
 
     required init?(coder: NSCoder) { fatalError() }
 

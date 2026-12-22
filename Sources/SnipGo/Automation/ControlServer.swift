@@ -82,8 +82,11 @@ final class ControlServer {
         func finish(_ reply: ControlReply) {
             lock.withLock { finished = true }
             watcher?.cancel()
-            if let data = try? JSONEncoder().encode(reply) { _ = ControlSocket.write(data + Data([10]), to: fd) }
-            close(fd)
+            // 对方可能迟迟不读，不能在主线程上等
+            DispatchQueue.global(qos: .userInitiated).async { [fd] in
+                if let data = try? JSONEncoder().encode(reply) { _ = ControlSocket.write(data + Data([10]), to: fd) }
+                close(fd)
+            }
         }
     }
 
@@ -91,6 +94,7 @@ final class ControlServer {
         var on: Int32 = 1, timeout = timeval(tv_sec: 10, tv_usec: 0)
         setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &on, socklen_t(MemoryLayout<Int32>.size))
         setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size))
+        setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size))
         DispatchQueue.global(qos: .userInitiated).async {
             let client = Client(fd)
             guard let line = ControlSocket.readLine(fd, limit: 64_000), let request = try? JSONDecoder().decode(ControlRequest.self, from: line) else {

@@ -19,6 +19,26 @@ final class SensitiveTextTests: XCTestCase {
         XCTAssertEqual(found("password = \"s3cret-value\""), ["secret:s3cret-value"])
     }
 
+    /// JSON、配置文件和请求头里的写法，只遮住值
+    func testFindsQuotedKeysAndHeaders() {
+        for (text, value) in [
+            (#""password": "hunter2-prod-9","#, "hunter2-prod-9"), (#""api_key":"a8f3k2l9d0s1""#, "a8f3k2l9d0s1"), ("'token': 'a8f3k2l9d0s1'", "a8f3k2l9d0s1"),
+            (#""accessKey": "LTAI5tKq8mNxYz""#, "LTAI5tKq8mNxYz"), (#""clientSecret" : "p@ss/word+1=""#, "p@ss/word+1="), (#""密码": "hunter2x""#, "hunter2x"),
+            ("“password”: “hunter2x”", "hunter2x"), (#""password": "cut-off-9"#, "cut-off-9"), ("secretKey: k9s8d7f6g5h4", "k9s8d7f6g5h4"), ("SECRET_KEY=k9s8d7f6", "k9s8d7f6"),
+            ("Authorization: Bearer a8f3k2l9d0s1a8f3", "a8f3k2l9d0s1a8f3"), (#""Authorization": "Basic dXNlcjpwYXNz""#, "dXNlcjpwYXNz"),
+        ] { XCTAssertEqual(found(text), ["secret:\(value)"], text) }
+        XCTAssertEqual(found(#"{"user":"li","password":"hunter2x","token":"abcd1234"}"#), ["secret:hunter2x", "secret:abcd1234"], "写在一行也逐个遮住")
+    }
+
+    /// 相近的单词、说明文字和占位内容不遮
+    func testLeavesSimilarWordsAlone() {
+        for text in ["tokenizer: cl100k_base", #""tokenizer": "cl100k_base""#, "secretary: Alice Smith", #""secretary": "Alice""#, "password 是必填项", #""password" 是必填项"#, #""password": "请输入密码""#,
+                     #""password": "Enter your password""#, #""password": null,"#, #""token": 15234,"#, #""token": "string""#, #""token_type": "bearer""#, #""passwordPolicy": "strict""#, #""max_tokens": 4096"#,
+                     "Authorization: Bearer YOUR_ACCESS_TOKEN", "Authorization: Bearer <access_token>", "Authorization: Basic information", "Bearer authentication is required", #"<input type="password" name="login2024">"#] {
+            XCTAssertEqual(found(text), [], text)
+        }
+    }
+
     func testLeavesOrdinaryNumbersAlone() {
         for text in ["订单号 4111111111111112", "2026-12-22 11:52:47", "版本 1.4.0 (26)", "共 12345678 条", "密码：请输入登录密码",
                      "192.168.1.100", "价格 1380 元", "3.13800138000", "11111111111111111111", "0.6222021234567890"] {

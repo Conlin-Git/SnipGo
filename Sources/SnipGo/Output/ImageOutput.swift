@@ -115,14 +115,15 @@ enum ImageOutput {
         } catch { NSLog("SnipGo: 无法保存编辑记录：%@", error.localizedDescription) }
     }
 
-    /// 识别图中文字并存下来；已经识别过的直接读取
-    static func indexText(of file: CaptureFile) async -> String {
+    /// 识别图中文字并存下来；已经识别过的直接读取。途中让给了手动识别时返回 nil，稍后再来。
+    static func indexText(of file: CaptureFile) async -> String? {
         if let saved = try? String(contentsOf: file.textIndex, encoding: .utf8) { return saved }
-        guard let source = CGImageSourceCreateWithURL(file.url as CFURL, nil), let image = CGImageSourceCreateImageAtIndex(source, 0, nil),
-              let fragments = try? await TextRecognizer.recognize(image) else { return "" }
-        let text = TextLayout.compose(fragments)
-        try? text.write(to: file.textIndex, atomically: true, encoding: .utf8)
-        return text
+        guard let source = CGImageSourceCreateWithURL(file.url as CFURL, nil), let image = CGImageSourceCreateImageAtIndex(source, 0, nil) else { return "" }
+        do {
+            let text = TextLayout.compose(try await TextRecognizer.recognize(image, priority: .background))
+            try? text.write(to: file.textIndex, atomically: true, encoding: .utf8)
+            return text
+        } catch { return error is TextRecognizer.Interrupted ? nil : "" }
     }
 
     /// 读回可以继续编辑的底图和标注；没有记录时直接编辑成图
@@ -189,9 +190,8 @@ enum ImageOutput {
     /// 先写同目录临时文件，完成后才公布最终文件名。
     static func save(_ image: CGImage, pointSize: NSSize, prepared: CaptureFile?,
                      directory: URL = AppSettings.outputDirectory,
-                     format: ImageFormat = AppSettings.imageFormat) async throws -> URL {
-        let prefix = AppSettings.filePrefix
-        return try await run {
+                     format: ImageFormat = AppSettings.imageFormat, prefix: String = AppSettings.filePrefix) async throws -> URL {
+        try await run {
             let files = FileManager.default
             try files.createDirectory(at: directory, withIntermediateDirectories: true)
             let staging = directory.appendingPathComponent(".SnipGo-\(UUID().uuidString).tmp")
@@ -213,8 +213,11 @@ enum ImageOutput {
         }
     }
 
+    /// 截图放进的剪贴板；只在主线程使用，测试时替换
+    nonisolated(unsafe) static var pasteboard = NSPasteboard.general
+
     @MainActor
-    static func copy(_ file: CaptureFile, to pasteboard: NSPasteboard = .general) async throws {
+    static func copy(_ file: CaptureFile, to pasteboard: NSPasteboard = pasteboard) async throws {
         let data = try await run {
             if let bytes = encoded.object(forKey: file.url as NSURL) { return bytes as Data }
             return try Data(contentsOf: file.url, options: .mappedIfSafe)
@@ -236,7 +239,7 @@ enum ImageOutput {
             try encode(image, pointSize: pointSize, format: .png, destination: destination)
             return bytes as Data
         }
-        try writeToPasteboard(data, to: .general)
+        try writeToPasteboard(data, to: pasteboard)
     }
 
     @MainActor

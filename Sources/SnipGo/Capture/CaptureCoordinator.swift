@@ -30,15 +30,63 @@ final class CaptureCoordinator: SelectionViewDelegate {
     private var previousApp: NSRunningApplication?
     private var scrollSession: ScrollCaptureSession?
     private var isOutputInProgress = false
+    /// 正在往剪贴板放的上一张。这时可以开始下一张，画面当场冻结，但等它放完才交给用户操作，剪贴板里总是最后一次的结果
+    private var delivery: Task<Void, Never>?
+    private var deliveries = 0
     private var mode: CaptureMode = .screenshot
     private var canvas: CaptureCanvas?
     private var intent = CaptureIntent.select
     /// 每次剪掉一条之前的样子，供撤销
-    private var beforeCuts: [EditSource] = []
+    private var beforeCuts: [BeforeCut] = []
+    /// 测试时用来代替真实截屏，不需要录屏权限
+    var takeScreens: (() async throws -> [ScreenSnapshot])?
+
+    /// 遮罩铺在哪些显示器上
+    private var usedScreens: [ScreenPlace] = []
+    private var screensTask: Task<Void, Never>?
+
+    private init() {
+        NotificationCenter.default.addObserver(forName: NSApplication.didChangeScreenParametersNotification, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated { self?.screensChanged() }
+        }
+    }
+
+    private func screensChanged() {
+        guard !overlays.isEmpty else { return }
+        screensTask?.cancel()
+        screensTask = Task {
+            // 插拔、唤醒时会连着变好几次，停下来再看；正在拖动、开着菜单或对话框时等用户做完
+            repeat {
+                do { try await Task.sleep(for: .seconds(1)) } catch { return }
+            } while NSEvent.pressedMouseButtons != 0 || NSApp.modalWindow != nil || RunLoop.main.currentMode == .eventTracking
+            adapt(to: NSScreen.screens.map(ScreenPlace.init))
+        }
+    }
+
+    /// 遮罩所在的显示器没了或变了位置、大小，遮罩就对不上了。画过标注的换到现有的屏幕上接着改，没有的退出截图
+    func adapt(to screens: [ScreenPlace]) {
+        guard !overlays.isEmpty, !screens.isEmpty, !usedScreens.allSatisfy(screens.contains), scrollSession == nil, !isOutputInProgress, let canvas else { return }
+        AnnotationColorPicker.shared.close()
+        canvas.commitPendingText()
+        let worked = canvas.isEditing || !canvas.annotations.isEmpty || canvas.backdrop != nil || canvas.views.contains(where: \.hasTextCard)
+        if canvas.isEditing, canvas.selection == nil { canvas.selection = canvas.unionRect }
+        guard worked else {
+            cancel()
+            CopyToast.show("显示器有变化，已退出截图", success: false, near: NSEvent.mouseLocation)
+            return
+        }
+        guard let view = canvas.views.first, let sel = canvas.selection, let base = view.renderResult(annotated: false), keepLastCut(in: view) else { return }
+        let zoom = view.snapshot.zoom, size = CGSize(width: sel.width / zoom, height: sel.height / zoom)
+        let annotations = canvas.annotations.map { $0.mapped(offset: CGPoint(x: -sel.minX, y: -sel.minY), scale: 1 / zoom) }
+        reopen(EditSource(base: base, record: EditRecord(size: size, annotations: annotations, backdrop: canvas.backdrop)))
+        self.canvas?.flash("显示器有变化，在这里接着改")
+    }
 
     func start(mode: CaptureMode, intent: CaptureIntent = .select, delay: Int = 0) {
         guard !isActive, !isOutputInProgress else { return }
-        guard Permissions.ensureScreenCapture() else { return }
+        // 全屏和当前窗口不铺遮罩，不受对话框影响
+        guard intent == .fullScreen || intent == .currentWindow || !Self.dialogIsOpen() else { return }
+        guard takeScreens != nil || Permissions.ensureScreenCapture() else { return }
         ScreenRuler.current?.close()
         RecentCaptures.shared.dismissThumbnail()
         isActive = true
@@ -55,13 +103,14 @@ final class CaptureCoordinator: SelectionViewDelegate {
                 let windows = ScreenSnapshotter.orderedWindows()
                 if intent == .currentWindow {
                     let result = try await Self.captureWindow(Self.currentWindow(windows, front: previousApp?.processIdentifier), style: AppSettings.windowStyle)
+                    await delivery?.value
                     guard !Task.isCancelled else { return }
                     self.isActive = false
                     self.deliver(result.image, pointSize: result.size)
                     return
                 }
-                async let captured = ScreenSnapshotter.captureAll()
-                let snapshots = try await captured
+                let snapshots = try await (takeScreens ?? ScreenSnapshotter.captureAll)()
+                await delivery?.value
                 guard !Task.isCancelled else { return }
                 guard !snapshots.isEmpty else { throw NSError(domain: "SnipGo", code: 1, userInfo: [NSLocalizedDescriptionKey: "没有可用的显示器"]) }
                 if intent == .fullScreen {
@@ -104,6 +153,15 @@ final class CaptureCoordinator: SelectionViewDelegate {
         return WindowShape.apply(mask, windowRect: CGRect(origin: .zero, size: size), to: image, pointSize: size, style: style) ?? (image, size)
     }
 
+    /// 有对话框开着时，其他窗口收不到鼠标，铺上遮罩会点不动；把对话框提到前面并提示
+    static func dialogIsOpen() -> Bool {
+        guard let dialog = NSApp.modalWindow else { return false }
+        NSApp.activate(ignoringOtherApps: true)
+        dialog.makeKeyAndOrderFront(nil)
+        CopyToast.show("请先处理 SnipGo 打开的对话框", success: false, near: NSEvent.mouseLocation)
+        return true
+    }
+
     private func rememberFrontApp() {
         let front = NSWorkspace.shared.frontmostApplication
         previousApp = front?.processIdentifier == ProcessInfo.processInfo.processIdentifier ? nil : front
@@ -123,7 +181,7 @@ final class CaptureCoordinator: SelectionViewDelegate {
     }
 
     private func edit(_ load: @escaping @MainActor () async -> EditSource?) {
-        guard !isActive, !isOutputInProgress else { return }
+        guard !isActive, !isOutputInProgress, deliveries == 0, !Self.dialogIsOpen() else { return }
         RecentCaptures.shared.dismissThumbnail()
         isActive = true
         mode = .screenshot
@@ -160,9 +218,19 @@ final class CaptureCoordinator: SelectionViewDelegate {
         original.low /= zoom
         original.high /= zoom
         guard let result = original.apply(to: base, size: size) else { canvas.flash("这一条剪不了，请换个范围"); return }
-        beforeCuts.append(EditSource(base: base, record: EditRecord(size: size, annotations: annotations, backdrop: nil)))
+        guard keepLastCut(in: view), let before = BeforeCut(base, pixels: result.pixels, rows: strip.rows, record: EditRecord(size: size, annotations: annotations, backdrop: nil))
+        else { canvas.flash("这一条剪不了，请换个范围"); return }
+        beforeCuts.append(before)
         if beforeCuts.count > 10 { beforeCuts.removeFirst() }
         reopen(EditSource(base: result.image, record: EditRecord(size: result.size, annotations: result.cut.shift(annotations), backdrop: nil)))
+    }
+
+    /// 上一次剪完之后又裁过选区或盖了译文，换底图后就拼不回去了，先留整张
+    private func keepLastCut(in view: SelectionView) -> Bool {
+        guard let last = beforeCuts.last, view.selection != view.imageRect || view.canvas.translation != nil else { return true }
+        guard let whole = last.whole(after: view.snapshot.image) else { return false }
+        beforeCuts[beforeCuts.count - 1] = whole
+        return true
     }
 
     /// 换一张底图继续编辑：先铺好新的再撤下旧的，中间不露出桌面
@@ -205,6 +273,8 @@ final class CaptureCoordinator: SelectionViewDelegate {
         default: break
         }
         let key = show(snapshots, on: canvas)
+        // 鼠标还没动也先标出它下面的窗口，直接单击就能选中
+        if mode == .screenshot, let p = canvas.cursor { canvas.view(containing: p)?.updateHover(at: p) }
         // 每次唤起录屏，都在鼠标所在屏幕初始化选区。
         if mode == .record, let v = key {
             selectionViewDidBegin(v)
@@ -222,6 +292,7 @@ final class CaptureCoordinator: SelectionViewDelegate {
         let mouse = NSEvent.mouseLocation
         var keyWindow: OverlayWindow?
         self.canvas = canvas
+        usedScreens = snapshots.map { ScreenPlace($0.screen) }
         for snap in snapshots {
             let w = OverlayWindow(screen: snap.screen)
             let content = OverlayContentView(snapshot: snap, canvas: canvas)
@@ -380,20 +451,29 @@ final class CaptureCoordinator: SelectionViewDelegate {
 
     /// 复制到剪贴板，按偏好设置同时存文件。`content` 在后台准备最终图片。
     private func deliver(_ content: @escaping @MainActor () async -> Output) {
-        isOutputInProgress = true
-        Task {
-            defer { isOutputInProgress = false }
+        // 第一次保存要弹窗选位置，这时不接受下一张
+        let asks = AppSettings.saveOnCopy && SaveLocationGuide.isNeeded
+        if asks { isOutputInProgress = true }
+        let previous = delivery, prefix = AppSettings.filePrefix   // 开始下一张后，前缀里的应用名会变
+        deliveries += 1
+        delivery = Task {
+            defer {
+                deliveries -= 1
+                if asks { isOutputInProgress = false }
+            }
+            await previous?.value
             let (image, size, edit) = await content()
             let file = try? await ImageOutput.prepare(image, pointSize: size)
             do {
                 try await ImageOutput.copy(image, pointSize: size, prepared: file)
-                outputSucceeded(file, edit: edit)
+                // 下一张可能正在截屏，缩略图不能进画面
+                outputSucceeded(file, edit: edit, showsThumbnail: !isActive)
             } catch {
-                if let file { RecentCaptures.shared.add(file, edit: edit) }
+                if let file { RecentCaptures.shared.add(file, edit: edit, showsThumbnail: !isActive) }
                 Self.showError("复制失败", error)
                 return
             }
-            await saveAfterCopy(image, pointSize: size, file: file)
+            await saveAfterCopy(image, pointSize: size, file: file, prefix: prefix)
         }
     }
 
@@ -402,11 +482,11 @@ final class CaptureCoordinator: SelectionViewDelegate {
     }
 
     private func saveAfterCopy(_ image: CGImage, pointSize: NSSize, file: CaptureFile?,
-                               format: ImageFormat = AppSettings.imageFormat) async {
+                               format: ImageFormat = AppSettings.imageFormat, prefix: String = AppSettings.filePrefix) async {
         guard AppSettings.saveOnCopy else { return }
         SaveLocationGuide.runIfNeeded()
         do {
-            _ = try await ImageOutput.save(image, pointSize: pointSize, prepared: file, directory: AppSettings.outputDirectory, format: format)
+            _ = try await ImageOutput.save(image, pointSize: pointSize, prepared: file, directory: AppSettings.outputDirectory, format: format, prefix: prefix)
         } catch {
             Self.showError("已复制到剪贴板，但保存文件失败", error)
         }
@@ -485,7 +565,10 @@ final class CaptureCoordinator: SelectionViewDelegate {
                 CopyToast.show("已抠图并复制", near: NSEvent.mouseLocation)
             }
         case .cutStrip(let strip): cut(strip, in: view)
-        case .restoreCut: if let last = beforeCuts.popLast() { reopen(last) }
+        case .restoreCut:
+            guard let last = beforeCuts.last, let base = last.image(after: view.snapshot.image) else { return }
+            beforeCuts.removeLast()
+            reopen(EditSource(base: base, record: last.record))
         case .scroll:
             startScroll(view)
         case .startRecord:
@@ -625,8 +708,8 @@ final class CaptureCoordinator: SelectionViewDelegate {
         }
     }
 
-    private func outputSucceeded(_ file: CaptureFile?, edit: EditSource? = nil) {
-        if let file { RecentCaptures.shared.add(file, edit: edit) }
+    private func outputSucceeded(_ file: CaptureFile?, edit: EditSource? = nil, showsThumbnail: Bool = true) {
+        if let file { RecentCaptures.shared.add(file, edit: edit, showsThumbnail: showsThumbnail) }
         ImageOutput.playCaptureSound()
     }
 

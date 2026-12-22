@@ -30,7 +30,7 @@ final class HotKeyCenter {
         handlers[id]?()
     }
 
-    /// 注册；返回是否成功（被其他应用占用时失败）
+    /// 注册；返回是否成功（和本应用已注册的重复时失败，其他应用占用时系统不会告知）
     @discardableResult
     func register(id: UInt32, shortcut: Shortcut, handler: @escaping () -> Void) -> Bool {
         installIfNeeded()

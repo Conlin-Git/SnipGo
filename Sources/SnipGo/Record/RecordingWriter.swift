@@ -16,6 +16,34 @@ enum RecordingColor {
     }
 }
 
+/// 录窗口时窗口画面在输出里的位置。中途改变窗口的宽高比例后，系统保持比例缩放，四周会有留白。
+struct WindowPlacement: Equatable {
+    /// 像素，左上角为原点
+    var rect: CGRect
+    /// 输出像素与窗口 pt 之比
+    var scale: CGFloat
+    var output: CGSize
+
+    /// 由每一帧附带的信息得到；占满画面（差两三个像素只是取整）时为 nil
+    init?(_ info: [SCStreamFrameInfo: Any], output: CGSize) {
+        guard let value = info[.contentRect] as? NSDictionary, let points = CGRect(dictionaryRepresentation: value), let factor = (info[.scaleFactor] as? NSNumber)?.doubleValue,
+              let shrink = (info[.contentScale] as? NSNumber)?.doubleValue, points.width > 0, points.height > 0, factor > 0, shrink > 0 else { return nil }
+        let pixels = points.applying(CGAffineTransform(scaleX: factor, y: factor)).intersection(CGRect(origin: .zero, size: output))
+        guard pixels.width >= 1, pixels.height >= 1, output.width - pixels.width > 3 || output.height - pixels.height > 3 else { return nil }
+        rect = pixels
+        scale = factor * shrink
+        self.output = output
+    }
+
+    /// 左下角为原点
+    var flipped: CGRect { CGRect(x: rect.minX, y: output.height - rect.maxY, width: rect.width, height: rect.height) }
+
+    /// 窗口内的位置换成画面中的位置，都按比例、左下角为原点
+    func place(_ point: CGPoint) -> CGPoint {
+        CGPoint(x: (flipped.minX + point.x * rect.width) / output.width, y: (flipped.minY + point.y * rect.height) / output.height)
+    }
+}
+
 /// SCStream 的三个回调与静态桌面的指针更新共用一条串行队列。
 final class RecordingWriter: NSObject, SCStreamOutput, @unchecked Sendable {
     let queue = DispatchQueue(label: "snipgo.record.writer", qos: .userInitiated)
@@ -28,11 +56,18 @@ final class RecordingWriter: NSObject, SCStreamOutput, @unchecked Sendable {
     private let frameInterval: CMTime
     /// 只录一个窗口时，四角的透明部分要补上颜色
     private let fillsCorners: Bool
+    /// 标注的输出像素与窗口 pt 之比
+    private let overlayScale: CGFloat?
     private let context = CIContext(options: [.cacheIntermediates: false])
     private let colorSpace: CGColorSpace
     private var firstTime: CMTime?
     private var lastTime: CMTime?
     private var lastScreen: CVPixelBuffer?
+    /// 暂停时屏幕上最新的画面，不写进视频；画面静止时系统不会重送，继续时要自己补上
+    private var pausedScreen: (buffer: CVPixelBuffer, placement: WindowPlacement?)?
+    /// 与 lastScreen 对应；有变化时通知
+    private var placement: WindowPlacement? { didSet { if placement != oldValue { onPlacement?(placement) } } }
+    var onPlacement: ((WindowPlacement?) -> Void)?
     private var screenStatus: SCFrameStatus = .started
     private var lastPointer = RecordingPointer.State()
     private var releaseClick: DispatchWorkItem?
@@ -46,13 +81,16 @@ final class RecordingWriter: NSObject, SCStreamOutput, @unchecked Sendable {
     private var closing = false
 
     init(url: URL, width: Int, height: Int, fps: Int, color: RecordingColor, pointer: RecordingPointer?,
-         systemAudio: Bool, microphone: Bool, fillsCorners: Bool = false, onError: @escaping (Error) -> Void) throws {
+         systemAudio: Bool, microphone: Bool, fillsCorners: Bool = false, overlayScale: CGFloat? = nil, onError: @escaping (Error) -> Void) throws {
         colorSpace = CGColorSpace(name: color.name)!
         self.pointer = pointer
         self.onError = onError
         self.fillsCorners = fillsCorners
+        self.overlayScale = overlayScale
         frameInterval = CMTime(value: 1, timescale: CMTimeScale(fps))
         writer = try AVAssetWriter(outputURL: url, fileType: .mp4)
+        // 每隔几秒把索引写进文件，中途断掉时前面的仍能打开；正常结束后系统会整理成普通的 mp4
+        writer.movieFragmentInterval = CMTime(value: 5, timescale: 1)
         // H.264 的级别上限约为 4K 60 帧，更大或更快时改用 HEVC
         let codec: AVVideoCodecType = max(width, height) > 4096 || width * height * max(fps, 60) > 4096 * 2304 * 60 ? .hevc : .h264
         var compression: [String: Any] = [
@@ -126,6 +164,11 @@ final class RecordingWriter: NSObject, SCStreamOutput, @unchecked Sendable {
                 skipped = skipped + (time - start)
                 pauseStart = nil
                 resumeTime = time
+                if let screen = pausedScreen {
+                    pausedScreen = nil
+                    screenStatus = .complete
+                    appendScreen(screen.buffer, at: time, placement: screen.placement)
+                }
                 flushOverlay()   // 暂停时画的内容，继续后就要看得到
             }
         }
@@ -133,19 +176,26 @@ final class RecordingWriter: NSObject, SCStreamOutput, @unchecked Sendable {
 
     func stream(_ stream: SCStream, didOutputSampleBuffer sample: CMSampleBuffer, of type: SCStreamOutputType) {
         guard !closing, failure == nil, sample.isValid, sample.dataReadiness == .ready else { return }
-        guard pauseStart == nil, resumeTime.map({ sample.presentationTimeStamp >= $0 }) ?? true else { return }
+        let live = pauseStart == nil && (resumeTime.map { sample.presentationTimeStamp >= $0 } ?? true)
         if type != .screen {
-            appendAudio(sample, type: type)
+            if live { appendAudio(sample, type: type) }
             return
         }
         guard let info = (CMSampleBufferGetSampleAttachmentsArray(sample, createIfNecessary: false)
                           as? [[SCStreamFrameInfo: Any]])?.first, let raw = info[.status] as? Int,
               let status = SCFrameStatus(rawValue: raw) else { return }
+        let placement = fillsCorners ? sample.imageBuffer.flatMap { WindowPlacement(info, output: CGSize(width: CVPixelBufferGetWidth($0), height: CVPixelBufferGetHeight($0))) } : nil
+        guard live else {
+            let buffer = status == .complete || status == .started ? sample.imageBuffer : nil
+            if pauseStart != nil { if status != .idle { pausedScreen = buffer.map { ($0, placement) } } }
+            else if let buffer, let resumeTime { appendScreen(buffer, at: resumeTime, placement: placement) }   // 暂停快结束时的画面，送到时已经继续了
+            return
+        }
         switch status {
         case .complete, .started:
             guard let buffer = sample.imageBuffer else { return }
             screenStatus = status
-            appendScreen(buffer, at: sample.presentationTimeStamp)
+            appendScreen(buffer, at: sample.presentationTimeStamp, placement: placement)
         case .blank:
             guard screenStatus != .blank, let lastScreen else { return }
             screenStatus = .blank
@@ -161,6 +211,8 @@ final class RecordingWriter: NSObject, SCStreamOutput, @unchecked Sendable {
             append(blank, at: sample.presentationTimeStamp - skipped, state: .init())
         case .suspended, .stopped:
             screenStatus = status
+        case .idle:
+            keepAlive(at: sample.presentationTimeStamp - skipped)
         default:
             break
         }
@@ -183,17 +235,25 @@ final class RecordingWriter: NSObject, SCStreamOutput, @unchecked Sendable {
         }
         if !input.append(output) { fail() }
         else if writer.status == .failed { fail() }
+        keepAlive(at: output.presentationTimeStamp)
     }
 
-    func appendScreen(_ buffer: CVPixelBuffer, at time: CMTime) {
+    /// 画面一直不变时系统不送新画面，索引也就写不进文件。隔一分钟重复一次当前画面，中途断掉时最多少一分钟。
+    private func keepAlive(at time: CMTime) {
+        guard failure == nil, screenStatus == .started || screenStatus == .complete, let lastScreen, let lastTime, (time - lastTime).seconds > 60 else { return }
+        append(lastScreen, at: time, state: pointer?.state ?? .init())
+    }
+
+    func appendScreen(_ buffer: CVPixelBuffer, at time: CMTime, placement: WindowPlacement? = nil) {
         guard !closing, failure == nil, pauseStart == nil else { return }
         let time = time - skipped
         if firstTime == nil {
             writer.startSession(atSourceTime: time)
             firstTime = time
         }
-        if fillsCorners { CornerFill.fill(buffer) }
+        if fillsCorners { CornerFill.fill(buffer, in: placement?.rect) }
         lastScreen = buffer
+        self.placement = placement
         append(buffer, at: time, state: pointer?.state ?? .init())
     }
 
@@ -254,8 +314,8 @@ final class RecordingWriter: NSObject, SCStreamOutput, @unchecked Sendable {
                   CVPixelBufferPoolCreatePixelBuffer(nil, pool, &output) == kCVReturnSuccess,
                   let output else { fail(Self.error("无法分配视频帧。")); return }
             let source = CIImage(cvPixelBuffer: buffer, options: [.colorSpace: colorSpace])
-            var image = overlay.map { $0.composited(over: source).cropped(to: source.extent) } ?? source
-            if let pointer { image = pointer.frame(image, state: state) }
+            var image = overlay.map { place($0).composited(over: source).cropped(to: source.extent) } ?? source
+            if let pointer { image = pointer.frame(image, state: state, in: placement?.flipped) }
             CVBufferPropagateAttachments(buffer, output)
             context.render(image, to: output, bounds: source.extent, colorSpace: colorSpace)
             result = output
@@ -264,6 +324,13 @@ final class RecordingWriter: NSObject, SCStreamOutput, @unchecked Sendable {
         lastTime = stamp
         lastPointer = state
         drawnVersion = overlayVersion
+    }
+
+    /// 标注按开始录制时的窗口大小换算过，有留白时改按窗口现在的位置和比例摆放
+    private func place(_ overlay: CIImage) -> CIImage {
+        guard let placement, let overlayScale else { return overlay }
+        let area = placement.flipped, k = placement.scale / overlayScale
+        return overlay.transformed(by: CGAffineTransform(translationX: area.minX, y: area.minY).scaledBy(x: k, y: k))
     }
 
     private func fail(_ error: Error? = nil) {
@@ -279,6 +346,7 @@ final class RecordingWriter: NSObject, SCStreamOutput, @unchecked Sendable {
             self.releaseClick?.cancel()
             if self.writer.status == .writing { self.writer.cancelWriting() }
             self.lastScreen = nil
+            self.pausedScreen = nil
         }
     }
 
@@ -287,7 +355,8 @@ final class RecordingWriter: NSObject, SCStreamOutput, @unchecked Sendable {
             queue.async { [self] in
                 closing = true
                 releaseClick?.cancel()
-                guard failure == nil, let lastTime, let lastScreen else {
+                // 只是个别画面没处理成、文件本身没坏时，照常收尾，保住已经录下的
+                guard failure == nil || writer.status == .writing, let lastTime, let lastScreen else {
                     if writer.status == .writing { writer.cancelWriting() }
                     done.resume(throwing: failure ?? Self.error("未收到可保存的屏幕帧。"))
                     return
@@ -298,6 +367,7 @@ final class RecordingWriter: NSObject, SCStreamOutput, @unchecked Sendable {
                     append(lastScreen, at: end - frameInterval, state: lastPointer)
                 }
                 self.lastScreen = nil
+                pausedScreen = nil
                 guard writer.status == .writing else { done.resume(throwing: writer.error ?? Self.error("录屏写入失败。")); return }
                 writer.endSession(atSourceTime: end)
                 video.markAsFinished()

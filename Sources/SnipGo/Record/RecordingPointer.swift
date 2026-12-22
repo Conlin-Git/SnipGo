@@ -29,13 +29,14 @@ final class RecordingPointer {
         state.position = CGPoint(x: point.x - region.minX, y: point.y - region.minY)
     }
 
-    func frame(_ source: CIImage, state: State) -> CIImage {
+    /// content：录制范围在画面中的位置（左下角为原点）；nil 表示占满
+    func frame(_ source: CIImage, state: State, in content: CGRect? = nil) -> CIImage {
         guard let point = state.position else { return source }
-        let bounds = source.extent
-        let sx = bounds.width / region.width
-        let sy = bounds.height / region.height
+        let bounds = source.extent, area = content ?? bounds
+        let sx = area.width / region.width
+        let sy = area.height / region.height
         let transform = CGAffineTransform(a: sx / 2, b: 0, c: 0, d: sy / 2,
-            tx: bounds.minX + (point.x - 13) * sx, ty: bounds.minY + (point.y - 13) * sy)
+            tx: area.minX + (point.x - 13) * sx, ty: area.minY + (point.y - 13) * sy)
         return dot.transformed(by: transform).composited(over: source).cropped(to: bounds)
     }
 }

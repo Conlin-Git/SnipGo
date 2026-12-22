@@ -57,12 +57,15 @@ final class PinWindow: NSPanel {
 
     static let minZoom: CGFloat = 0.1
     static let maxZoom: CGFloat = 8
+    /// 很长的图一开始就缩到屏幕内，可能不到 10%；这时允许缩回这个大小，side 为那时较短的一边
+    private let start: (zoom: CGFloat, side: CGFloat)
 
     init(image: CGImage, frame: NSRect, baseSize: NSSize, zoom: CGFloat, lossless: Bool) {
         self.image = image
         self.baseSize = baseSize
         self.zoom = zoom
         self.lossless = lossless
+        start = (zoom, min(baseSize.width, baseSize.height) * zoom)
         pinView = PinView(frame: NSRect(origin: .zero, size: frame.size))
         super.init(contentRect: frame, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
         // 高于所有应用窗口（含全屏应用），仅低于截图遮罩
@@ -86,9 +89,10 @@ final class PinWindow: NSPanel {
     override var canBecomeKey: Bool { true }
 
     func setZoom(_ newZoom: CGFloat, anchor: NSPoint? = nil) {
-        let z = min(max(newZoom, Self.minZoom), Self.maxZoom)
+        let small = start.zoom < Self.minZoom, side = small ? min(20, start.side) : 20
+        let z = min(max(newZoom, small ? start.zoom : Self.minZoom), Self.maxZoom)
         let old = frame
-        let size = NSSize(width: max(20, baseSize.width * z), height: max(20, baseSize.height * z))
+        let size = NSSize(width: max(side, baseSize.width * z), height: max(side, baseSize.height * z))
         let a = anchor ?? NSPoint(x: old.midX, y: old.midY)
         let rx = old.width > 0 ? (a.x - old.minX) / old.width : 0.5
         let ry = old.height > 0 ? (a.y - old.minY) / old.height : 0.5

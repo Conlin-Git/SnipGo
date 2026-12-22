@@ -86,6 +86,108 @@ final class TextToolsTests: XCTestCase {
         XCTAssertEqual(model.text, "你好")
     }
 
+    func testChangingTheTargetWhileTranslatingTakesEffect() async {
+        let saved = AppSettings.defaults.object(forKey: SettingsKey.translateTarget)
+        defer { AppSettings.defaults.set(saved, forKey: SettingsKey.translateTarget) }
+        AppSettings.defaults.removeObject(forKey: SettingsKey.translateTarget)
+        let image = subtitle("Good morning everyone")
+        var asked: [String] = [], model: LiveTranslationModel!
+        model = LiveTranslationModel(capture: { image }) { texts, _, to in
+            asked.append(to)
+            if asked.count == 1 { model.setTarget("ja") }   // 第一次翻译还没回来就换了语言
+            return texts.map { _ in "【\(to)】" }
+        }
+        await model.tick()
+        XCTAssertEqual(model.text, "", "过期的译文不显示")
+        await model.tick()
+        XCTAssertEqual(asked, ["zh-Hans", "ja"])
+        XCTAssertEqual(model.text, "【ja】")
+        await model.tick()
+        XCTAssertEqual(asked.count, 2)
+        XCTAssertEqual(model.recognitions, 2, "之后画面没变，不再识别")
+    }
+
+    private static let mixed = ["Please restart the application to finish installing the update", "Conlin Chen, Maria Garcia, Olaf Svensson, Anders Jensen"]   // 人名会被判成丹麦语
+
+    private func paragraphs(_ lines: [String], background: CGFloat = 1) -> CGImage {
+        SmartEditTests.page(CGSize(width: 1400, height: 300), background: NSColor(white: background, alpha: 1)) { for (i, line) in lines.enumerated() { SmartEditTests.text(line, 40, CGFloat(220 - i * 130), size: 34) } }
+    }
+
+    func testUnsupportedParagraphKeepsTheOriginalAndOthersTranslate() async {
+        let image = paragraphs(Self.mixed)
+        var asked: [String] = []
+        let model = LiveTranslationModel(capture: { image }) { texts, from, to in asked.append(from); return texts.map { _ in "【\(to)】" } }
+        model.supports = { from, _ in from != "da" }
+        for _ in 0..<4 { await model.tick() }
+        XCTAssertNil(model.problem)
+        XCTAssertTrue(model.text.hasPrefix("【zh-Hans】"), model.text)
+        XCTAssertTrue(model.text.contains("Olaf Svensson"), "翻译不了的段落保留原文：\(model.text)")
+        XCTAssertEqual(asked, ["en"], "不支持的语言不去请求")
+        XCTAssertEqual(model.recognitions, 1, "画面没变不再识别")
+        // 只有翻译不了的内容时说明原因
+        let names = paragraphs([Self.mixed[1]]), only = LiveTranslationModel(capture: { names }) { texts, _, _ in texts }
+        only.supports = { _, _ in false }
+        for _ in 0..<3 { await only.tick() }
+        XCTAssertEqual(only.problem, "系统不支持 丹麦语 → 简体中文 的翻译")
+        XCTAssertEqual(only.recognitions, 1)
+    }
+
+    func testFailedParagraphIsRetriedWithoutRecognizingAgain() async throws {
+        struct Broken: Error {}
+        let image = paragraphs(Self.mixed)
+        var asked: [String] = [], broken = true
+        let model = LiveTranslationModel(capture: { image }) { texts, from, to in
+            asked.append(from)
+            if from == "da", broken { throw Broken() }
+            return texts.map { _ in "【\(from)】" }
+        }
+        model.supports = { _, _ in true }
+        await model.tick()
+        XCTAssertTrue(model.text.contains("【en】") && model.text.contains("Olaf Svensson"), "一段失败不影响其他段：\(model.text)")
+        XCTAssertNil(model.problem)
+        for _ in 0..<6 { await model.tick() }
+        XCTAssertEqual(asked.filter { $0 == "da" }.count, 2, "马上重试一次，之后间隔逐渐拉长，不会每次刷新都请求")
+        XCTAssertEqual(asked.filter { $0 == "en" }.count, 1)
+        broken = false
+        for _ in 0..<60 where !model.text.contains("【da】") { try await Task.sleep(for: .milliseconds(100)); await model.tick() }
+        XCTAssertTrue(model.text.contains("【en】") && model.text.contains("【da】"), "恢复后补上：\(model.text)")
+        XCTAssertEqual(model.recognitions, 1, "整个过程只识别一次")
+    }
+
+    func testRetryStillHappensOverMovingBackground() async throws {
+        struct Broken: Error {}
+        var shade: CGFloat = 1, broken = true, calls = 0
+        let model = LiveTranslationModel(capture: { shade = shade == 1 ? 0.9 : 1; return self.paragraphs([Self.mixed[0]], background: shade) }) { texts, _, _ in
+            calls += 1
+            if broken { throw Broken() }
+            return texts.map { _ in "【好】" }
+        }
+        model.covers = false
+        model.supports = { _, _ in true }
+        for _ in 0..<5 { await model.tick() }
+        XCTAssertNotNil(model.problem)
+        XCTAssertEqual(calls, 2)
+        broken = false
+        for _ in 0..<60 where model.text != "【好】" { try await Task.sleep(for: .milliseconds(100)); await model.tick() }
+        XCTAssertEqual(model.text, "【好】", "背景一直在变时也要重试")
+        XCTAssertNil(model.problem)
+    }
+
+    func testProblemClearsWhenCaptureRecovers() async {
+        struct Gone: LocalizedError { var errorDescription: String? { "这块屏幕已经断开。" } }
+        let image = subtitle("Good morning everyone")
+        var gone = false
+        let model = LiveTranslationModel(capture: { if gone { throw Gone() }; return image }) { texts, _, _ in texts.map { _ in "大家早上好" } }
+        await model.tick()
+        gone = true
+        await model.tick()
+        XCTAssertEqual(model.problem, "这块屏幕已经断开。")
+        gone = false
+        await model.tick()
+        XCTAssertNil(model.problem, "恢复后不能一直显示失败")
+        XCTAssertEqual(model.text, "大家早上好")
+    }
+
     func testSimilarTextCountsAsTheSame() {
         let line = "The quick brown fox jumps over the lazy dog near the river bank"
         XCTAssertTrue(LiveTranslationModel.isSame(line, line.replacingOccurrences(of: "river", with: "rlver")))

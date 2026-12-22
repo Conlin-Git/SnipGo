@@ -220,4 +220,94 @@ final class ScrollStitcherTests: XCTestCase {
         XCTAssertEqual(stitcher.totalHeight, 250)
         XCTAssertEqual(pixels(try XCTUnwrap(stitcher.compose())), rows(content, 0, 250))
     }
+
+    // MARK: 表格：每行只有几个字不同
+
+    /// 5×7 点阵数字，放大 3 倍；足够让各行只在编号、金额几处不同
+    private static let digits: [[UInt8]] = [[14, 17, 19, 21, 25, 17, 14], [4, 12, 4, 4, 4, 4, 14], [14, 17, 1, 2, 4, 8, 31], [31, 2, 4, 2, 1, 17, 14], [2, 6, 10, 18, 31, 2, 2],
+                                            [31, 16, 30, 1, 1, 17, 14], [6, 8, 16, 30, 17, 17, 14], [31, 1, 2, 4, 8, 8, 8], [14, 17, 17, 14, 17, 17, 14], [14, 17, 17, 15, 1, 2, 12]]
+
+    private struct Table {
+        static let width = 800, pitch = 48
+        let height: Int
+        let pixels: [UInt32]
+
+        init(rows: Int, seed: UInt64) {
+            height = rows * Table.pitch
+            var rng = LCG(s: seed), px = [UInt32](repeating: 0xFFFFFFFF, count: Table.width * height)
+            func put(_ number: Int, _ x: Int, _ y: Int) {
+                for (n, c) in String(number).enumerated() { for (row, bits) in ScrollStitcherTests.digits[Int(c.wholeNumberValue!)].enumerated() { for column in 0..<5 where bits >> (4 - column) & 1 == 1 {
+                    for dy in 0..<3 { for dx in 0..<3 { px[(y + row * 3 + dy) * Table.width + x + n * 18 + column * 3 + dx] = 0xFF202020 } }
+                } } }
+            }
+            for row in 0..<rows {
+                let y = row * Table.pitch
+                put(20260000 + row, 20, y + 12)          // 编号
+                put(20261222, 260, y + 12)               // 每行都一样的日期
+                put(100 + rng.next() % 900, 560, y + 12) // 金额
+                for x in 0..<Table.width { px[y * Table.width + x] = 0xFFE0E0E0 }
+            }
+            pixels = px
+        }
+
+        /// 可视区域；sidebar：左边是不跟着滚的侧栏
+        func frame(_ y: Int, _ height: Int, sidebar: Bool = false) -> StitchFrame {
+            var px = Array(pixels[(y * Table.width)..<((y + height) * Table.width)])
+            if sidebar { for row in 0..<height { for x in 0..<100 { px[row * Table.width + x] = row % 60 > 20 && row % 60 < 40 && x > 20 && x < 40 + row / 60 * 7 ? 0xFF8890A0 : 0xFFF5F6F8 } } }
+            return Frame(width: Table.width, height: height, pixels: px)
+        }
+    }
+
+    private struct Frame: StitchFrame {
+        let width, height: Int
+        let pixels: [UInt32]
+        func withBGRA<R>(_ body: (UnsafePointer<UInt8>, Int) -> R) -> R { pixels.withUnsafeBytes { body($0.bindMemory(to: UInt8.self).baseAddress!, width * 4) } }
+        func makeCGImage() -> CGImage? {
+            pixels.withUnsafeBytes { raw in
+                CGImage(width: width, height: height, bitsPerComponent: 8, bitsPerPixel: 32, bytesPerRow: width * 4, space: CGColorSpace(name: CGColorSpace.sRGB)!,
+                        bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue),
+                        provider: CGDataProvider(data: Data(raw) as CFData)!, decode: nil, shouldInterpolate: false, intent: .defaultIntent)
+            }
+        }
+    }
+
+    func testTableRowsAreNotJoinedWrongly() {
+        let table = Table(rows: 200, seed: 5), height = 720
+        var rng = LCG(s: 77), wrong: [String] = [], missed: [String] = []
+        for sidebar in [false, true] {
+            for n in 0..<60 {
+                let y = 1500 + rng.next() % 1500, stitcher = ScrollStitcher()
+                stitcher.process(table.frame(y, height, sidebar: sidebar))
+                guard case .appended(130) = stitcher.process(table.frame(y + 130, height, sidebar: sidebar)) else { missed.append("起步 \(y)"); continue }
+                // 正常往下、滚过头、往回滚
+                let step = n % 3 == 0 ? 1 + rng.next() % 450 : n % 3 == 1 ? height + rng.next() % height : -(20 + rng.next() % 500)
+                let result = stitcher.process(table.frame(y + 130 + step, height, sidebar: sidebar))
+                if n % 3 == 0, result == .appended(step) { continue }
+                if case .appended = result { wrong.append("\(sidebar ? "侧栏 " : "")\(step) → \(result)") }
+                else if n % 3 == 0, !sidebar { missed.append("\(step) → \(result)") }   // 有侧栏时一次滚很远本来就可能接不上，接错才算问题
+            }
+        }
+        XCTAssertEqual(missed, [], "正常往下滚都要接上")
+        XCTAssertEqual(wrong, [], "滚过头和往回滚时宁可不拼")
+    }
+
+    /// 滚过头后往回滚，接上了再往下：成图与原表逐像素一致
+    func testTableRecoversAfterScrollingTooFar() throws {
+        let table = Table(rows: 160, seed: 9), height = 720, stitcher = ScrollStitcher()
+        var y = 96
+        stitcher.process(table.frame(y, height))
+        func go(_ step: Int, _ count: Int) { for _ in 0..<count { y += step; stitcher.process(table.frame(y, height)) } }
+        go(35, 10)
+        let reached = stitcher.totalHeight
+        go(1100, 1)
+        go(30, 3)
+        XCTAssertEqual(stitcher.totalHeight, reached, "接不上时不拼")
+        go(-60, 21)   // 途中回到有重叠的位置时会接上
+        go(40, 40)
+        XCTAssertEqual(stitcher.totalHeight, y - 96 + height)
+        let out = try XCTUnwrap(stitcher.compose())
+        XCTAssertEqual(CGImageFrame(out).withBGRA { data, stride in
+            (0..<out.height).filter { row in (0..<Table.width).contains { x in data[row * stride + x * 4] != UInt8(truncatingIfNeeded: table.pixels[(96 + row) * Table.width + x]) } }.count
+        }, 0, "没有重复或缺失的行")
+    }
 }

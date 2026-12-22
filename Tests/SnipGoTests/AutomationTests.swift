@@ -65,6 +65,37 @@ final class AutomationTests: XCTestCase {
         do { _ = try await send(ControlRequest(command: .windows)); XCTFail("应当连不上") } catch { XCTAssertTrue(error.localizedDescription.contains("偏好设置")) }
     }
 
+    /// 对方发了请求却不读结果（比如被 ⌃Z 挂起）时，主线程照常工作；慢慢读也能读全
+    @MainActor
+    func testSlowReadersDoNotBlockTheApp() async throws {
+        setenv("SNIPGO_SOCKET", folder.appending(path: "s.sock").path, 1)
+        defer { unsetenv("SNIPGO_SOCKET") }
+        let list = (0..<400).map { ControlReply.Window(id: $0, app: "应用 \($0)", title: "一个比较长的窗口标题，用来撑满缓冲区", x: 0, y: 0, width: 1200, height: 800) }
+        let server = ControlServer()
+        server.handle = { _, _ in ControlReply(windows: list) }
+        server.start()
+        defer { server.stop() }
+        let fd = socket(AF_UNIX, SOCK_STREAM, 0)
+        XCTAssertEqual(try ControlSocket.withAddress(ControlSocket.path) { connect(fd, $0, $1) }, 0)
+        XCTAssertTrue(ControlSocket.write(try JSONEncoder().encode(ControlRequest(command: .windows)) + Data([10]), to: fd))
+        // 主线程真被卡住时由后台断开，免得测试一直等
+        let rescue = DispatchWorkItem { close(fd) }
+        DispatchQueue.global().asyncAfter(deadline: .now() + 3, execute: rescue)
+        var slowest = 0.0
+        for _ in 0..<40 {
+            let before = Date()
+            try await Task.sleep(for: .milliseconds(20))
+            slowest = max(slowest, -before.timeIntervalSinceNow)
+        }
+        rescue.cancel()
+        XCTAssertLessThan(slowest, 1.5, "主线程没有停住")
+        let line = try await Task.detached { try XCTUnwrap(ControlSocket.readLine(fd)) }.value
+        XCTAssertEqual(try JSONDecoder().decode(ControlReply.self, from: line).windows, list)
+        close(fd)
+        let other = try await Task.detached { try ControlSocket.send(ControlRequest(command: .windows)) }.value
+        XCTAssertEqual(other.windows?.count, 400)
+    }
+
     @MainActor
     func testMCPTools() throws {
         let page = folder.appending(path: "page.png")

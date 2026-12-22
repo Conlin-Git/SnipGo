@@ -316,6 +316,7 @@ public final class ScrollStitcher: @unchecked Sendable {
                 if mismatched == 0 { ambiguous.append(dy) }
             } else if score >= 3 {
                 if let b = best, (mismatched > b.mis || (mismatched == b.mis && score <= b.score)) { continue }
+                if dy > 0, conflicts(prev, cur, dy: dy, from: start, to: end - dy) { continue }
                 best = (dy, mismatched, score)
             }
         }
@@ -329,6 +330,23 @@ public final class ScrollStitcher: @unchecked Sendable {
         }
         if ambiguous.first == 0 { return 0 }
         return nil
+    }
+
+    /// 表格各行往往只差编号、金额几个字，整行平均后看不出来。逐块再看一遍：对不上、又不是停在原处不动的内容，
+    /// 超过一成半的行都有就不是同一段。正确的位移上几乎没有这样的行。
+    private func conflicts(_ prev: Features, _ cur: Features, dy: Int, from start: Int, to end: Int) -> Bool {
+        let blocks = Features.blocks
+        let a = prev.values, b = cur.values
+        var rows = 0, strange = 0
+        for i in start..<end where cur.detail[i] || prev.detail[i + dy] {
+            rows += 1
+            // 略去最外侧列块，避免滚动条影响判断
+            for x in 1..<(blocks - 1) {
+                let value = b[i * blocks + x]
+                if abs(value - a[(i + dy) * blocks + x]) > 6, abs(value - a[i * blocks + x]) > 6 { strange += 1; break }
+            }
+        }
+        return strange > 6 && strange * 100 > rows * 15
     }
 
     /// 选区内含固定侧栏、悬浮控件或滚动条时，整行不一定能对齐。
@@ -361,24 +379,28 @@ public final class ScrollStitcher: @unchecked Sendable {
         // 反向也参与比较，防止回滚时拼上重复内容。
         let maxShift = band - max(8, band / 8)
         var bestShift = 0, bestCount = 0
+        var rates = [(dy: Int, matches: Int, available: Int)]()
+        /// 能取到样本的范围
+        func span(_ dy: Int) -> (lo: Int, hi: Int) { ((top + 2 + max(0, -dy)) * blocks, (end - 2 - max(0, dy)) * blocks) }
+        func agrees(_ i: Int, _ dy: Int) -> Bool {
+            let j = i + dy * blocks
+            return abs(b[i] - a[j]) <= 2 && abs(b[i - radius] - a[j - radius]) <= 2 && abs(b[i + radius] - a[j + radius]) <= 2
+        }
         for dy in -maxShift...maxShift where dy != 0 {
-            let lo = (top + 2 + max(0, -dy)) * blocks
-            let hi = (end - 2 - max(0, dy)) * blocks
+            let (lo, hi) = span(dy)
             var available = 0, matches = 0, columns: UInt32 = 0
             var first = end, last = top
             for i in probes {
                 if i < lo { continue }
                 if i >= hi { break }
                 available += 1
-                let j = i + dy * blocks
-                guard abs(b[i] - a[j]) <= 2,
-                      abs(b[i - radius] - a[j - radius]) <= 2,
-                      abs(b[i + radius] - a[j + radius]) <= 2 else { continue }
+                guard agrees(i, dy) else { continue }
                 matches += 1
                 columns |= 1 << (i % blocks)
                 first = min(first, i / blocks)
                 last = i / blocks
             }
+            if available >= 12 { rates.append((dy, matches, available)) }
             // 至少六成样本同向移动，且分布在多列、跨越重叠画面的 1/5。
             // 按整帧计算跨度，避免局部动画两端的静止背景被误当成吸顶和吸底栏。
             guard matches > bestCount, matches >= 12, matches * 5 >= available * 3,
@@ -386,7 +408,21 @@ public final class ScrollStitcher: @unchecked Sendable {
             bestShift = dy
             bestCount = matches
         }
-        return bestShift > 0 ? bestShift : nil
+        guard bestShift > 0, let best = rates.first(where: { $0.dy == bestShift }) else { return nil }
+        // 表格里每行都有相同的字，错开整数行也有六到九成对得上，要再看几样，都不满足就不拼，由用户滚回去重接：
+        // 几乎全对得上；明显好过别的位移；或者对不上的集中在一处（动画、视频），别处连着一大片都对得上。
+        // 重叠很少、样本不够时，要好过别的位移更多才算。界限取自文章、表格、日志配上侧栏、滚动条、动画的合成页面。
+        let rate = Double(best.matches) / Double(best.available)
+        let other = rates.filter { abs($0.dy - bestShift) > 3 && $0.available * 3 >= best.available }.map { Double($0.matches) / Double($0.available) }.max() ?? 0
+        if other >= 0.95, rate < other { return nil }
+        if rate >= 0.94 || rate - other >= (best.available < 64 ? 0.4 : 0.12) { return bestShift }
+        let (lo, hi) = span(bestShift)
+        var run = 0, longest = 0
+        for i in probes where i >= lo && i < hi {
+            run = agrees(i, bestShift) ? run + 1 : 0
+            longest = max(longest, run)
+        }
+        return longest >= 24 && longest * 5 >= best.available ? bestShift : nil
     }
 }
 

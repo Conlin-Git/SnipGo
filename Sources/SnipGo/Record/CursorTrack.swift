@@ -98,6 +98,7 @@ final class CursorRecorder {
     private let region: () -> CGRect
     private let isOver: (CGPoint) -> Bool
     private let clock: () -> Double?
+    private let place: (CGPoint) -> CGPoint
     private var timer: Timer?
     private var known: [Data: Int] = [:]
     private var ticks = 0
@@ -105,10 +106,12 @@ final class CursorRecorder {
     /// - Parameters:
     ///   - region: 录制范围（全局坐标），录窗口时会移动
     ///   - isOver: 鼠标是否真的在录制的内容上（窗口可能被挡住）
+    ///   - place: 录制范围内的位置换成画面中的位置，录窗口时四周可能有留白
     ///   - clock: 当前的录像时间，暂停或还没开始时为 nil
-    init(region: @escaping () -> CGRect, isOver: @escaping (CGPoint) -> Bool = { _ in true }, clock: @escaping () -> Double?) {
+    init(region: @escaping () -> CGRect, isOver: @escaping (CGPoint) -> Bool = { _ in true }, place: @escaping (CGPoint) -> CGPoint = { $0 }, clock: @escaping () -> Double?) {
         self.region = region
         self.isOver = isOver
+        self.place = place
         self.clock = clock
         sampleImage()
         let timer = Timer(timeInterval: 1 / 60, repeats: true) { [weak self] _ in MainActor.assumeIsolated { self?.tick() } }
@@ -132,7 +135,8 @@ final class CursorRecorder {
             sampleImage()
             over = isOver(p)
         }
-        let sample = CursorTrack.Sample(time: time, x: (p.x - region.minX) / region.width, y: (p.y - region.minY) / region.height, image: over ? image : -1)
+        let at = place(CGPoint(x: (p.x - region.minX) / region.width, y: (p.y - region.minY) / region.height))
+        let sample = CursorTrack.Sample(time: time, x: at.x, y: at.y, image: over ? image : -1)
         // 鼠标不动时只留首尾两点
         if track.samples.count > 1, let last = track.samples.last {
             let before = track.samples[track.samples.count - 2]

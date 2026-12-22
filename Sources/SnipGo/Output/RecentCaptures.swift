@@ -105,15 +105,24 @@ final class RecentCaptures: NSObject, NSTableViewDataSource, NSTableViewDelegate
     private func indexTexts() {
         guard indexing == nil else { return }
         indexing = Task(priority: .background) {
-            while let file = history.entries.first(where: { texts[$0.file.url] == nil })?.file {
-                let text = await ImageOutput.indexText(of: file)
-                texts[file.url] = text
-                if panel?.isVisible == true { refresh() }
+            var wait = 1.0
+            while let done = await indexNext() {
+                if done { wait = 1; continue }
+                try? await Task.sleep(for: .seconds(wait))   // 让给手动识别，过一会儿再来
+                wait = min(wait * 2, 30)
             }
             let alive = Set(history.entries.map(\.file.url))
             texts = texts.filter { alive.contains($0.key) }
             indexing = nil
         }
+    }
+    /// 识别下一张；全部识别过时返回 nil，中途让给了手动识别时返回 false
+    private func indexNext() async -> Bool? {
+        guard let file = history.entries.first(where: { texts[$0.file.url] == nil })?.file else { return nil }
+        guard let text = await ImageOutput.indexText(of: file) else { return false }
+        texts[file.url] = text
+        if panel?.isVisible == true { refresh() }
+        return true
     }
     private var draggedFiles: [CaptureFile] = []
     private let table = NSTableView()
@@ -145,13 +154,13 @@ final class RecentCaptures: NSObject, NSTableViewDataSource, NSTableViewDelegate
         CaptureCoordinator.shared.edit(file)
     }
 
-    func add(_ file: CaptureFile, edit: EditSource? = nil) {
+    func add(_ file: CaptureFile, edit: EditSource? = nil, showsThumbnail: Bool = true) {
         guard history.add(file) else { return }
         if let edit { Task { await ImageOutput.attach(edit, to: file) } }
         indexTexts()
         refresh()
         dismissThumbnail()
-        guard let screen = NSScreen.screens.first(where: { $0.frame.contains(NSEvent.mouseLocation) }) ?? NSScreen.main else { return }
+        guard showsThumbnail, let screen = NSScreen.screens.first(where: { $0.frame.contains(NSEvent.mouseLocation) }) ?? NSScreen.main else { return }
         let thumbnail = RecentThumbnailPanel(image: previewImage(file), screen: screen,
             export: { file.url as NSURL },
             actions: [

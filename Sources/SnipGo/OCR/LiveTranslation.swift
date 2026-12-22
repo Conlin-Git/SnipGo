@@ -66,7 +66,15 @@ final class LiveTranslationModel: ObservableObject {
     private var signature: [UInt8] = []
     private var source = ""
     private var empties = 0
+    /// 换语言或换显示方式时加一，途中的旧结果据此丢弃
+    private var revision = 0
     private var cache: [String: String] = [:]
+    /// 暂时没译成的文字和语言，到时间再试；画面没变时不用重新识别
+    private var pending: (text: RecognizedText, languages: Set<String>, time: Date)?
+    private var delay: TimeInterval = 0
+    var supports: (_ source: String, _ target: String) async -> Bool = { source, target in
+        await LanguageAvailability().status(from: Locale.Language(identifier: source), to: Locale.Language(identifier: target)) != .unsupported
+    }
     private(set) var recognitions = 0
     private var loop: Task<Void, Never>?
 
@@ -103,50 +111,82 @@ final class LiveTranslationModel: ObservableObject {
     private func redo() {
         signature = []
         source = ""
+        revision += 1
+        pending = nil
+        delay = 0
     }
 
     func tick() async {
         do {
             let image = try await capture(), now = Self.signature(image)
-            guard Self.changed(signature, now) else { return }
+            guard Self.changed(signature, now) else {
+                // 画面没变就不再识别，只把上次没译成的段落再试一次
+                if let pending, pending.time <= Date() { await show(pending.text, on: image) }
+                return
+            }
             let fragments = try await TextRecognizer.recognize(image), recognized = TextLayout.analyze(fragments)
             signature = now
             recognitions += 1
             guard !recognized.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
                 // 字幕切换时会有一瞬间没有文字，连续两次都没有才清空
                 empties += 1
-                if empties > 1 { text = ""; layer = nil; source = "" } else { signature = [] }
+                if empties > 1 { text = ""; layer = nil; source = ""; pending = nil } else { signature = [] }
                 return
             }
             empties = 0
             let same = Self.isSame(source, recognized.text)
-            if same, !covers { return }
-            var units = recognized.units(for: recognized.text)
-            let context = TextLanguage.Context(recognized.text), languages = units.map { TextLanguage.identify($0.text, in: context) }
-            let main = TextLanguage.dominant(zip(languages, units).map { ($0, $1.text) })
-            if userTarget == nil { target = TranslateLanguages.defaultTarget(forSource: main) }
-            let target = target
-            var done = Set<Int>()
-            for language in Set(languages.compactMap { $0 }).sorted() where language != target {
-                let indices = languages.indices.filter { languages[$0] == language }
-                let missing = indices.filter { cache[Self.key(language, target, units[$0].text)] == nil }
-                if !missing.isEmpty {
-                    let replies = try await translate(missing.map { units[$0].text }, language, target)
-                    if cache.count > 800 { cache.removeAll() }
-                    for (i, reply) in zip(missing, replies) { cache[Self.key(language, target, units[i].text)] = reply }
-                }
-                for i in indices { if let reply = cache[Self.key(language, target, units[i].text)] { units[i].text = reply; done.insert(i) } }
-            }
-            guard !Task.isCancelled else { return }
-            source = recognized.text
-            problem = nil
-            text = units.map { $0.lead + $0.text }.joined().trimmingCharacters(in: .whitespacesAndNewlines)
-            if covers {
-                let shown = done.sorted().map { units[$0] }.filter { !$0.lines.isEmpty }
-                layer = shown.isEmpty ? nil : await Task.detached(priority: .userInitiated) { TranslationOverlay.render(shown, on: image) }.value
-            } else { layer = nil }
+            if !same { pending = nil; delay = 0 }
+            if same, !covers, (pending?.time ?? .distantFuture) > Date() { return }
+            await show(recognized, on: image)
         } catch is CancellationError {
-        } catch { problem = error.localizedDescription; signature = [] }
+        } catch { problem = error.localizedDescription; signature = []; source = "" }
+    }
+
+    /// 翻译并显示。某种语言翻译不了或暂时失败时保留那几段的原文，其他段照常翻译。
+    private func show(_ recognized: RecognizedText, on image: CGImage) async {
+        let revision = revision, waiting = pending.map { $0.time > Date() ? $0.languages : [] } ?? []
+        var units = recognized.units(for: recognized.text)
+        let context = TextLanguage.Context(recognized.text), languages = units.map { TextLanguage.identify($0.text, in: context) }
+        let main = TextLanguage.dominant(zip(languages, units).map { ($0, $1.text) })
+        if userTarget == nil { target = TranslateLanguages.defaultTarget(forSource: main) }
+        let target = target
+        var done = Set<Int>(), unsupported: [String] = [], failed = Set<String>(), failure: String?
+        for language in Set(languages.compactMap { $0 }).sorted() where language != target {
+            let indices = languages.indices.filter { languages[$0] == language }
+            let missing = indices.filter { cache[Self.key(language, target, units[$0].text)] == nil }
+            if !missing.isEmpty {
+                if waiting.contains(language) { failed.insert(language) }
+                else if await !supports(language, target) { unsupported.append(language) }
+                else {
+                    do {
+                        let replies = try await translate(missing.map { units[$0].text }, language, target)
+                        if cache.count > 800 { cache.removeAll() }
+                        for (i, reply) in zip(missing, replies) { cache[Self.key(language, target, units[i].text)] = reply }
+                    } catch {
+                        guard !Task.isCancelled else { return }
+                        failed.insert(language)
+                        failure = error.localizedDescription
+                    }
+                }
+            }
+            for i in indices { if let reply = cache[Self.key(language, target, units[i].text)] { units[i].text = reply; done.insert(i) } }
+        }
+        guard !Task.isCancelled, revision == self.revision else { return }
+        source = recognized.text
+        if failed.isEmpty { pending = nil; delay = 0 }
+        else if failure != nil {
+            // 先马上重试一次，之后越等越久，最多半分钟
+            pending = (recognized, failed, Date() + delay)
+            delay = min(max(delay * 2, 2), 30)
+        } else { pending?.text = recognized }
+        if done.isEmpty, !failed.isEmpty { if let failure { problem = failure } }
+        else if done.isEmpty, !unsupported.isEmpty { problem = "系统不支持 \(unsupported.map(TranslateLanguages.displayName).joined(separator: "、")) → \(TranslateLanguages.displayName(target)) 的翻译" }
+        else { problem = nil }
+        text = units.map { $0.lead + $0.text }.joined().trimmingCharacters(in: .whitespacesAndNewlines)
+        if covers {
+            let shown = done.sorted().map { units[$0] }.filter { !$0.lines.isEmpty }
+            layer = shown.isEmpty ? nil : await Task.detached(priority: .userInitiated) { TranslationOverlay.render(shown, on: image) }.value
+        } else { layer = nil }
     }
 
     private static func key(_ a: String, _ b: String, _ text: String) -> String { "\(a)>\(b)|\(text)" }

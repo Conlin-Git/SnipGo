@@ -7,14 +7,17 @@ final class ScreenRuler {
     private(set) static var current: ScreenRuler?
     private var windows: [OverlayWindow] = []
     private var previousApp: NSRunningApplication?
+    /// 截屏还没返回时可能已经被关掉，之后不能再显示
+    private var closed = false
 
     static func toggle() {
         if let current { current.close(); return }
-        guard !CaptureCoordinator.shared.isActive, Permissions.ensureScreenCapture() else { return }
+        guard !CaptureCoordinator.shared.isActive, !CaptureCoordinator.dialogIsOpen(), Permissions.ensureScreenCapture() else { return }
         let ruler = ScreenRuler()
         current = ruler
         Task {
             do { ruler.show(try await ScreenSnapshotter.captureAll()) } catch {
+                guard !ruler.closed else { return }
                 current = nil
                 CaptureCoordinator.showError("无法打开屏幕标尺", error)
             }
@@ -22,6 +25,7 @@ final class ScreenRuler {
     }
 
     func show(_ snapshots: [ScreenSnapshot]) {
+        guard !closed else { return }
         let front = NSWorkspace.shared.frontmostApplication
         previousApp = front?.processIdentifier == ProcessInfo.processInfo.processIdentifier ? nil : front
         let mouse = NSEvent.mouseLocation
@@ -39,6 +43,7 @@ final class ScreenRuler {
     }
 
     func close() {
+        closed = true
         windows.forEach { $0.orderOut(nil); $0.close() }
         windows.removeAll()
         Self.current = nil

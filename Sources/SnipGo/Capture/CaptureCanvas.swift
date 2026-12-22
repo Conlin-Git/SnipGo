@@ -12,8 +12,10 @@ final class CaptureCanvas {
     var selection: CGRect? {
         didSet {
             guard oldValue != selection else { return }
-            if translation?.rect != selection { translation = nil }   // 译文只对应原来的选区
-            redraw()
+            if let translation, translation.rect != selection { self.translation = nil }   // 译文只对应原来的选区
+            // 拖动时每次都会走到这里，只重画变化的地方；操作提示和临时提示跟着选区出现或换屏幕，要整屏重画
+            guard let oldValue, let selection, message == nil else { redraw(); return }
+            views.forEach { $0.updateMagnifier(); $0.redrawSelection(from: oldValue, to: selection) }
         }
     }
     /// 选区里各行文字的位置，供荧光笔贴合；选区变了就作废
@@ -46,7 +48,7 @@ final class CaptureCanvas {
 
     /// 正在挑选要剪掉的一条；cut 为拖出的范围
     var isCutting = false { didSet { if !isCutting { cut = nil }; redraw() } }
-    var cut: StripCut? { didSet { redraw() } }
+    var cut: StripCut? { didSet { redrawInside() } }
     /// 剪掉过一条，撤销到底时可以恢复剪之前的样子
     var canRestoreCut = false
 
@@ -100,9 +102,9 @@ final class CaptureCanvas {
         }
     }
     /// 正在移动、缩放或旋转的标注，松手后才写入
-    var previews: [Int: Annotation] = [:] { didSet { redraw() } }
+    var previews: [Int: Annotation] = [:] { didSet { redrawInside() } }
     /// 移动标注时吸附到的对齐线
-    var guides: [AlignmentGuide] = [] { didSet { if oldValue != guides { redraw() } } }
+    var guides: [AlignmentGuide] = [] { didSet { if oldValue != guides { redrawInside() } } }
     var editingTextIndex: Int? { didSet { redraw() } }
     var visibleAnnotations: [Annotation] {
         if let index = editingTextIndex { return annotations.enumerated().compactMap { $0.offset == index ? nil : $0.element } }
@@ -205,15 +207,22 @@ final class CaptureCanvas {
         if box.height <= area.height { dy = min(max(dy, area.minY - box.minY), area.maxY - box.maxY) }
         let count = annotations.count
         changeAnnotations { all in
-            for item in list { all.append(item.mapped(offset: CGPoint(x: dx, y: dy), scale: 1)) }
+            // 新加的编号接在已有的后面
+            let last = all.filter { $0.tool == .step }.map(\.number).max() ?? 0
+            for item in list {
+                var copy = item.mapped(offset: CGPoint(x: dx, y: dy), scale: 1)
+                if copy.tool == .step { copy.number += last }
+                all.append(copy)
+            }
             Self.renumber(&all)
         }
         select(Array(count..<annotations.count))
     }
 
-    private static func renumber(_ list: inout [Annotation]) {
-        var number = 1
-        for i in list.indices where list[i].tool == .step { list[i].number = number; number += 1 }
+    /// 补上空缺的编号，先后不变；图层可能调过，不能按图层顺序编
+    static func renumber(_ list: inout [Annotation]) {
+        let steps = list.indices.filter { list[$0].tool == .step }.sorted { (list[$0].number, $0) < (list[$1].number, $1) }
+        for (i, index) in steps.enumerated() { list[index].number = i + 1 }
     }
 
     func deleteSelected() {
@@ -296,6 +305,12 @@ final class CaptureCanvas {
     }
 
     func redraw() { views.forEach { $0.updateMagnifier(); $0.needsDisplay = true } }
+
+    /// 只有选区里面的画面变了
+    private func redrawInside() {
+        guard let selection else { redraw(); return }
+        views.forEach { $0.updateMagnifier(); $0.redrawSelection(from: selection, to: selection) }
+    }
 
     /// 所有屏幕的外接矩形，供选区跨屏移动和调整
     var unionRect: CGRect { views.reduce(CGRect.null) { $0.union($1.imageRect) } }

@@ -13,6 +13,16 @@ struct ScreenSnapshot {
     var zoom: CGFloat = 1
 }
 
+/// 一块显示器的编号、位置、尺寸和缩放。进出全屏、改程序坞大小也会收到屏幕变化的通知，要靠它判断是不是真的变了
+struct ScreenPlace: Equatable {
+    let id: CGDirectDisplayID?
+    let frame: CGRect
+    let scale: CGFloat
+
+    init(id: CGDirectDisplayID?, frame: CGRect, scale: CGFloat) { (self.id, self.frame, self.scale) = (id, frame, scale) }
+    init(_ screen: NSScreen) { self.init(id: ScreenSnapshotter.displayID(of: screen), frame: screen.frame, scale: screen.backingScaleFactor) }
+}
+
 /// 屏幕上的一个普通窗口（全局 Cocoa 坐标）
 struct CapturableWindow {
     let id: CGWindowID

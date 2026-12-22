@@ -47,7 +47,7 @@ enum SettingsTransfer {
     private static func isValid(_ value: Any, for key: String) -> Bool {
         if key.hasPrefix("hotKey.") {
             guard let shortcut = value as? [String: Any] else { return false }
-            return shortcut.isEmpty || shortcut["keyCode"] is Int && shortcut["modifiers"] is Int && shortcut["key"] is String
+            return shortcut.isEmpty || Shortcut(saved: shortcut) != nil
         }
         switch key {
         case SettingsKey.backdrop: return (value as? Data).flatMap { try? JSONDecoder().decode(Backdrop.self, from: $0) } != nil

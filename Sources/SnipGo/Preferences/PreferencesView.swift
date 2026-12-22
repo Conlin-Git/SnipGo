@@ -48,6 +48,9 @@ struct PreferencesView: View {
         NSPasteboard.general.setString(text, forType: .string)
     }
 
+    /// 系统只在 SnipGo 自己重复设置时报告失败，和其他应用冲突时照样返回成功
+    static func conflictNote(_ list: String) -> String { "快捷键重复，没有生效：" + list }
+
     private func exportSettings() {
         let panel = NSSavePanel()
         panel.nameFieldStringValue = "SnipGo 设置.\(SettingsTransfer.fileExtension)"
@@ -181,7 +184,7 @@ struct PreferencesView: View {
 
             row("快捷键:") {
                 VStack(alignment: .leading, spacing: 6) {
-                    if !conflicts.isEmpty { Text("快捷键被占用：" + conflicts).foregroundStyle(.red) }
+                    if !conflicts.isEmpty { Text(Self.conflictNote(conflicts)).foregroundStyle(.red) }
                     ForEach(HotKeyAction.allCases, id: \.self) { action in
                         HStack(spacing: 10) {
                             Text(action.title).frame(width: 110, alignment: .leading)
@@ -189,7 +192,7 @@ struct PreferencesView: View {
                         }
                     }
                     Text("录屏快捷键在录制中再按一次即停止。").font(.callout).foregroundStyle(.secondary)
-                    Text("设置方法：点击上方输入框，直接按下新的组合键即可保存。\n组合键需包含 ⌘、⌃、⌥ 之一（如 ⌘⇧1），也可单独使用 F1–F12（fn+F1…F12）。\n按 Delete 清除，按 Esc 取消。")
+                    Text("设置方法：点击上方输入框，直接按下新的组合键即可保存。\n组合键需包含 ⌘、⌃、⌥ 之一（如 ⌘⇧1），也可单独使用 F1–F12（fn+F1…F12）。\n按 Delete 清除，按 Esc 取消。\n和其他应用的快捷键冲突时检测不到，按了没有反应就换一组。")
                         .font(.callout)
                         .foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)

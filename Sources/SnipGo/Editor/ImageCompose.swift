@@ -50,18 +50,30 @@ enum ImageCompose {
         guard hasTop || hasBottom || hasLeft || hasRight else { return nil }
         let up = hasTop ? edge(w) { pixel(left + $0, 0) } : nil, down = hasBottom ? edge(w) { pixel(left + $0, H - 1) } : nil
         let west = hasLeft ? edge(h) { pixel(0, top + $0) } : nil, east = hasRight ? edge(h) { pixel(W - 1, top + $0) } : nil
-        for y in 0..<h {
+        // 拖动时每帧都要算：四条边复制成裸指针，各行再分给多个核心，大面积也跟手
+        let sides = [up, down, west, east].map { colors in colors.map { list in
+            let copy = UnsafeMutablePointer<Color>.allocate(capacity: list.count)
+            copy.initialize(from: list, count: list.count)
+            return copy
+        } }
+        defer { sides.forEach { $0?.deallocate() } }
+        let (t, b, l, r) = (sides[0], sides[1], sides[2], sides[3])
+        DispatchQueue.concurrentPerform(iterations: h) { y in
             let v = (Float(y) + 1) / Float(h + 1)
             for x in 0..<w {
                 let u = (Float(x) + 1) / Float(w + 1)
                 // 离哪条边近就更像哪条边
                 var sum = Color.zero, weight: Float = 0
-                for (colors, index, distance) in [(up, x, v * Float(h)), (down, x, (1 - v) * Float(h)), (west, y, u * Float(w)), (east, y, (1 - u) * Float(w))] {
-                    guard let colors else { continue }
+                func add(_ colors: UnsafeMutablePointer<Color>?, _ index: Int, _ distance: Float) {
+                    guard let colors else { return }
                     let k = 1 / max(distance, 0.5)
                     sum += colors[index] * k
                     weight += k
                 }
+                add(t, x, v * Float(h))
+                add(b, x, (1 - v) * Float(h))
+                add(l, y, u * Float(w))
+                add(r, y, (1 - u) * Float(w))
                 let c = sum / weight, i = (y * w + x) * 4
                 for n in 0..<4 { to[i + n] = UInt8(min(255, max(0, c[n].rounded()))) }
             }
