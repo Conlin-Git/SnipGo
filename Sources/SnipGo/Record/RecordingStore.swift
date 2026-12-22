@@ -1,0 +1,126 @@
+import AVFoundation
+import Foundation
+
+/// 一段录屏的剪辑工程：原录像、录制信息和剪辑方案放在一个文件夹里，存过之后还能接着改
+struct RecordingPackage: Sendable {
+    let id: UUID
+    let folder: URL
+    var source: URL { folder.appendingPathComponent("source.mp4") }
+    var info: RecordingInfo
+    var project: RecordingProject
+    /// 视频文件里已经包含的方案；nil 表示还没合成过
+    var rendered: RecordingProject?
+}
+
+/// 工程存在「应用支持」里，成片用扩展属性记住对应的工程，改名或移动后仍能找到
+enum RecordingStore {
+    static var directory: URL = {
+        let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first ?? FileManager.default.temporaryDirectory
+        return base.appendingPathComponent("SnipGo/Projects", isDirectory: true)
+    }()
+    private static let attribute = "local.snipgo.project"
+
+    /// 由录像新建工程。同一磁盘上复制不占额外空间（APFS 克隆），成片改动后才各占一份。
+    static func create(from video: URL, info: RecordingInfo, edit: (inout RecordingProject) -> Void = { _ in }) async throws -> RecordingPackage {
+        let length = try await AVURLAsset(url: video).load(.duration).seconds
+        guard length > 0 else { throw RecordingWriter.error("视频内容为空。") }
+        let id = UUID(), folder = directory.appendingPathComponent(id.uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        var project = RecordingProject(length: length)
+        edit(&project)
+        let package = RecordingPackage(id: id, folder: folder, info: info, project: project, rendered: info.cursor == nil ? project : nil)
+        do {
+            try FileManager.default.copyItem(at: video, to: package.source)
+            try JSONEncoder().encode(info).write(to: folder.appendingPathComponent("info.json"), options: .atomic)
+            try save(package)
+        } catch {
+            try? FileManager.default.removeItem(at: folder)
+            throw error
+        }
+        return package
+    }
+
+    static func save(_ package: RecordingPackage) throws {
+        try JSONEncoder().encode(package.project).write(to: package.folder.appendingPathComponent("project.json"), options: .atomic)
+        if let rendered = package.rendered { try JSONEncoder().encode(rendered).write(to: package.folder.appendingPathComponent("rendered.json"), options: .atomic) }
+    }
+
+    static func load(_ id: UUID) -> RecordingPackage? {
+        let folder = directory.appendingPathComponent(id.uuidString, isDirectory: true)
+        guard let info = try? JSONDecoder().decode(RecordingInfo.self, from: Data(contentsOf: folder.appendingPathComponent("info.json"))),
+              let project = try? JSONDecoder().decode(RecordingProject.self, from: Data(contentsOf: folder.appendingPathComponent("project.json"))),
+              !project.clips.isEmpty else { return nil }
+        let rendered = try? JSONDecoder().decode(RecordingProject.self, from: Data(contentsOf: folder.appendingPathComponent("rendered.json")))
+        let package = RecordingPackage(id: id, folder: folder, info: info, project: project, rendered: rendered)
+        return FileManager.default.fileExists(atPath: package.source.path) ? package : nil
+    }
+
+    /// 成片对应的工程；没有或已被清理时返回 nil
+    static func package(for video: URL) -> RecordingPackage? {
+        var buffer = [UInt8](repeating: 0, count: 64)
+        let count = getxattr(video.path, attribute, &buffer, buffer.count, 0, 0)
+        guard count > 0, let id = UUID(uuidString: String(decoding: buffer[..<count], as: UTF8.self)) else { return nil }
+        return load(id)
+    }
+
+    static func link(_ video: URL, to id: UUID) {
+        let value = Array(id.uuidString.utf8)
+        setxattr(video.path, attribute, value, value.count, 0, 0)
+    }
+
+    /// 只留最近用过的若干个工程
+    static func cleanUp(keeping limit: Int, except open: Set<UUID> = []) {
+        let files = FileManager.default
+        guard let folders = try? files.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil) else { return }
+        let dated = folders.filter { UUID(uuidString: $0.lastPathComponent) != nil }.map { folder -> (URL, Date) in
+            let file = folder.appendingPathComponent("project.json")
+            return (folder, (try? files.attributesOfItem(atPath: file.path)[.modificationDate] as? Date) ?? .distantPast)
+        }.sorted { $0.1 > $1.1 }
+        for (folder, _) in dated.dropFirst(max(0, limit)) where !open.contains(UUID(uuidString: folder.lastPathComponent)!) { try? files.removeItem(at: folder) }
+    }
+}
+
+enum RecordingExporter {
+    /// 导出成片到 target 同目录的临时文件。没有任何改动时直接复制；否则重新编码，剪掉的画面不会留在文件里。
+    static func export(_ package: RecordingPackage, project: RecordingProject? = nil, nextTo target: URL,
+                       progress: @escaping @Sendable (Double) -> Void = { _ in }) async throws -> URL {
+        let project = project ?? package.project
+        let draft = target.deletingLastPathComponent().appendingPathComponent(".snipgo-\(UUID().uuidString).mp4")
+        if project.isUntouched, package.info.cursor == nil {
+            try FileManager.default.copyItem(at: package.source, to: draft)
+            return draft
+        }
+        let asset = AVURLAsset(url: package.source)
+        let timeline = try await RecordingCompositor.timeline(asset, project: project)
+        guard let session = AVAssetExportSession(asset: timeline, presetName: AVAssetExportPresetHighestQuality) else { throw RecordingWriter.error("无法导出视频。") }
+        session.videoComposition = try await RecordingCompositor.effects(for: timeline, project: project, info: package.info)
+        session.audioTimePitchAlgorithm = .spectral   // 变速不变调
+        session.shouldOptimizeForNetworkUse = true
+        let monitor = Task {
+            for await state in session.states(updateInterval: 0.2) {
+                if case .exporting(let value) = state { progress(value.fractionCompleted) }
+            }
+        }
+        defer { monitor.cancel(); withExtendedLifetime(asset) {} }
+        do { try await session.export(to: draft, as: .mp4) } catch {
+            try? FileManager.default.removeItem(at: draft)
+            throw error
+        }
+        return draft
+    }
+
+    /// 用新导出的文件替换成片，之前的移到废纸篓；放不回原处时另存一份
+    static func replace(_ target: URL, with draft: URL, project id: UUID) throws -> URL {
+        let files = FileManager.default
+        var place = target
+        do {
+            if files.fileExists(atPath: target.path) { try files.trashItem(at: target, resultingItemURL: nil) }
+            try files.moveItem(at: draft, to: place)
+        } catch {
+            place = ImageOutput.uniqueURL(ext: "mp4")
+            try files.moveItem(at: draft, to: place)
+        }
+        RecordingStore.link(place, to: id)
+        return place
+    }
+}

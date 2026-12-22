@@ -6,7 +6,7 @@ import XCTest
 final class RecordingBoundaryTests: XCTestCase {
     @MainActor
     func testSessionShowsMasksBeforeAsyncStartupAndRemovesThemOnStop() async throws {
-        _ = NSApplication.shared
+        QuietWindows.install()
         let screen = try XCTUnwrap(NSScreen.main)
         let content = try await SCShareableContent.currentProcess
         let display = try XCTUnwrap(content.displays.first { $0.displayID == ScreenSnapshotter.displayID(of: screen) })
@@ -32,7 +32,7 @@ final class RecordingBoundaryTests: XCTestCase {
 
     @MainActor
     func testCompositedWindowKeepsTheCutoutTransparent() async throws {
-        _ = NSApplication.shared
+        QuietWindows.install()
         let screen = try XCTUnwrap(NSScreen.main)
         let panel = RecordingBoundary(screen: screen, localRect: CGRect(x: 16, y: 16, width: 32, height: 32))
         defer { panel.close() }
@@ -55,7 +55,7 @@ final class RecordingBoundaryTests: XCTestCase {
 
     @MainActor
     func testMaskLeavesOnlyTheRecordedRegionClear() throws {
-        _ = NSApplication.shared
+        QuietWindows.install()
         let screen = try XCTUnwrap(NSScreen.main)
         let region = CGRect(x: 12, y: 16, width: 32, height: 20)
         for cutout in [region, nil, CGRect(origin: .zero, size: screen.frame.size)] {

@@ -5,9 +5,6 @@ import UniformTypeIdentifiers
 
 /// 把录好的视频转成 GIF。画面没变化的帧合并成一帧并延长停留时间，静态桌面的文件会小很多。
 enum GIFExporter {
-    /// GIF 的帧间隔以 1/100 秒计，15 帧左右在体积和流畅之间较合适
-    static let framesPerSecond = 15.0
-
     struct Failure: LocalizedError {
         let errorDescription: String?
         init(_ message: String) { errorDescription = message }
@@ -16,7 +13,8 @@ enum GIFExporter {
     /// - Parameters:
     ///   - range: 只转换这一段；nil 为整段
     ///   - maxWidth: 输出宽度上限（像素），小于它的视频保持原尺寸
-    static func export(_ source: URL, to target: URL, range: CMTimeRange? = nil, maxWidth: Int = 960,
+    ///   - framesPerSecond: 帧率上限。GIF 的帧间隔以 1/100 秒计，15 帧左右在体积和流畅之间较合适
+    static func export(_ source: URL, to target: URL, range: CMTimeRange? = nil, maxWidth: Int = 960, framesPerSecond: Int = AppSettings.gifFPS,
                        progress: @escaping @Sendable (Double) -> Void = { _ in }) async throws {
         let asset = AVURLAsset(url: source)
         guard let track = try await asset.loadTracks(withMediaType: .video).first else { throw Failure("视频里没有画面。") }
@@ -33,7 +31,7 @@ enum GIFExporter {
         try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { (done: CheckedContinuation<Void, Error>) in
                 DispatchQueue.global(qos: .userInitiated).async {
-                    done.resume(with: Result { try convert(asset, track: track, span: span, width: width, height: height,
+                    done.resume(with: Result { try convert(asset, track: track, span: span, rate: Double(framesPerSecond), width: width, height: height,
                                                            to: draft, cancelled: cancelled, progress: progress) })
                 }
             }
@@ -49,7 +47,7 @@ enum GIFExporter {
         var isSet: Bool { lock.withLock { value } }
     }
 
-    private static func convert(_ asset: AVAsset, track: AVAssetTrack, span: CMTimeRange, width: Int, height: Int, to target: URL,
+    private static func convert(_ asset: AVAsset, track: AVAssetTrack, span: CMTimeRange, rate: Double, width: Int, height: Int, to target: URL,
                                 cancelled: Flag, progress: (Double) -> Void) throws {
         let reader = try AVAssetReader(asset: asset)
         let output = AVAssetReaderTrackOutput(track: track, outputSettings: [
@@ -64,7 +62,7 @@ enum GIFExporter {
 
         let encoder = try GIFEncoder(url: target, width: width, height: height)
         var held: (frame: [UInt8], start: Double)?
-        let step = 1 / framesPerSecond, length = span.duration.seconds
+        let step = 1 / rate, length = span.duration.seconds
         while let sample = output.copyNextSampleBuffer() {
             if cancelled.isSet { reader.cancelReading(); throw CancellationError() }
             try autoreleasepool {

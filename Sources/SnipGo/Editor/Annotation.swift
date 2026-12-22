@@ -70,7 +70,7 @@ enum AnnotationTool: Int, CaseIterable, Codable {
         case .rect: return [("square", "描边"), ("square.fill", "填充"), ("square.dashed", "虚线")]
         case .ellipse: return [("circle", "描边"), ("circle.fill", "填充"), ("circle.dashed", "虚线")]
         case .line: return [("minus", "实线"), ("ellipsis", "虚线")]
-        case .arrow: return [("arrow.right", "单向"), ("arrow.left.and.right", "双向"), ("ellipsis", "虚线")]
+        case .arrow: return [("arrow.right", "单向"), ("arrow.left.and.right", "双向"), ("ellipsis", "虚线"), ("arrow.turn.up.right", "弯曲")]
         case .mosaic: return [("scribble", "涂抹"), ("rectangle.dashed", "框选"), ("eraser", "擦除：用周围的颜色填平")]
         case .blur: return [("scribble", "涂抹"), ("rectangle.dashed", "框选")]
         case .stamp: return ["👍", "👎", "✅", "❌", "⭐️", "🔥", "❤️", "👀", "❗️", "❓", "🎉", "😂"].map { ($0, $0) }
@@ -98,6 +98,10 @@ struct Annotation {
     var number = 0
     /// 画法，对应 tool.variants 的下标
     var variant = 0
+    /// 绕自身中心的旋转角（弧度，逆时针）
+    var rotation: CGFloat = 0
+    /// 图片贴纸；nil 时贴的是 text 里的表情
+    var picture: StickerImage?
 
     /// 沿轨迹涂抹；框选的马赛克和模糊按两个对角点处理
     var brush: Bool { tool.brush && !isArea }
@@ -107,6 +111,17 @@ struct Annotation {
     var isFilled: Bool { [.rect, .ellipse].contains(tool) && variant == 1 }
     /// 虚线的线段和间隔，实线为空
     var dash: [CGFloat] { isDashed ? [width * 2.5 + 3, width * 2 + 4] : [] }
+
+    /// 贴纸的内容
+    var stamp: StampChoice {
+        get { picture.map(StampChoice.picture) ?? .emoji(text) }
+        set {
+            switch newValue {
+            case .emoji(let emoji): text = emoji; picture = nil
+            case .picture(let image): text = ""; picture = image
+            }
+        }
+    }
 
     var stepDiameter: CGFloat {
         let width = (String(number) as NSString).size(withAttributes: [.font: stepFont]).width
@@ -133,15 +148,81 @@ struct Annotation {
         set { if [.text, .step, .stamp].contains(tool) { fontSize = newValue } else { width = newValue } }
     }
 
-    /// 选中后可拖动的控制点：矩形和椭圆是四角（左下、右下、右上、左上），直线和箭头是两端
+    // MARK: 旋转和弯曲
+
+    /// 线条类拖两端就能转向，圆形和按画面取样的工具不需要旋转
+    var canRotate: Bool { [.rect, .ellipse, .text, .stamp].contains(tool) }
+
+    /// 旋转前的外框
+    var frameBox: CGRect {
+        switch tool {
+        case .text: return labelBounds
+        case .stamp: return stampBounds
+        default: return AnnotationRenderer.rect(points.first ?? .zero, points.last ?? .zero)
+        }
+    }
+
+    /// 绕外框中心旋转的变换；没有旋转时为 nil
+    var spin: CGAffineTransform? {
+        guard canRotate, rotation != 0 else { return nil }
+        let c = CGPoint(x: frameBox.midX, y: frameBox.midY)
+        return CGAffineTransform(translationX: c.x, y: c.y).rotated(by: rotation).translatedBy(x: -c.x, y: -c.y)
+    }
+
+    /// 旋转后的外框四角，用来画选中框
+    var outline: [CGPoint] {
+        let r = frameBox.insetBy(dx: -4, dy: -4)
+        let corners = [CGPoint(x: r.minX, y: r.minY), CGPoint(x: r.maxX, y: r.minY), CGPoint(x: r.maxX, y: r.maxY), CGPoint(x: r.minX, y: r.maxY)]
+        return spin.map { t in corners.map { $0.applying(t) } } ?? corners
+    }
+
+    /// 旋转手柄：在外框上方；上方出了选区就放到下方
+    func rotationHandle(in area: CGRect, distance: CGFloat = 24) -> CGPoint? {
+        guard canRotate else { return nil }
+        let r = frameBox
+        let spots = [CGPoint(x: r.midX, y: r.maxY + distance), CGPoint(x: r.midX, y: r.minY - distance)].map { p in spin.map(p.applying) ?? p }
+        return spots.first(where: area.contains) ?? spots[0]
+    }
+
+    /// 把手柄拖到 p 时的角度；靠近水平和竖直时吸附，stepped 为每 15° 一档
+    func rotated(to p: CGPoint, handle: CGPoint, stepped: Bool) -> Annotation {
+        let c = CGPoint(x: frameBox.midX, y: frameBox.midY)
+        var angle = rotation + atan2(p.y - c.y, p.x - c.x) - atan2(handle.y - c.y, handle.x - c.x)
+        angle = atan2(sin(angle), cos(angle))
+        let quarter = CGFloat.pi / 2, nearest = (angle / quarter).rounded() * quarter
+        if stepped { angle = (angle / (.pi / 12)).rounded() * (.pi / 12) } else if abs(angle - nearest) < 0.035 { angle = nearest }
+        var result = self
+        result.rotation = abs(angle) < 0.0001 ? 0 : angle
+        return result
+    }
+
+    /// 弯曲的直线和箭头：曲线经过的中间点；nil 为直的
+    var bend: CGPoint? {
+        guard tool == .arrow || tool == .line, let a = points.first, let b = points.last else { return nil }
+        if points.count > 2 { return points[1] }
+        guard tool == .arrow, variant == 3 else { return nil }
+        return CGPoint(x: (a.x + b.x) / 2 - (b.y - a.y) * 0.18, y: (a.y + b.y) / 2 + (b.x - a.x) * 0.18)
+    }
+
+    var curve: QuadCurve? {
+        guard let bend, let a = points.first, let b = points.last else { return nil }
+        return QuadCurve(from: a, through: bend, to: b)
+    }
+
+    /// 选中后可拖动的控制点：矩形和椭圆是四角（左下、右下、右上、左上），直线和箭头是两端和中间（拖中间会弯曲）
     var handles: [CGPoint] {
         guard let a = points.first, let b = points.last else { return [] }
         switch tool {
-        case .rect, .ellipse, .spotlight, .magnifier, .mosaic where isArea, .blur where isArea:
+        case .rect, .ellipse, .stamp:
+            let r = frameBox
+            let corners = [CGPoint(x: r.minX, y: r.minY), CGPoint(x: r.maxX, y: r.minY), CGPoint(x: r.maxX, y: r.maxY), CGPoint(x: r.minX, y: r.maxY)]
+            return spin.map { t in corners.map { $0.applying(t) } } ?? corners
+        case .line, .arrow: return [a, b, bend ?? CGPoint(x: (a.x + b.x) / 2, y: (a.y + b.y) / 2)]
+        case .spotlight, .magnifier, .mosaic where isArea, .blur where isArea:
             let r = AnnotationRenderer.rect(a, b)
             return [CGPoint(x: r.minX, y: r.minY), CGPoint(x: r.maxX, y: r.minY),
                     CGPoint(x: r.maxX, y: r.maxY), CGPoint(x: r.minX, y: r.maxY)]
-        case .line, .arrow, .ruler: return [a, b]
+        case .ruler: return [a, b]
         default: return []
         }
     }
@@ -149,18 +230,58 @@ struct Annotation {
     /// 拖动控制点时保持不动的那一点
     func anchor(forHandle i: Int) -> CGPoint {
         let h = handles
-        return h.count == 4 ? h[(i + 2) % 4] : h[1 - i]
+        return h.count == 4 ? h[(i + 2) % 4] : i == 2 ? h[0] : h[1 - i]
     }
 
     func resized(handle i: Int, to p: CGPoint) -> Annotation {
         var result = self
         let fixed = anchor(forHandle: i)
+        if tool == .stamp, let c = points.first {
+            // 贴纸以中心为准等比缩放
+            let old = hypot(handles[i].x - c.x, handles[i].y - c.y)
+            result.fontSize = min(max(fontSize * hypot(p.x - c.x, p.y - c.y) / max(old, 1), 8), 800)
+            return result
+        }
+        if tool == .line || tool == .arrow {
+            let a = points[0], b = points[points.count - 1]
+            if i == 2 {
+                // 拖回两端连线附近时恢复成直线
+                let length = max(hypot(b.x - a.x, b.y - a.y), 1)
+                let away = abs((b.x - a.x) * (p.y - a.y) - (b.y - a.y) * (p.x - a.x)) / length
+                result.points = away < 5 && variant != 3 ? [a, b] : [a, p, b]
+                return result
+            }
+            let ends = i == 0 ? (p, b) : (a, p)
+            result.points = [ends.0, ends.1]
+            // 已经弯曲的跟着两端一起缩放和转向，弧度不变
+            if points.count > 2 { result.points.insert(Self.follow(points[1], from: (a, b), to: ends), at: 1) }
+            return result
+        }
+        if spin != nil {
+            // 旋转后中心会变：先按新的对角线求中心，再转回未旋转的坐标
+            let c = CGPoint(x: (fixed.x + p.x) / 2, y: (fixed.y + p.y) / 2)
+            let back = CGAffineTransform(translationX: c.x, y: c.y).rotated(by: -rotation).translatedBy(x: -c.x, y: -c.y)
+            result.points = [fixed.applying(back), p.applying(back)]
+            return result
+        }
         result.points = handles.count == 2 && i == 0 ? [p, fixed] : [fixed, p]
         return result
     }
 
-    /// 只命中空心图形的轮廓，让用户仍能在圈内继续标注。
+    private static func follow(_ m: CGPoint, from old: (CGPoint, CGPoint), to new: (CGPoint, CGPoint)) -> CGPoint {
+        let v = CGPoint(x: old.1.x - old.0.x, y: old.1.y - old.0.y), w = CGPoint(x: new.1.x - new.0.x, y: new.1.y - new.0.y)
+        let d = CGPoint(x: m.x - old.0.x, y: m.y - old.0.y), n = max(v.x * v.x + v.y * v.y, 1)
+        let along = (d.x * v.x + d.y * v.y) / n, across = (v.x * d.y - v.y * d.x) / n
+        return CGPoint(x: new.0.x + along * w.x - across * w.y, y: new.0.y + along * w.y + across * w.x)
+    }
+
     var hitPath: CGPath {
+        guard var spin else { return plainHitPath }
+        return plainHitPath.copy(using: &spin) ?? plainHitPath
+    }
+
+    /// 只命中空心图形的轮廓，让用户仍能在圈内继续标注。
+    private var plainHitPath: CGPath {
         guard let a = points.first, let b = points.last else { return CGMutablePath() }
         let tolerance: CGFloat = 4
         let box = AnnotationRenderer.rect(a, b)
@@ -182,6 +303,8 @@ struct Annotation {
         case .ellipse, .magnifier: path = CGPath(ellipseIn: box, transform: nil)
         case .spotlight: path = AnnotationRenderer.spotlightShape(self)
         case .pen, .mosaic, .blur, .highlighter: path = AnnotationRenderer.smoothPath(points)
+        case .line where curve != nil, .arrow where curve != nil:
+            path = curve!.path
         case .line, .arrow, .ruler:
             let line = CGMutablePath()
             line.move(to: a)
@@ -189,10 +312,7 @@ struct Annotation {
             path = line
         }
         let stroke = path.copy(strokingWithWidth: (tool == .spotlight ? 2 : width) + 2 * tolerance, lineCap: .round, lineJoin: .round, miterLimit: 10)
-        if tool == .arrow, let head = AnnotationRenderer.arrowHead(from: a, to: b, width: width) {
-            let tail = variant == 1 ? AnnotationRenderer.arrowHead(from: b, to: a, width: width) : nil
-            return [head, tail].compactMap { $0?.path }.reduce(stroke) { $0.union($1) }
-        }
+        if tool == .arrow { return AnnotationRenderer.arrowParts(self).heads.reduce(stroke) { $0.union($1) } }
         return stroke
     }
 
@@ -204,6 +324,11 @@ struct Annotation {
     /// 贴纸以点击位置为中心
     var stampBounds: CGRect {
         let side = fontSize * 1.3, center = points.first ?? .zero
+        if let picture {
+            // 图片按面积取大小，横图竖图看起来差不多大
+            let w = fontSize * 2.4 * sqrt(picture.aspect), h = fontSize * 2.4 / sqrt(picture.aspect)
+            return CGRect(x: center.x - w / 2, y: center.y - h / 2, width: w, height: h)
+        }
         return CGRect(x: center.x - side / 2, y: center.y - side / 2, width: side, height: side)
     }
 
@@ -243,6 +368,47 @@ struct Annotation {
     }
 }
 
+/// 二次曲线，弯曲的箭头和直线用
+struct QuadCurve {
+    var a: CGPoint, control: CGPoint, b: CGPoint
+
+    init(a: CGPoint, control: CGPoint, b: CGPoint) { self.a = a; self.control = control; self.b = b }
+
+    /// 正中间经过 m
+    init(from a: CGPoint, through m: CGPoint, to b: CGPoint) {
+        self.init(a: a, control: CGPoint(x: 2 * m.x - (a.x + b.x) / 2, y: 2 * m.y - (a.y + b.y) / 2), b: b)
+    }
+
+    var reversed: QuadCurve { QuadCurve(a: b, control: control, b: a) }
+
+    func point(_ t: CGFloat) -> CGPoint {
+        let u = 1 - t
+        return CGPoint(x: u * u * a.x + 2 * u * t * control.x + t * t * b.x, y: u * u * a.y + 2 * u * t * control.y + t * t * b.y)
+    }
+
+    /// 从末端往回找，离末端 distance 的位置
+    func parameter(from end: CGPoint, distance: CGFloat) -> CGFloat {
+        var low: CGFloat = 0, high: CGFloat = 1
+        for _ in 0..<24 {
+            let mid = (low + high) / 2, p = point(mid)
+            if hypot(p.x - end.x, p.y - end.y) > distance { low = mid } else { high = mid }
+        }
+        return low
+    }
+
+    func part(_ t0: CGFloat, _ t1: CGFloat) -> QuadCurve {
+        let k0 = (1 - t0) * (1 - t1), k1 = t0 * (1 - t1) + t1 * (1 - t0), k2 = t0 * t1
+        return QuadCurve(a: point(t0), control: CGPoint(x: k0 * a.x + k1 * control.x + k2 * b.x, y: k0 * a.y + k1 * control.y + k2 * b.y), b: point(t1))
+    }
+
+    var path: CGPath {
+        let path = CGMutablePath()
+        path.move(to: a)
+        path.addQuadCurve(to: b, control: control)
+        return path
+    }
+}
+
 /// 屏幕绘制与导出共用的渲染器（坐标系：非翻转，单位 pt）
 enum AnnotationRenderer {
     /// 一块屏幕的底图，马赛克、模糊和放大镜从这里取画面
@@ -270,6 +436,7 @@ enum AnnotationRenderer {
     private static func draw(_ a: Annotation, in ctx: CGContext, masks: [Annotation], base: Base) {
         ctx.saveGState()
         defer { ctx.restoreGState() }
+        if let spin = a.spin { ctx.concatenate(spin) }
         ctx.setLineCap(.round)
         ctx.setLineJoin(.round)
         ctx.setStrokeColor(a.color.cgColor)
@@ -287,11 +454,18 @@ enum AnnotationRenderer {
         case .ellipse:
             if a.isFilled { ctx.fillEllipse(in: rect(p0, p1)) } else { ctx.strokeEllipse(in: rect(p0, p1)) }
         case .line:
-            ctx.move(to: p0)
-            ctx.addLine(to: p1)
+            if let curve = a.curve { ctx.addPath(curve.path) } else {
+                ctx.move(to: p0)
+                ctx.addLine(to: p1)
+            }
             ctx.strokePath()
         case .arrow:
-            drawArrow(from: p0, to: p1, width: a.width, both: a.variant == 1, in: ctx)
+            let parts = arrowParts(a)
+            guard !parts.heads.isEmpty else { return }
+            ctx.addPath(parts.shaft)
+            ctx.strokePath()
+            parts.heads.forEach(ctx.addPath)
+            ctx.fillPath()
         case .pen, .highlighter:
             if a.tool == .highlighter { ctx.setAlpha(0.36) }
             ctx.addPath(smoothPath(a.points))
@@ -322,7 +496,10 @@ enum AnnotationRenderer {
         case .text:
             withAppKit(ctx) { a.drawText() }
         case .stamp:
-            withAppKit(ctx) { a.drawStamp() }
+            if let picture = a.picture {
+                ctx.interpolationQuality = .high
+                ctx.draw(picture.image, in: a.stampBounds)
+            } else { withAppKit(ctx) { a.drawStamp() } }
         }
     }
 
@@ -443,8 +620,9 @@ enum AnnotationRenderer {
         return path
     }
 
-    static func arrowHead(from s: CGPoint, to e: CGPoint, width: CGFloat) -> (base: CGPoint, path: CGPath)? {
-        let len = hypot(e.x - s.x, e.y - s.y)
+    /// length 为整支箭头的长度，弯曲时 s 只是箭头前的一小段
+    static func arrowHead(from s: CGPoint, to e: CGPoint, width: CGFloat, length: CGFloat? = nil) -> (base: CGPoint, path: CGPath)? {
+        let len = length ?? hypot(e.x - s.x, e.y - s.y)
         guard len > 0.5 else { return nil }
         let angle = atan2(e.y - s.y, e.x - s.x)
         let headLen = min(max(14, width * 4.5), len * 0.8)
@@ -460,15 +638,25 @@ enum AnnotationRenderer {
         return (base, path)
     }
 
-    static func drawArrow(from s: CGPoint, to e: CGPoint, width: CGFloat, both: Bool = false, in ctx: CGContext) {
-        guard let head = arrowHead(from: s, to: e, width: width) else { return }
-        let tail = both ? arrowHead(from: e, to: s, width: width) : nil
-        ctx.move(to: tail?.base ?? s)
-        ctx.addLine(to: head.base)
-        ctx.strokePath()
-        ctx.addPath(head.path)
-        if let tail { ctx.addPath(tail.path) }
-        ctx.fillPath()
+    /// 箭身和箭头的路径；太短画不出箭头时 heads 为空
+    static func arrowParts(_ a: Annotation) -> (shaft: CGPath, heads: [CGPath]) {
+        let shaft = CGMutablePath()
+        guard let s = a.points.first, let e = a.points.last else { return (shaft, []) }
+        let both = a.variant == 1
+        if let curve = a.curve {
+            // 箭头朝向弧线末端的走向
+            let length = max(hypot(e.x - s.x, e.y - s.y), hypot(curve.control.x - s.x, curve.control.y - s.y))
+            let reach = min(max(14, a.width * 4.5), length * 0.8) * 0.85
+            let end = curve.parameter(from: e, distance: reach), start = both ? curve.reversed.parameter(from: s, distance: reach) : 1
+            guard let head = arrowHead(from: curve.point(end), to: e, width: a.width, length: length) else { return (shaft, []) }
+            let tail = both ? arrowHead(from: curve.point(1 - start), to: s, width: a.width, length: length) : nil
+            return (curve.part(both ? 1 - start : 0, end).path, [head.path, tail?.path].compactMap { $0 })
+        }
+        guard let head = arrowHead(from: s, to: e, width: a.width) else { return (shaft, []) }
+        let tail = both ? arrowHead(from: e, to: s, width: a.width) : nil
+        shaft.move(to: tail?.base ?? s)
+        shaft.addLine(to: head.base)
+        return (shaft, [head.path, tail?.path].compactMap { $0 })
     }
 
     static func textureColorSpace(_ image: CGImage) -> CGColorSpace {

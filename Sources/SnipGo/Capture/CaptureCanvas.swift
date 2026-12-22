@@ -40,12 +40,43 @@ final class CaptureCanvas {
     lazy var picker = ElementPicker()
 
     var recordFullScreen = false
+    /// 录制窗口：先进入挑选状态，单击后记下窗口
+    var recordPicksWindow = false
+    var recordWindow: CapturableWindow?
+    /// 整屏和窗口的范围固定，不能拖动或调整
+    var recordAreaIsFixed: Bool { recordFullScreen || recordPicksWindow }
     var lastRecordSelection: CGRect?
     var hoverRect: CGRect? { didSet { if oldValue != hoverRect { redraw() } } }
     var tool: AnnotationTool? { didSet { redraw() } }
     private var undoHistory: [[Annotation]] = []
     private var redoHistory: [[Annotation]] = []
-    var selectedIndex: Int? { didSet { if oldValue != selectedIndex { redraw() } } }
+    /// 主要选中的标注，样式行显示它的样式
+    var selectedIndex: Int? {
+        didSet {
+            guard oldValue != selectedIndex else { return }
+            alsoSelected = []
+            redraw()
+        }
+    }
+    /// 与主选中项一起选中的其他标注
+    private var alsoSelected: Set<Int> = []
+    /// 全部选中项，从下层到上层
+    var selectedIndices: [Int] {
+        guard let selectedIndex else { return [] }
+        return alsoSelected.union([selectedIndex]).filter(annotations.indices.contains).sorted()
+    }
+
+    func select(_ indices: [Int], primary: Int? = nil) {
+        selectedIndex = primary ?? indices.last
+        alsoSelected = Set(indices).subtracting([selectedIndex].compactMap { $0 })
+        redraw()
+    }
+
+    /// ⇧ 单击：加入或移出选中
+    func toggleSelection(_ index: Int) {
+        var list = selectedIndices
+        if let i = list.firstIndex(of: index) { list.remove(at: i); select(list) } else { select(list + [index], primary: index) }
+    }
     private(set) var revision = 0
     private var hitPaths: [CGPath]?
     private(set) var annotations: [Annotation] = [] {
@@ -57,15 +88,16 @@ final class CaptureCanvas {
             redraw()
         }
     }
-    var movingAnnotation: (index: Int, preview: Annotation)? { didSet { redraw() } }
+    /// 正在移动、缩放或旋转的标注，松手后才写入
+    var previews: [Int: Annotation] = [:] { didSet { redraw() } }
     /// 移动标注时吸附到的对齐线
     var guides: [AlignmentGuide] = [] { didSet { if oldValue != guides { redraw() } } }
     var editingTextIndex: Int? { didSet { redraw() } }
     var visibleAnnotations: [Annotation] {
         if let index = editingTextIndex { return annotations.enumerated().compactMap { $0.offset == index ? nil : $0.element } }
-        guard let move = movingAnnotation else { return annotations }
+        guard !previews.isEmpty else { return annotations }
         var visible = annotations
-        visible[move.index] = move.preview
+        for (index, preview) in previews where visible.indices.contains(index) { visible[index] = preview }
         return visible
     }
 
@@ -88,59 +120,124 @@ final class CaptureCanvas {
     /// 上一次连续调整（如拖动取色盘）结束时的 revision 和标注；期间没有其他改动、改的又是同一个标注，才并入同一步撤销
     private var continuous: (revision: Int, index: Int)?
 
-    /// 修改选中的标注并保持选中
+    /// 修改选中的全部标注并保持选中
     func restyleSelected(continuous merges: Bool = false, _ change: (inout Annotation) -> Void) {
-        guard let index = selectedIndex, var item = selectedAnnotation else { return }
-        let old = item
-        change(&item)
-        guard item.size != old.size || item.color != old.color || item.variant != old.variant else { return }
-        if merges, let continuous, continuous == (revision, index) { annotations[index] = item }
-        else { changeAnnotations { $0[index] = item } }
+        guard let index = selectedIndex, annotations.indices.contains(index) else { return }
+        let chosen = selectedIndices
+        var next = annotations
+        for i in chosen { change(&next[i]) }
+        guard zip(next, annotations).contains(where: { $0.size != $1.size || $0.color != $1.color || $0.variant != $1.variant || $0.text != $1.text || $0.picture != $1.picture }) else { return }
+        if merges, let continuous, continuous == (revision, index) { annotations = next }
+        else { changeAnnotations { $0 = next } }
         continuous = merges ? (revision, index) : nil
-        selectedIndex = index
+        select(chosen, primary: index)
+    }
+
+    /// 松手时写入预览，移动或变形后保持选中
+    func commitPreviews() {
+        let moved = previews.filter { annotations.indices.contains($0.key) && $0.value.isMeaningful && !annotations[$0.key].sameShape(as: $0.value) }
+        let chosen = selectedIndices, primary = selectedIndex
+        previews = [:]
+        guard !moved.isEmpty else { return }
+        changeAnnotations { list in for (i, item) in moved { list[i] = item } }
+        select(chosen, primary: primary)
     }
 
     var canUndo: Bool { !undoHistory.isEmpty }
 
     func undoAnnotationChange() {
-        guard movingAnnotation == nil, editingTextIndex == nil, let previous = undoHistory.popLast() else { return }
+        guard previews.isEmpty, editingTextIndex == nil, let previous = undoHistory.popLast() else { return }
         redoHistory.append(annotations)
         annotations = previous
     }
 
     func redoAnnotationChange() {
-        guard movingAnnotation == nil, editingTextIndex == nil, let next = redoHistory.popLast() else { return }
+        guard previews.isEmpty, editingTextIndex == nil, let next = redoHistory.popLast() else { return }
         undoHistory.append(annotations)
         annotations = next
     }
 
     /// 复制选中的标注，错开一点放在选区内，并选中新的一份
-    func duplicateSelected() {
-        guard var item = selectedAnnotation, movingAnnotation == nil, editingTextIndex == nil else { return }
-        let box = item.hitPath.boundingBoxOfPath, area = selection ?? unionRect
-        let dx: CGFloat = box.maxX + 14 <= area.maxX ? 14 : -14, dy: CGFloat = box.minY - 14 >= area.minY ? -14 : 14
-        item.points = item.points.map { CGPoint(x: $0.x + dx, y: $0.y + dy) }
-        if item.tool == .step { item.number = annotations.filter { $0.tool == .step }.count + 1 }
-        changeAnnotations { $0.append(item) }
-        selectedIndex = annotations.count - 1
+    func duplicateSelected() { insert(selectedIndices.map { annotations[$0] }) }
+
+    /// 复制的标注，可以粘贴到另一张截图；坐标以选区左下角为原点
+    static var clipboard: [Annotation] = []
+    private static var pastes = 0
+
+    func copySelected() {
+        let origin = (selection ?? unionRect).origin
+        Self.clipboard = selectedIndices.map { annotations[$0].mapped(offset: CGPoint(x: -origin.x, y: -origin.y), scale: 1) }
+        Self.pastes = 0
+    }
+
+    func paste() {
+        guard let area = selection, !Self.clipboard.isEmpty else { return }
+        var list = Self.clipboard.map { $0.mapped(offset: area.origin, scale: 1) }
+        let box = Self.bounds(of: list)
+        // 换了一张截图、原位置放不下时放到中间
+        if !area.insetBy(dx: -1, dy: -1).contains(box) {
+            list = list.map { $0.mapped(offset: CGPoint(x: area.midX - box.midX, y: area.midY - box.midY), scale: 1) }
+        }
+        Self.pastes += 1
+        insert(list, steps: Self.pastes)
+    }
+
+    static func bounds(of list: [Annotation]) -> CGRect { list.reduce(CGRect.null) { $0.union($1.hitPath.boundingBoxOfPath) } }
+
+    private func insert(_ list: [Annotation], steps: Int = 1) {
+        guard !list.isEmpty, previews.isEmpty, editingTextIndex == nil else { return }
+        let box = Self.bounds(of: list), area = selection ?? unionRect, away = CGFloat(14 * steps)
+        var dx = box.maxX + away <= area.maxX ? away : -away, dy = box.minY - away >= area.minY ? -away : away
+        // 放得下时不超出选区
+        if box.width <= area.width { dx = min(max(dx, area.minX - box.minX), area.maxX - box.maxX) }
+        if box.height <= area.height { dy = min(max(dy, area.minY - box.minY), area.maxY - box.maxY) }
+        let count = annotations.count
+        changeAnnotations { all in
+            for item in list { all.append(item.mapped(offset: CGPoint(x: dx, y: dy), scale: 1)) }
+            Self.renumber(&all)
+        }
+        select(Array(count..<annotations.count))
+    }
+
+    private static func renumber(_ list: inout [Annotation]) {
+        var number = 1
+        for i in list.indices where list[i].tool == .step { list[i].number = number; number += 1 }
     }
 
     func deleteSelected() {
-        guard let index = selectedIndex, annotations.indices.contains(index), movingAnnotation == nil, editingTextIndex == nil else { return }
+        let chosen = Set(selectedIndices)
+        guard !chosen.isEmpty, previews.isEmpty, editingTextIndex == nil else { return }
         changeAnnotations { list in
-            list.remove(at: index)
-            var number = 1
-            for i in list.indices where list[i].tool == .step {
-                list[i].number = number
-                number += 1
-            }
+            list = list.indices.filter { !chosen.contains($0) }.map { list[$0] }
+            Self.renumber(&list)
         }
+    }
+
+    enum Layer { case front, forward, backward, back }
+
+    /// 调整选中标注的前后顺序，彼此之间的次序不变
+    func moveSelected(_ layer: Layer) {
+        let chosen = Set(selectedIndices)
+        guard !chosen.isEmpty, previews.isEmpty, editingTextIndex == nil else { return }
+        var order = Array(annotations.indices)
+        switch layer {
+        case .front: order = order.filter { !chosen.contains($0) } + order.filter(chosen.contains)
+        case .back: order = order.filter(chosen.contains) + order.filter { !chosen.contains($0) }
+        case .forward:
+            for i in order.indices.dropLast().reversed() where chosen.contains(order[i]) && !chosen.contains(order[i + 1]) { order.swapAt(i, i + 1) }
+        case .backward:
+            for i in order.indices.dropFirst() where chosen.contains(order[i]) && !chosen.contains(order[i - 1]) { order.swapAt(i, i - 1) }
+        }
+        guard order != Array(annotations.indices) else { return }
+        let primary = selectedIndex.flatMap(order.firstIndex(of:))
+        changeAnnotations { list in list = order.map { list[$0] } }
+        select(order.indices.filter { chosen.contains(order[$0]) }, primary: primary)
     }
 
     var current: Annotation? {
         didSet {
             let area = selection ?? unionRect
-            for view in views where view.bounds.intersects(area) { view.setNeedsDisplay(area) }
+            for view in views where view.bounds.intersects(area) { view.setNeedsDisplay(view.toView(area)) }
         }
     }
 

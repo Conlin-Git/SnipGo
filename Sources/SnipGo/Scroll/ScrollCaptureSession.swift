@@ -34,17 +34,52 @@ final class ScrollFrameProcessor: NSObject, SCStreamOutput, SCStreamDelegate, @u
     let queue = DispatchQueue(label: "snipgo.scroll", qos: .userInitiated)
     var previewScale: CGFloat = 0.25
     var previewMaxHeight: CGFloat = 1600
+    var sidewaysScale: CGFloat = 0.25
     var onResult: ((ScrollStitcher.Result, Int) -> Void)?
     var onPreview: ((Int, Int, CGImage) -> Void)?
     private var previewPending = false
+    /// 判断出横向滚动时回调一次
+    var onHorizontal: (() -> Void)?
     var onError: ((Error) -> Void)?
 
     private var stitcher: ScrollStitcher?
+    /// 还没分清方向时，同一画面翻转后也试着拼；哪个方向先接上就用哪个
+    private var sideways: ScrollStitcher?
+    private var horizontal = false
     private var lastPreview = Date.distantPast
     private var reachedLimit = false
 
     init(stitcher: ScrollStitcher = ScrollStitcher()) {
         self.stitcher = stitcher
+        sideways = ScrollStitcher(maxHeight: stitcher.maxHeight)
+    }
+
+    private func stitch(_ frame: StitchFrame) -> ScrollStitcher.Result {
+        guard let stitcher else { return .unchanged }
+        if horizontal { return stitcher.process(TransposedFrame(frame, colorSpace: frameSpace)) }
+        let result = stitcher.process(frame)
+        guard let other = sideways else { return result }
+        switch result {
+        case .appended, .limitReached:
+            sideways = nil
+        default:
+            let across = other.process(TransposedFrame(frame, colorSpace: frameSpace))
+            // 至少横移几个像素才算数，免得被页面里的小动画误判
+            guard case .appended = across, other.totalHeight >= frame.width + 4 else { break }
+            self.stitcher = other
+            sideways = nil
+            horizontal = true
+            DispatchQueue.main.async { [weak self] in self?.onHorizontal?() }
+            return across
+        }
+        return result
+    }
+
+    private var frameSpace: CGColorSpace?
+
+    private func compose(scale: CGFloat = 1) -> CGImage? {
+        let image = stitcher?.compose(scale: scale)
+        return horizontal ? image?.transposed() : image
     }
 
     func stream(_ stream: SCStream, didOutputSampleBuffer sampleBuffer: CMSampleBuffer, of type: SCStreamOutputType) {
@@ -56,6 +91,7 @@ final class ScrollFrameProcessor: NSObject, SCStreamOutput, SCStreamDelegate, @u
               let pb = sampleBuffer.imageBuffer else { return }
 
         guard CVPixelBufferGetPixelFormatType(pb) == kCVPixelFormatType_32BGRA else { return }
+        frameSpace = CVImageBufferGetColorSpace(pb)?.takeUnretainedValue()
         let frame = PixelBufferFrame(buffer: pb) { buffer in
             let rect = CGRect(x: 0, y: 0, width: CVPixelBufferGetWidth(buffer), height: CVPixelBufferGetHeight(buffer))
             return CIContext().createCGImage(CIImage(cvPixelBuffer: buffer), from: rect)
@@ -65,9 +101,9 @@ final class ScrollFrameProcessor: NSObject, SCStreamOutput, SCStreamDelegate, @u
 
     /// 仅在采帧队列上调用。
     func process(_ frame: StitchFrame) {
-        guard let stitcher, !reachedLimit else { return }
-        let result = autoreleasepool { stitcher.process(frame) }
-        let total = stitcher.totalHeight
+        guard stitcher != nil, !reachedLimit else { return }
+        let result = autoreleasepool { stitch(frame) }
+        let total = stitcher?.totalHeight ?? 0
         if result == .limitReached {
             reachedLimit = true
             publishPreview()
@@ -90,7 +126,7 @@ final class ScrollFrameProcessor: NSObject, SCStreamOutput, SCStreamDelegate, @u
         guard let stitcher else { return }
         let total = stitcher.totalHeight
         guard total > 0, total != publishedHeight,
-              let image = stitcher.compose(scale: min(previewScale, previewMaxHeight / CGFloat(total))) else { return }
+              let image = compose(scale: min(horizontal ? sidewaysScale : previewScale, previewMaxHeight / CGFloat(total))) else { return }
         lastPreview = Date()
         publishedHeight = total
         let footer = stitcher.fixedBottom
@@ -107,8 +143,9 @@ final class ScrollFrameProcessor: NSObject, SCStreamOutput, SCStreamDelegate, @u
     /// 停止接收并合成（在处理队列上执行，保证在途帧已处理完）
     func stopAndCompose(_ compose: Bool, completion: @escaping (CGImage?) -> Void) {
         queue.async { [self] in
-            let img = compose ? autoreleasepool { stitcher?.compose() } : nil
+            let img = compose ? autoreleasepool { self.compose() } : nil
             stitcher = nil
+            sideways = nil
             DispatchQueue.main.async { completion(img) }
         }
     }
@@ -129,12 +166,13 @@ final class ScrollCaptureSession {
     private var hud: FloatingPanel?
     private var toolbar: ToolbarView?
     private lazy var autoScroller: AutoScroller = {
-        let scroller = AutoScroller(viewHeight: selection.height, environment: AutoScroller.live(in: globalSelection))
+        let scroller = AutoScroller(viewHeight: selection.height, viewWidth: selection.width, environment: AutoScroller.live(in: globalSelection))
         scroller.onStop = { [weak self] in self?.autoScrollStopped($0) }
         return scroller
     }()
     private var previewPanel: FloatingPanel?
     private var missedFrames = 0
+    private var horizontal = false
     private var displayedHeight = 0
     private var hintPanel: FloatingPanel?
     private let edge = CALayer()
@@ -155,6 +193,12 @@ final class ScrollCaptureSession {
         buildPreview()
         let scale = snapshot.screen.backingScaleFactor
         processor.previewScale = min(1, 220 / selection.width)
+        processor.sidewaysScale = min(1, 140 / selection.height)
+        processor.onHorizontal = { [weak self] in
+            self?.horizontal = true
+            self?.autoScroller.horizontal = true
+            self?.showHint("正在横向拼接，继续左右滚动即可")
+        }
         processor.previewMaxHeight = snapshot.screen.visibleFrame.height * scale
         processor.onResult = { [weak self] result, total in self?.updateStatus(result, total: total) }
         processor.onPreview = { [weak self] total, footer, image in self?.updatePreview(total: total, footer: footer, preview: image) }
@@ -218,7 +262,7 @@ final class ScrollCaptureSession {
         case .rejected:
             missedFrames += 1
             autoScroller.missedFrames = missedFrames
-            if missedFrames == 4 { showHint("请稍向上回滚，回到上一段内容") }
+            if missedFrames == 4 { showHint(horizontal ? "请稍往回滚，回到上一段内容" : "请稍向上回滚，回到上一段内容") }
         default:
             missedFrames = 0
             autoScroller.missedFrames = 0
@@ -246,8 +290,8 @@ final class ScrollCaptureSession {
         toolbar?.setAutoScrolling(false)
         guard !finished else { return }
         switch reason {
-        case .bottom: showHint("已滚动到底，可以保存或复制")
-        case .lost: showHint("画面没有接上，请稍向上回滚，再继续滚动")
+        case .bottom: showHint(horizontal ? "已滚动到头，可以保存或复制" : "已滚动到底，可以保存或复制")
+        case .lost: showHint("画面没有接上，请稍往回滚，再继续滚动")
         case .user, .limit: break
         }
     }
@@ -259,10 +303,12 @@ final class ScrollCaptureSession {
         previewView.image = NSImage(cgImage: preview, size: NSSize(width: preview.width, height: preview.height))
         layoutPreview(imageSize: NSSize(width: preview.width, height: preview.height))
         guard previous > 0, total > previous, let layer = previewView.layer else { return }
-        let y = layer.bounds.height * CGFloat(total - previous + footer) / CGFloat(total)
+        let added = CGFloat(total - previous + footer) / CGFloat(total)
+        let y = layer.bounds.height * added
         CATransaction.begin()
         CATransaction.setDisableActions(true)
-        edge.frame = CGRect(x: 0, y: min(y, layer.bounds.height - 2), width: layer.bounds.width, height: 2)
+        edge.frame = horizontal ? CGRect(x: max(0, layer.bounds.width * (1 - added) - 2), y: 0, width: 2, height: layer.bounds.height)
+            : CGRect(x: 0, y: min(y, layer.bounds.height - 2), width: layer.bounds.width, height: 2)
         CATransaction.commit()
         let flash = CABasicAnimation(keyPath: "opacity")
         flash.fromValue = 1
@@ -378,6 +424,16 @@ final class ScrollCaptureSession {
         guard let panel = previewPanel, imageSize.width > 0 else { return }
         let g = globalSelection
         let screen = snapshot.screen.frame
+        if horizontal {
+            // 横向长图放在选区上方，放不下就放到工具栏下方，都放不下时盖在选区顶部
+            var h = min(140, g.height * 0.45), w = h * imageSize.width / imageSize.height
+            if w > screen.width - 40 { w = screen.width - 40; h = w * imageSize.height / imageSize.width }
+            let bar = hud?.frame ?? g
+            let y = g.maxY + 14 + h <= snapshot.screen.visibleFrame.maxY - 6 ? g.maxY + 14 : min(bar.minY, g.minY) - 14 - h >= screen.minY + 6 ? min(bar.minY, g.minY) - 14 - h : g.maxY - h - 10
+            panel.setFrame(NSRect(x: min(max(g.minX, screen.minX + 20), screen.maxX - w - 20), y: y, width: w, height: h), display: true)
+            if !panel.isVisible { panel.orderFrontRegardless() }
+            return
+        }
         let maxW: CGFloat = 220
         let maxH = g.maxY - (screen.minY + 20)
         var w = min(maxW, g.width * 0.45)

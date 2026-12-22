@@ -44,7 +44,7 @@ final class TextPanelTests: XCTestCase {
 
     /// 屏幕外的透明窗口：系统只在视图上屏后才提供翻译会话
     private func host(_ model: TextPanelModel) {
-        _ = NSApplication.shared
+        QuietWindows.install()
         let window = NSWindow(contentRect: NSRect(x: -5000, y: -5000, width: 320, height: 360),
                               styleMask: .borderless, backing: .buffered, defer: false)
         window.isReleasedWhenClosed = false
@@ -133,7 +133,7 @@ final class TextPanelTests: XCTestCase {
 @MainActor
 final class ShortcutRecorderTests: XCTestCase {
     func testLeavingWindowEndsRecording() throws {
-        _ = NSApplication.shared
+        QuietWindows.install()
         var ended = 0
         let token = NotificationCenter.default.addObserver(forName: .shortcutRecordingEnded, object: nil, queue: nil) { _ in ended += 1 }
         defer { NotificationCenter.default.removeObserver(token) }
@@ -156,7 +156,7 @@ final class ShortcutRecorderTests: XCTestCase {
 @MainActor
 final class TextCardDismissTests: XCTestCase {
     func testClosingCardKeepsSelection() async throws {
-        _ = NSApplication.shared
+        QuietWindows.install()
         let snapshot = ScreenSnapshot(screen: try XCTUnwrap(NSScreen.main),
                                       image: try XCTUnwrap(CGContext(data: nil, width: 1000, height: 800, bitsPerComponent: 8, bytesPerRow: 0,
                                           space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue)?.makeImage()))

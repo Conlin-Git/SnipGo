@@ -27,6 +27,8 @@ enum ToolbarCommand {
     case backdrop
     case cutout
     case variant(Int)
+    case stamp(StampChoice)
+    case moreStamps
     case color(Int)
     case size(Int)
 }
@@ -461,27 +463,15 @@ final class StyleBarView: HUDBackgroundView {
     func refresh(tool: AnnotationTool?, selected: Annotation? = nil) {
         let tool = selected?.tool ?? tool
         // 已画好的马赛克不能在涂抹和框选之间转换
-        let variants = selected?.tool.hides == true ? [] : tool?.variants ?? []
+        if tool == .stamp { refreshStamps(selected?.stamp ?? AppSettings.stamp) } else { stampButtons.forEach { $0.removeFromSuperview() }; stampButtons = [] }
+        let variants = selected?.tool.hides == true || tool == .stamp ? [] : tool?.variants ?? []
         if variantTool != tool || variantButtons.count != variants.count {
             variantTool = tool
             variantButtons.forEach { $0.removeFromSuperview() }
             variantButtons = variants.enumerated().map { i, variant in
-                let b = HoverButton(title: "", target: self, action: #selector(variantClicked(_:)))
-                b.isBordered = false
-                b.tag = i
-                b.toolTip = variant.title
-                b.setAccessibilityLabel(variant.title)
-                if let image = symbolImage(variant.symbol, size: 14) {
-                    b.image = image
-                    b.imagePosition = .imageOnly
-                } else {
-                    b.attributedTitle = NSAttributedString(string: variant.symbol, attributes: [.font: NSFont.systemFont(ofSize: 15)])   // 贴纸直接显示表情
-                }
-                b.wantsLayer = true
-                b.layer?.cornerRadius = 6
-                b.translatesAutoresizingMaskIntoConstraints = false
-                b.widthAnchor.constraint(equalToConstant: 28).isActive = true
-                b.heightAnchor.constraint(equalToConstant: 24).isActive = true
+                let b = smallButton(variant.title, #selector(variantClicked(_:)), tag: i)
+                b.image = symbolImage(variant.symbol, size: 14)
+                b.imagePosition = .imageOnly
                 stack.insertArrangedSubview(b, at: i)
                 return b
             }
@@ -494,7 +484,7 @@ final class StyleBarView: HUDBackgroundView {
         let showSizes = tool != .spotlight && !(tool?.hides == true && current >= 1)
         let showColors = tool?.usesColor ?? true
         let color = selected.map { AnnotationPalette.index(of: $0.color) } ?? AppSettings.annotationColorIndex
-        let size = selected.map { AnnotationPalette.sizes(for: $0.tool).firstIndex(of: $0.size) ?? -1 } ?? AppSettings.annotationSize
+        let size = selected.map { item in AnnotationPalette.sizes(for: item.tool).firstIndex { abs($0 - item.size) < 0.01 } ?? -1 } ?? AppSettings.annotationSize
         colorButtons.last?.customColor = color == AnnotationPalette.customIndex ? selected?.color ?? AppSettings.customColor : AppSettings.customColor
         for b in sizeButtons {
             b.isOn = b.tag == size
@@ -503,12 +493,61 @@ final class StyleBarView: HUDBackgroundView {
             b.needsDisplay = true
         }
         colorButtons.forEach { $0.isOn = $0.tag == color; $0.isHidden = !showColors; $0.needsDisplay = true }
-        variantSeparator.isHidden = variants.isEmpty || !showSizes
+        variantSeparator.isHidden = variants.isEmpty && stampButtons.isEmpty || !showSizes
         colorSeparator.isHidden = !showColors
         layoutSubtreeIfNeeded()
         setFrameSize(stack.fittingSize)
         layer?.cornerRadius = frame.height / 2
     }
+
+    private func smallButton(_ title: String, _ action: Selector, tag: Int) -> HoverButton {
+        let b = HoverButton(title: "", target: self, action: action)
+        b.isBordered = false
+        b.tag = tag
+        b.toolTip = title
+        b.setAccessibilityLabel(title)
+        b.wantsLayer = true
+        b.layer?.cornerRadius = 6
+        b.translatesAutoresizingMaskIntoConstraints = false
+        b.widthAnchor.constraint(equalToConstant: 28).isActive = true
+        b.heightAnchor.constraint(equalToConstant: 24).isActive = true
+        return b
+    }
+
+    private var stampButtons: [HoverButton] = []
+    private var stamps: [StampChoice] = []
+
+    /// 常用表情、正在用的贴纸（不在常用里时排在最前）和「更多」
+    private func refreshStamps(_ current: StampChoice) {
+        let common = StampChoice.common.map(StampChoice.emoji), list = common.contains(current) ? common : [current] + common
+        if list != stamps || stampButtons.isEmpty {
+            stamps = list
+            stampButtons.forEach { $0.removeFromSuperview() }
+            stampButtons = list.enumerated().map { i, choice in
+                switch choice {
+                case .emoji(let emoji):
+                    let b = smallButton(emoji, #selector(stampClicked(_:)), tag: i)
+                    b.attributedTitle = NSAttributedString(string: emoji, attributes: [.font: NSFont.systemFont(ofSize: 15)])
+                    return b
+                case .picture(let picture):
+                    let b = smallButton("图片贴纸", #selector(stampClicked(_:)), tag: i), k = 18 / max(picture.aspect, 1)
+                    b.image = NSImage(cgImage: picture.image, size: NSSize(width: k * picture.aspect, height: k))
+                    b.imagePosition = .imageOnly
+                    return b
+                }
+            }
+            let more = smallButton("更多表情和自己的图片", #selector(moreStampsClicked), tag: -1)
+            more.image = symbolImage("ellipsis.circle", size: 15)
+            more.imagePosition = .imageOnly
+            more.contentTintColor = ToolbarStyle.icon
+            stampButtons.append(more)
+            for (i, b) in stampButtons.enumerated() { stack.insertArrangedSubview(b, at: i) }
+        }
+        for b in stampButtons { b.isActive = stamps.indices.contains(b.tag) && stamps[b.tag] == current }
+    }
+
+    @objc private func stampClicked(_ b: NSButton) { onCommand?(.stamp(stamps[b.tag])) }
+    @objc private func moreStampsClicked() { onCommand?(.moreStamps) }
 
     /// 选中的标注没有可调的样式（如框选的马赛克）时不必显示这一行
     static func isUseful(tool: AnnotationTool, selected: Annotation?) -> Bool { selected?.isArea != true }

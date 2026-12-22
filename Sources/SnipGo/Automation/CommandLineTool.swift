@@ -1,0 +1,122 @@
+import CoreGraphics
+import Foundation
+
+/// 命令行用法。实际的截图和录屏由正在运行的 SnipGo 完成，这里只负责发请求和存文件。
+enum CommandLineTool {
+    static let usage = """
+    用法：snipgo <命令> [选项]
+
+      windows                      列出屏幕上的窗口（JSON）
+      capture [范围] [-o 文件]      截图，保存为 PNG
+      record  [范围] -t 秒数 [-o 文件] [--mic]
+                                   录屏，保存为 MP4；文件名以 .gif 结尾时存成 GIF
+      mcp                          作为 MCP 服务运行，供 AI 客户端调用
+
+    范围（默认为主屏）：
+      --screen 2                   第几块屏幕
+      --region x,y,宽,高            以主屏左上角为原点，单位 pt
+      --window 1234                窗口编号，由 windows 命令给出
+      --app Safari                 该应用最前面的窗口
+
+      -o 文件                       省略时存到当前文件夹
+      --json                       以 JSON 输出文件位置和尺寸
+
+    需要先打开 SnipGo，并在 偏好设置 › 命令行和 AI 中允许。
+    """
+
+    struct Options: Equatable {
+        var request: ControlRequest
+        var output: String?
+        var json = false
+    }
+
+    /// 第一个参数是命令时按命令行运行，返回退出码；否则返回 nil，照常启动应用
+    static func run(_ arguments: [String]) -> Int32? {
+        guard arguments.count > 1 else { return nil }
+        let command = arguments[1]
+        if ["help", "--help", "-h"].contains(command) { print(usage); return 0 }
+        guard ["windows", "capture", "record", "mcp"].contains(command) else { return nil }
+        if command == "mcp" { MCPServer().run(); return 0 }
+        do {
+            let options = try parse(Array(arguments.dropFirst()))
+            let reply = try ControlSocket.send(options.request)
+            if options.request.command == .windows {
+                print(try json(reply.windows ?? []))
+                return 0
+            }
+            let file = try deliver(reply, to: options.output, command: options.request)
+            if options.json {
+                print(try json(ControlReply(path: file.path, width: reply.width, height: reply.height, duration: reply.duration)))
+            } else { print(file.path) }
+            return 0
+        } catch {
+            FileHandle.standardError.write(Data(("snipgo: " + error.localizedDescription + "\n").utf8))
+            return 1
+        }
+    }
+
+    static func json<T: Encodable>(_ value: T) throws -> String {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
+        return String(decoding: try encoder.encode(value), as: UTF8.self)
+    }
+
+    static func parse(_ arguments: [String]) throws -> Options {
+        guard let name = arguments.first, let command = ControlRequest.Command(rawValue: name) else { throw ControlError("不认识的命令。") }
+        var options = Options(request: ControlRequest(command: command)), rest = arguments.dropFirst(), targets = 0
+        func value(_ option: String) throws -> String {
+            guard let next = rest.popFirst() else { throw ControlError("\(option) 后面缺少内容。") }
+            return next
+        }
+        while let option = rest.popFirst() {
+            switch option {
+            case "-o", "--output": options.output = try value(option)
+            case "--json": options.json = true
+            case "--mic" where command == .record: options.request.microphone = true
+            case "-t", "--seconds":
+                guard command == .record, let seconds = Double(try value(option)) else { throw ControlError("-t 后面要写录制的秒数，只用于 record。") }
+                options.request.seconds = seconds
+            case "--screen":
+                guard let number = Int(try value(option)), number > 0 else { throw ControlError("--screen 后面要写第几块屏幕，从 1 开始。") }
+                options.request.target = .screen(number); targets += 1
+            case "--region":
+                options.request.target = .region(try region(try value(option))); targets += 1
+            case "--window":
+                guard let id = UInt32(try value(option)) else { throw ControlError("--window 后面要写窗口编号。") }
+                options.request.target = .window(id); targets += 1
+            case "--app": options.request.target = .app(try value(option)); targets += 1
+            default: throw ControlError("不认识的选项 \(option)，运行 snipgo help 查看用法。")
+            }
+        }
+        guard targets <= 1 else { throw ControlError("范围只能指定一个。") }
+        if command == .record {
+            guard options.request.seconds != nil else { throw ControlError("录屏要用 -t 指定秒数。") }
+            options.request.gif = options.output?.lowercased().hasSuffix(".gif") == true
+        }
+        return options
+    }
+
+    static func region(_ text: String) throws -> CGRect {
+        let parts = text.split(separator: ",").map { Double($0.trimmingCharacters(in: .whitespaces)) }
+        guard parts.count == 4, let x = parts[0], let y = parts[1], let w = parts[2], let h = parts[3], w > 0, h > 0 else { throw ControlError("区域的写法是 x,y,宽,高，例如 100,80,640,360。") }
+        return CGRect(x: x, y: y, width: w, height: h)
+    }
+
+    /// 把结果存到用户指定的位置。由命令行自己写文件，用的是调用者的权限；不覆盖已有文件夹
+    static func deliver(_ reply: ControlReply, to output: String?, command: ControlRequest) throws -> URL {
+        guard let path = reply.path else { throw ControlError("SnipGo 没有返回文件。") }
+        let source = URL(fileURLWithPath: path), files = FileManager.default
+        var target = URL(fileURLWithPath: ((output ?? ".") as NSString).expandingTildeInPath)
+        var isFolder: ObjCBool = false
+        if files.fileExists(atPath: target.path, isDirectory: &isFolder), isFolder.boolValue {
+            let format = DateFormatter()
+            format.locale = Locale(identifier: "en_US_POSIX")
+            format.dateFormat = "yyyy-MM-dd_HH-mm-ss"
+            target.appendPathComponent("SnipGo_\(format.string(from: Date())).\(source.pathExtension)")
+        }
+        let data = try Data(contentsOf: source, options: .mappedIfSafe)
+        try data.write(to: target, options: .atomic)
+        if command.command == .record { try? files.removeItem(at: source) }   // 录屏是临时文件；截图留在历史里
+        return target
+    }
+}

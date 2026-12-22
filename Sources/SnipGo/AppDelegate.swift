@@ -19,6 +19,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         installKeyMonitor()
 
         RecentCaptures.shared.restore()
+        ControlServer.shared.refresh()
         let nc = NotificationCenter.default
         nc.addObserver(forName: .shortcutsChanged, object: nil, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated { self?.registerHotKeys() }
@@ -137,7 +138,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         case .livePin: capture.start(mode: .screenshot, intent: .livePin)
         case .recent: showRecent()
         case .editLast: RecentCaptures.shared.editLast()
+        case .openFile: FileOpener.choose()
         case .record: toggleRecording()
+        case .pauseRecord: togglePause()
         }
     }
 
@@ -195,6 +198,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        ControlServer.shared.stop()
         RecordingSession.finishBeforeExit()
         if !AppSettings.keepRecent { RecentCaptures.shared.clear() }
     }
@@ -275,6 +279,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             let pause = menu.addItem(withTitle: RecordingSession.current?.paused == true ? "继续录制" : "暂停录制",
                                      action: #selector(togglePause), keyEquivalent: "")
             pause.target = self
+            applyShortcut(.pauseRecord, to: pause)
             menu.addItem(.separator())
         }
 
@@ -316,6 +321,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         recent.target = self
         applyShortcut(.recent, to: recent)
         addAction(.editLast, symbol: "")
+        addAction(.openFile, symbol: "")
         menu.addItem(withTitle: "恢复钉图鼠标操作", action: #selector(restorePins), keyEquivalent: "").target = self
         let folder = NSMenuItem(title: "打开保存目录", action: #selector(openSaveFolder), keyEquivalent: "")
         folder.target = self

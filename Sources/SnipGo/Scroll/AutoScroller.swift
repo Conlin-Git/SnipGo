@@ -16,6 +16,8 @@ final class AutoScroller {
     struct Environment {
         /// 向下滚动若干像素（pt）
         var scroll: (CGFloat) -> Void
+        /// 向右滚动若干像素
+        var scrollSideways: (CGFloat) -> Void = { _ in }
         var pointerInside: () -> Bool
         var sleep: (Duration) async -> Void = { try? await Task.sleep(for: $0) }
     }
@@ -25,14 +27,18 @@ final class AutoScroller {
     var totalHeight = 0
     var missedFrames = 0
     var reachedLimit = false
+    /// 内容是横向滚动的；竖向一点也滚不动时也会自动改试横向
+    var horizontal = false
     var onStop: ((Stop) -> Void)?
     private var task: Task<Void, Never>?
     private let environment: Environment
-    private let step: CGFloat
+    private let viewSize: CGSize
 
-    /// 每一步滚过选区高度的三成，留足重叠；吸顶、吸底栏较高时仍能接上
-    init(viewHeight: CGFloat, environment: Environment) {
-        step = min(max(viewHeight * 0.3, 24), 420)
+    /// 每一步滚过选区高度（横向时为宽度）的三成，留足重叠；吸顶、吸底栏较高时仍能接上
+    private var step: CGFloat { min(max((horizontal ? viewSize.width : viewSize.height) * 0.3, 24), 420) }
+
+    init(viewHeight: CGFloat, viewWidth: CGFloat = 0, environment: Environment) {
+        viewSize = CGSize(width: viewWidth, height: viewHeight)
         self.environment = environment
     }
 
@@ -55,6 +61,8 @@ final class AutoScroller {
 
     private func run() async {
         var idle = 0
+        let initial = totalHeight
+        var triedSideways = horizontal || viewSize.width == 0
         while isRunning, !Task.isCancelled {
             guard environment.pointerInside() else {
                 await environment.sleep(.milliseconds(120))
@@ -65,7 +73,8 @@ final class AutoScroller {
             let ticks = 8
             for _ in 0..<ticks {
                 guard isRunning, environment.pointerInside() else { break }
-                environment.scroll((step / CGFloat(ticks)).rounded(.up))
+                let distance = (step / CGFloat(ticks)).rounded(.up)
+                if horizontal { environment.scrollSideways(distance) } else { environment.scroll(distance) }
                 await environment.sleep(.milliseconds(16))
             }
             // 等拼接结果；网页懒加载时新内容会晚一点出来，越往后等得越久
@@ -83,6 +92,12 @@ final class AutoScroller {
             }
             if missedFrames >= 4 { finish(.lost); return }
             idle += 1
+            if idle >= 2, !triedSideways, totalHeight == initial {
+                triedSideways = true
+                horizontal = true
+                idle = 0
+                continue
+            }
             if idle >= 3 { finish(.bottom); return }
         }
     }
@@ -103,6 +118,9 @@ final class AutoScroller {
         Environment(scroll: { distance in
             // 负值是向下滚，不受「自然滚动」设置影响
             CGEvent(scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 1, wheel1: -Int32(distance), wheel2: 0, wheel3: 0)?
+                .post(tap: .cghidEventTap)
+        }, scrollSideways: { distance in
+            CGEvent(scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 2, wheel1: 0, wheel2: -Int32(distance), wheel3: 0)?
                 .post(tap: .cghidEventTap)
         }, pointerInside: { rect.contains(NSEvent.mouseLocation) })
     }

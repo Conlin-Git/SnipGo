@@ -47,7 +47,8 @@ final class RecordingWriter: NSObject, SCStreamOutput, @unchecked Sendable {
         self.onError = onError
         frameInterval = CMTime(value: 1, timescale: CMTimeScale(fps))
         writer = try AVAssetWriter(outputURL: url, fileType: .mp4)
-        let codec: AVVideoCodecType = max(width, height) > 4096 || width * height > 4096 * 2304 ? .hevc : .h264
+        // H.264 的级别上限约为 4K 60 帧，更大或更快时改用 HEVC
+        let codec: AVVideoCodecType = max(width, height) > 4096 || width * height * max(fps, 60) > 4096 * 2304 * 60 ? .hevc : .h264
         var compression: [String: Any] = [
             AVVideoExpectedSourceFrameRateKey: fps, AVVideoMaxKeyFrameIntervalDurationKey: 2,
             AVVideoAllowFrameReorderingKey: false
@@ -97,6 +98,11 @@ final class RecordingWriter: NSObject, SCStreamOutput, @unchecked Sendable {
     static func error(_ message: String) -> NSError {
         NSError(domain: "SnipGo.Recording", code: 1, userInfo: [NSLocalizedDescriptionKey: message])
     }
+
+    /// 视频零点对应的系统时钟（已扣除暂停）；写完后再读
+    var origin: CMTime? { queue.sync { firstTime } }
+
+    func move(to region: CGRect) { queue.async { [self] in pointer?.region = region } }
 
     func pause(_ paused: Bool, at time: CMTime) {
         queue.async { [self] in

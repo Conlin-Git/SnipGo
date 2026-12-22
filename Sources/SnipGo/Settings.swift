@@ -15,6 +15,12 @@ enum SettingsKey {
     static let recordFormat = "recordFormat"          // "mp4" | "gif"
     static let recordShowKeys = "recordShowKeys"
     static let recordCamera = "recordCamera"
+    static let recordFPS = "recordFPS"
+    static let gifFPS = "gifFPS"
+    static let recordMicrophoneID = "recordMicrophoneID"   // 指定的麦克风，空为系统默认
+    static let allowsAutomation = "allowsAutomation"   // 允许命令行和 AI 客户端截图，默认关闭
+    static let lastRecording = "lastRecording"   // 上次录制的区域（相对所在屏幕），整屏为 full
+    static let recordEditableCursor = "recordEditableCursor"   // 鼠标单独记录，录完可以调整
     static let recordOpensEditor = "recordOpensEditor"   // 录完打开剪辑窗口，关闭则在访达中选中文件
     static let filePrefix = "filePrefix"
     static let saveDirectory = "saveDirectory"
@@ -47,6 +53,8 @@ enum AppSettings {
             SettingsKey.recordMicrophone: false,
             SettingsKey.recordShowCursor: true,
             SettingsKey.recordShowClicks: true,
+            SettingsKey.recordFPS: 60,
+            SettingsKey.gifFPS: 15,
             SettingsKey.recordFormat: "mp4",
             SettingsKey.recordOpensEditor: true,
             SettingsKey.filePrefix: "SnipGo_",
@@ -97,6 +105,30 @@ enum AppSettings {
     static var recordCamera: Bool {
         get { defaults.bool(forKey: SettingsKey.recordCamera) }
         set { defaults.set(newValue, forKey: SettingsKey.recordCamera) }
+    }
+    /// 录制帧率上限；实际不超过屏幕刷新率
+    static let recordRates = [24, 30, 60, 120]
+    static var recordFPS: Int {
+        get { let v = defaults.integer(forKey: SettingsKey.recordFPS); return recordRates.contains(v) ? v : 60 }
+        set { defaults.set(newValue, forKey: SettingsKey.recordFPS) }
+    }
+    static let gifRates = [10, 15, 20, 30]
+    static var gifFPS: Int {
+        get { let v = defaults.integer(forKey: SettingsKey.gifFPS); return gifRates.contains(v) ? v : 15 }
+        set { defaults.set(newValue, forKey: SettingsKey.gifFPS) }
+    }
+    static var allowsAutomation: Bool { defaults.bool(forKey: SettingsKey.allowsAutomation) }
+    static var recordMicrophoneID: String? {
+        get { defaults.string(forKey: SettingsKey.recordMicrophoneID).flatMap { $0.isEmpty ? nil : $0 } }
+        set { defaults.set(newValue, forKey: SettingsKey.recordMicrophoneID) }
+    }
+    static var lastRecording: LastRecording? {
+        get { defaults.string(forKey: SettingsKey.lastRecording).flatMap(LastRecording.init) }
+        set { defaults.set(newValue?.text, forKey: SettingsKey.lastRecording) }
+    }
+    static var recordEditableCursor: Bool {
+        get { defaults.bool(forKey: SettingsKey.recordEditableCursor) }
+        set { defaults.set(newValue, forKey: SettingsKey.recordEditableCursor) }
     }
     static var recordOpensEditor: Bool { defaults.bool(forKey: SettingsKey.recordOpensEditor) }
     static func safePrefix(_ raw: String) -> String {
@@ -153,6 +185,20 @@ enum AppSettings {
     static func setAnnotationVariant(_ variant: Int, for tool: AnnotationTool) {
         defaults.set(variant, forKey: "annotationVariant.\(tool.rawValue)")
     }
+    /// 下一个要贴的贴纸；图片被删掉后回到默认表情
+    static var stamp: StampChoice {
+        get {
+            let saved = defaults.string(forKey: "stampChoice") ?? ""
+            if saved.hasPrefix("picture:") { return StickerStore.picture(String(saved.dropFirst(8))).map(StampChoice.picture) ?? .emoji(StampChoice.common[0]) }
+            return .emoji(saved.isEmpty ? StampChoice.common[annotationVariant(.stamp)] : saved)
+        }
+        set {
+            switch newValue {
+            case .emoji(let emoji): defaults.set(emoji, forKey: "stampChoice")
+            case .picture(let image): defaults.set("picture:" + image.id, forKey: "stampChoice")
+            }
+        }
+    }
     static var translationCovers: Bool {
         get { defaults.bool(forKey: SettingsKey.translationCovers) }
         set { defaults.set(newValue, forKey: SettingsKey.translationCovers) }
@@ -188,6 +234,26 @@ enum DateFolders: String, CaseIterable {
 
 // MARK: - 快捷键
 
+/// 上次录制的范围，按所在屏幕的本地坐标保存，换屏幕也能用
+enum LastRecording: Equatable {
+    case full
+    case region(CGRect)
+
+    init?(_ text: String) {
+        if text == "full" { self = .full; return }
+        let rect = NSRectFromString(text)
+        guard !rect.isEmpty else { return nil }
+        self = .region(rect)
+    }
+
+    var text: String {
+        switch self {
+        case .full: return "full"
+        case .region(let rect): return NSStringFromRect(rect)
+        }
+    }
+}
+
 enum HotKeyAction: String, CaseIterable {
     case capture
     case fullScreen
@@ -199,7 +265,9 @@ enum HotKeyAction: String, CaseIterable {
     case livePin
     case recent
     case editLast
+    case openFile
     case record
+    case pauseRecord
 
     var defaultsKey: String {
         switch self {
@@ -222,7 +290,9 @@ enum HotKeyAction: String, CaseIterable {
         case .livePin: return "实时贴窗"
         case .recent: return "最近截图"
         case .editLast: return "编辑最近一张"
+        case .openFile: return "打开图片或录屏"
         case .record: return "录屏"
+        case .pauseRecord: return "暂停或继续录屏"
         }
     }
 

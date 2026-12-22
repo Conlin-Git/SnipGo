@@ -75,7 +75,18 @@ final class CaptureCoordinator: SelectionViewDelegate {
     }
 
     /// 重新打开一张历史截图，标注都可以接着改
-    func edit(_ file: CaptureFile) {
+    func edit(_ file: CaptureFile) { edit { await ImageOutput.editable(file) } }
+
+    /// 标注磁盘上已有的图片；原文件不会改动，结果按截图保存
+    func edit(imageAt url: URL) {
+        edit {
+            await Task.detached(priority: .userInitiated) {
+                FileOpener.load(url).map { EditSource(base: $0.image, record: EditRecord(size: $0.size, annotations: [], backdrop: nil)) }
+            }.value
+        }
+    }
+
+    private func edit(_ load: @escaping @MainActor () async -> EditSource?) {
         guard !isActive, !isOutputInProgress else { return }
         RecentCaptures.shared.dismissThumbnail()
         isActive = true
@@ -83,11 +94,11 @@ final class CaptureCoordinator: SelectionViewDelegate {
         intent = .select
         rememberFrontApp()
         snapshotTask = Task { @MainActor in
-            let source = await ImageOutput.editable(file)
+            let source = await load()
             guard !Task.isCancelled else { return }
             guard let source else {
                 isActive = false
-                CopyToast.show("无法打开这张截图", success: false, near: NSEvent.mouseLocation)
+                CopyToast.show("无法打开这张图片", success: false, near: NSEvent.mouseLocation)
                 return
             }
             presentEditor(source)
@@ -133,7 +144,7 @@ final class CaptureCoordinator: SelectionViewDelegate {
         // 每次唤起录屏，都在鼠标所在屏幕初始化选区。
         if mode == .record, let v = key {
             selectionViewDidBegin(v)
-            v.preselectDefaultRecordRegion()
+            v.preselectDefaultRecordRegion(last: AppSettings.lastRecording)
         }
         if intent == .repeatLast, let v = contents.first?.selectionView {
             if let last = AppSettings.lastSelection, v.restore(last) { return }
@@ -547,6 +558,12 @@ final class CaptureCoordinator: SelectionViewDelegate {
             canvas.flash("请将录屏选区移到屏幕内")
             return
         }
+        if let window = canvas.recordWindow {
+            RecordingSession.start(snapshot: target.view.snapshot, rect: target.localRect, window: window)
+            finish()
+            return
+        }
+        AppSettings.lastRecording = canvas.recordFullScreen ? .full : .region(target.localRect)
         // 先铺好实时蒙层，再撤下冻结的选区窗口，切换过程中保持选区外变暗。
         RecordingSession.start(snapshot: target.view.snapshot, rect: target.localRect)
         finish()

@@ -1,350 +1,431 @@
 import AppKit
 import AVKit
+import SwiftUI
 
-/// 录完后的预览窗口：剪头尾、去掉声音、自动缩放、加背景、变速、转 GIF。文件在打开窗口前已经存好，直接关掉不会丢。
+/// 录完后的剪辑窗口。原录像存在工程里，成片在打开窗口前已经存好，直接关掉不会丢。
 @MainActor
 final class RecordingEditor: NSObject, NSWindowDelegate {
     private static var editors: [RecordingEditor] = []
+    private static let projectLimit = 20
 
+    /// 打开录屏：剪过的接着上次的方案改，否则新建工程
     static func show(_ url: URL, info: RecordingInfo = RecordingInfo()) {
-        let editor = RecordingEditor(url: url, info: info)
-        editors.append(editor)
-        NSApp.activate(ignoringOtherApps: true)
-        editor.window.makeKeyAndOrderFront(nil)
+        Task {
+            do {
+                if let package = RecordingStore.package(for: url) { open(package, url: url); return }
+                let package = try await RecordingStore.create(from: url, info: info)
+                RecordingStore.link(url, to: package.id)
+                open(package, url: url)
+            } catch {
+                CaptureCoordinator.showError("无法打开录屏", error)
+                NSWorkspace.shared.activateFileViewerSelecting([url])
+            }
+        }
     }
 
-    private var url: URL
-    private let window: NSWindow
-    private let playerView = AVPlayerView()
-    private let status = NSTextField(labelWithString: "")
-    private let progress = NSProgressIndicator()
-    private var buttons: [NSControl] = []
-    private let zoomButton = NSButton(checkboxWithTitle: "自动缩放", target: nil, action: nil)
-    private let backdropMenu = NSPopUpButton()
-    private let speedMenu = NSPopUpButton()
-    private static let speeds = [0.5, 1, 1.25, 1.5, 2, 4]
-    private var info: RecordingInfo
-    private var effects = RecordingEffects() { didSet { if effects != oldValue { applyPreview() } } }
-    private var preview: Task<Void, Never>?
-    private var trimButton: NSButton!
-    private var saveButton: NSButton!
-    private var muteButton: NSButton!
-    private var export: Task<Void, Never>?
-    private var duration = CMTime.zero
-    private var hasAudio = false
+    static func open(_ package: RecordingPackage, url: URL) {
+        NSApp.activate(ignoringOtherApps: true)
+        if let editor = editors.first(where: { $0.model.package.id == package.id }) { editor.window.makeKeyAndOrderFront(nil); return }
+        let editor = RecordingEditor(package: package, url: url)
+        editors.append(editor)
+        editor.window.makeKeyAndOrderFront(nil)
+        RecordingStore.cleanUp(keeping: projectLimit, except: Set(editors.map(\.model.package.id)))
+    }
 
-    private init(url: URL, info: RecordingInfo) {
-        self.url = url
-        self.info = info
-        window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 860, height: 600),
-                          styleMask: [.titled, .closable, .miniaturizable, .resizable], backing: .buffered, defer: false)
+    let model: RecordingEditorModel
+    private let window: EditorWindow
+
+    private init(package: RecordingPackage, url: URL) {
+        model = RecordingEditorModel(package: package, url: url)
+        window = EditorWindow(contentRect: NSRect(x: 0, y: 0, width: 1060, height: 700),
+                              styleMask: [.titled, .closable, .miniaturizable, .resizable], backing: .buffered, defer: false)
         super.init()
+        window.model = model
         window.title = url.lastPathComponent
         window.representedURL = url
         window.isReleasedWhenClosed = false
-        window.minSize = NSSize(width: 620, height: 400)
+        window.appearance = NSAppearance(named: .darkAqua)
         window.delegate = self
+        let host = NSHostingView(rootView: RecordingEditorView(model: model) { [weak window] title, url, edited in
+            window?.title = title
+            window?.representedURL = url
+            window?.isDocumentEdited = edited
+        })
+        host.sizingOptions = []
+        window.contentView = host
+        window.contentMinSize = NSSize(width: 820, height: 540)
         window.center()
+    }
 
-        playerView.controlsStyle = .inline
-        playerView.showsFullScreenToggleButton = true
-        trimButton = button("剪头尾", #selector(trim))
-        muteButton = NSButton(checkboxWithTitle: "去掉声音", target: self, action: #selector(muteChanged))
-        let gif = button("导出 GIF", #selector(exportGIF))
-        let reveal = button("在访达中显示", #selector(revealFile))
-        saveButton = button("存储剪辑", #selector(save))
-        saveButton.keyEquivalent = "s"
-        saveButton.keyEquivalentModifierMask = .command
-        saveButton.toolTip = "替换原文件，原文件移到废纸篓"
-        saveButton.isEnabled = false
-        zoomButton.target = self
-        zoomButton.action = #selector(effectsChanged)
-        zoomButton.toolTip = "录制时点击过的地方自动放大"
-        backdropMenu.addItem(withTitle: "无背景")
-        backdropMenu.addItems(withTitles: Backdrop.presets.map(\.name))
-        speedMenu.addItems(withTitles: Self.speeds.map { "\($0.formatted()) 倍速" })
-        for menu in [backdropMenu, speedMenu] {
-            menu.target = self
-            menu.action = #selector(effectsChanged)
+    func windowShouldClose(_ sender: NSWindow) -> Bool {
+        if model.isBusy { NSSound.beep(); return false }
+        guard model.isDirty else { return true }
+        model.player.pause()
+        let alert = NSAlert()
+        alert.messageText = "要把改动存进视频吗？"
+        alert.informativeText = "不存储时视频保持原样，剪辑方案会留着，下次打开可以接着改。"
+        alert.addButton(withTitle: "存储")
+        alert.addButton(withTitle: "取消")
+        alert.addButton(withTitle: "不存储")
+        alert.beginSheetModal(for: window) { [weak self] choice in
+            guard let self else { return }
+            if choice == .alertFirstButtonReturn { model.save { [weak self] in self?.window.close() } }
+            else if choice == .alertThirdButtonReturn { window.close() }
         }
-        buttons = [trimButton, muteButton, zoomButton, backdropMenu, speedMenu, gif, saveButton]
-        status.textColor = .secondaryLabelColor
-        status.lineBreakMode = .byTruncatingTail
-        status.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-        progress.isIndeterminate = false
-        progress.maxValue = 1
-        progress.isHidden = true
-        progress.widthAnchor.constraint(equalToConstant: 120).isActive = true
-        let spacer = NSView()
-        spacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
-        let gap = NSView()
-        gap.setContentHuggingPriority(.defaultLow, for: .horizontal)
-        let tools = NSStackView(views: [trimButton, zoomButton, backdropMenu, speedMenu, muteButton, gap])
-        tools.spacing = 12
-        tools.edgeInsets = NSEdgeInsets(top: 10, left: 14, bottom: 2, right: 14)
-        let bar = NSStackView(views: [status, progress, spacer, reveal, gif, saveButton])
-        bar.spacing = 10
-        bar.edgeInsets = NSEdgeInsets(top: 6, left: 14, bottom: 12, right: 14)
-        let stack = NSStackView(views: [playerView, tools, bar])
-        stack.orientation = .vertical
-        stack.spacing = 0
-        window.contentView = stack
-        playerView.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
-        bar.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
-        tools.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
-        load()
-    }
-
-    private func button(_ title: String, _ action: Selector) -> NSButton {
-        let b = NSButton(title: title, target: self, action: action)
-        b.bezelStyle = .rounded
-        return b
-    }
-
-    private func load() {
-        let asset = AVURLAsset(url: url)
-        playerView.player = AVPlayer(playerItem: AVPlayerItem(asset: asset))
-        muteButton.state = .off
-        zoomButton.state = .off
-        zoomButton.isEnabled = !info.clicks.isEmpty
-        if info.clicks.isEmpty { zoomButton.toolTip = "录制时没有点击，无法自动缩放" }
-        backdropMenu.selectItem(at: 0)
-        speedMenu.selectItem(at: Self.speeds.firstIndex(of: 1) ?? 0)
-        effects = RecordingEffects()
-        saveButton.isEnabled = false
-        Task {
-            duration = (try? await asset.load(.duration)) ?? .zero
-            hasAudio = (try? await asset.loadTracks(withMediaType: .audio))?.isEmpty == false
-            muteButton.isHidden = !hasAudio
-            describe()
-        }
-    }
-
-    /// 剪辑后保留的范围
-    private var range: CMTimeRange {
-        guard let item = playerView.player?.currentItem else { return .zero }
-        let start = item.reversePlaybackEndTime.isNumeric ? max(item.reversePlaybackEndTime, .zero) : .zero
-        let end = item.forwardPlaybackEndTime.isNumeric ? min(item.forwardPlaybackEndTime, duration) : duration
-        return CMTimeRange(start: start, end: max(start, end))
-    }
-
-    private var isTrimmed: Bool { (duration - range.duration).seconds > 0.02 }
-
-    private func describe() {
-        let total = RecordingSession.format(duration.seconds.rounded())
-        status.stringValue = isTrimmed ? "保留 \(RecordingSession.format(range.duration.seconds.rounded())) / \(total)" : total
-        saveButton.isEnabled = export == nil && (isTrimmed || muteButton.state == .on || !effects.isEmpty)
-    }
-
-    @objc private func effectsChanged() {
-        var next = RecordingEffects()
-        next.zooms = zoomButton.state == .on
-        next.speed = Self.speeds[max(0, speedMenu.indexOfSelectedItem)]
-        if backdropMenu.indexOfSelectedItem > 0 {
-            var backdrop = Backdrop.saved   // 留白、圆角沿用截图背景的设置
-            backdrop.preset = backdropMenu.indexOfSelectedItem - 1
-            next.backdrop = backdrop
-        }
-        effects = next
-        describe()
-    }
-
-    /// 播放时直接看到缩放和背景，变速用播放速度模拟
-    private func applyPreview() {
-        guard let player = playerView.player, let item = player.currentItem else { return }
-        player.defaultRate = Float(effects.speed)
-        if player.rate > 0 { player.rate = Float(effects.speed) }
-        let effects = effects, info = info
-        preview?.cancel()
-        preview = Task {
-            let composition = try? await RecordingCompositor.composition(for: item.asset, effects: effects, info: info)
-            if !Task.isCancelled { item.videoComposition = composition }
-        }
-    }
-
-    @objc private func trim() {
-        guard playerView.canBeginTrimming else { NSSound.beep(); return }
-        playerView.beginTrimming { [weak self] _ in MainActor.assumeIsolated { self?.describe() } }
-    }
-
-    @objc private func muteChanged() {
-        playerView.player?.isMuted = muteButton.state == .on
-        describe()
-    }
-
-    @objc private func revealFile() { NSWorkspace.shared.activateFileViewerSelecting([url]) }
-
-    @objc private func save() {
-        let source = url, range = range, mute = muteButton.state == .on, effects = effects, info = info
-        run("正在存储…") { report in
-            let result = try await RecordingTrimmer.export(source, range: range, muted: mute, effects: effects, info: info, progress: report)
-            do {
-                try FileManager.default.trashItem(at: source, resultingItemURL: nil)
-                try FileManager.default.moveItem(at: result, to: source)
-            } catch {
-                // 放不回原处时另存一份，两份都保留
-                let other = ImageOutput.uniqueURL(ext: "mp4")
-                try FileManager.default.moveItem(at: result, to: other)
-                return other
-            }
-            return source
-        } done: { [weak self] saved in
-            self?.url = saved
-            self?.info.clicks = []   // 效果已经写进视频，点击时间也对不上了
-            self?.window.title = saved.lastPathComponent
-            self?.window.representedURL = saved
-            self?.load()
-        }
-    }
-
-    @objc private func exportGIF() {
-        let source = url, range = range, effects = effects, info = info
-        run("正在生成 GIF…") { report in
-            let target = ImageOutput.uniqueURL(ext: "gif")
-            guard !effects.isEmpty else {
-                try await GIFExporter.export(source, to: target, range: range, progress: report)
-                return target
-            }
-            let draft = try await RecordingTrimmer.export(source, range: range, muted: true, effects: effects, info: info) { report($0 * 0.5) }
-            defer { try? FileManager.default.removeItem(at: draft) }
-            try await GIFExporter.export(draft, to: target) { report(0.5 + $0 * 0.5) }
-            return target
-        } done: { NSWorkspace.shared.activateFileViewerSelecting([$0]) }
-    }
-
-    private func run(_ title: String, _ work: @escaping (@escaping @Sendable (Double) -> Void) async throws -> URL,
-                     done: @escaping (URL) -> Void) {
-        guard export == nil else { return }
-        playerView.player?.pause()
-        status.stringValue = title
-        progress.doubleValue = 0
-        progress.isHidden = false
-        buttons.forEach { $0.isEnabled = false }
-        export = Task {
-            var result: Result<URL, Error>
-            do {
-                result = .success(try await work { value in Task { @MainActor [weak self] in self?.progress.doubleValue = value } })
-            } catch { result = .failure(error) }
-            export = nil
-            progress.isHidden = true
-            buttons.forEach { $0.isEnabled = true }
-            zoomButton.isEnabled = !info.clicks.isEmpty
-            describe()
-            switch result {
-            case .success(let url): done(url)
-            case .failure(is CancellationError): break
-            case .failure(let error): CaptureCoordinator.showError("导出失败", error)
-            }
-        }
+        return false
     }
 
     func windowWillClose(_ notification: Notification) {
-        export?.cancel()
-        preview?.cancel()
-        playerView.player?.pause()
-        playerView.player = nil
+        model.close()
         Self.editors.removeAll { $0 === self }
     }
 }
 
-enum RecordingTrimmer {
-    /// 截取一段视频到同目录的临时文件。剪过头尾时重新编码，直接封装会把剪掉的画面留在文件里。
-    static func export(_ source: URL, range: CMTimeRange, muted: Bool, effects: RecordingEffects = RecordingEffects(), info: RecordingInfo = RecordingInfo(),
-                       progress: @escaping @Sendable (Double) -> Void = { _ in }) async throws -> URL {
-        let asset = AVURLAsset(url: source)
-        let composition = AVMutableComposition()
-        var full = CMTimeRange.zero
-        for type in muted ? [AVMediaType.video] : [.video, .audio] {
-            for track in try await asset.loadTracks(withMediaType: type) {
-                let available = try await track.load(.timeRange)
-                if type == .video { full = available }
-                let part = available.intersection(range)
-                guard part.duration > .zero else { continue }
-                guard let copy = composition.addMutableTrack(withMediaType: type, preferredTrackID: kCMPersistentTrackID_Invalid)
-                else { throw RecordingWriter.error("无法创建媒体轨道。") }
-                try copy.insertTimeRange(part, of: track, at: part.start - range.start)
-            }
+/// 剪辑快捷键。正在输入文字时不拦截。
+private final class EditorWindow: NSWindow {
+    weak var model: RecordingEditorModel?
+
+    private var isTyping: Bool { firstResponder is NSText }
+
+    override func keyDown(with event: NSEvent) {
+        guard let model, !model.isBusy, event.modifierFlags.intersection([.command, .control, .option]).isEmpty else { super.keyDown(with: event); return }
+        let step = event.modifierFlags.contains(.shift) ? 1.0 : 1.0 / 30
+        switch event.keyCode {
+        case 49: model.togglePlay()
+        case 51, 117: model.deleteSelection()
+        case 123: model.player.pause(); model.seek(to: model.playhead - step)
+        case 124: model.player.pause(); model.seek(to: model.playhead + step)
+        case 1: model.split()
+        case 6: model.addZoom()
+        case 53: model.selection = nil
+        default: super.keyDown(with: event)
         }
-        guard composition.duration > .zero else { throw RecordingWriter.error("剪辑后没有内容。") }
-        let whole = (full.duration - full.intersection(range).duration).seconds < 0.02 && effects.isEmpty
-        if effects.speed != 1 {
-            let length = composition.duration
-            composition.scaleTimeRange(CMTimeRange(start: .zero, duration: length), toDuration: CMTimeMultiplyByFloat64(length, multiplier: 1 / effects.speed))
+    }
+
+    override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        let flags = event.modifierFlags.intersection([.command, .control, .option, .shift])
+        guard let model, flags.contains(.command), !model.isBusy else { return super.performKeyEquivalent(with: event) }
+        switch (event.charactersIgnoringModifiers?.lowercased(), flags) {
+        case ("s", .command): model.save(); return true
+        case ("b", .command): model.split(); return true
+        case ("z", .command) where !isTyping: model.undo(); return true
+        case ("z", [.command, .shift]) where !isTyping: model.redo(); return true
+        default: return super.performKeyEquivalent(with: event)
         }
-        guard let session = AVAssetExportSession(asset: composition, presetName: whole ? AVAssetExportPresetPassthrough : AVAssetExportPresetHighestQuality)
-        else { throw RecordingWriter.error("无法导出视频。") }
-        let start = range.start.seconds, speed = effects.speed
-        session.videoComposition = try await RecordingCompositor.composition(for: composition, effects: effects, info: info) { start + $0 * speed }
-        session.audioTimePitchAlgorithm = .spectral   // 变速不变调
-        let target = source.deletingLastPathComponent().appendingPathComponent(".snipgo-\(UUID().uuidString).mp4")
-        let monitor = Task {
-            for await state in session.states(updateInterval: 0.2) {
-                if case .exporting(let value) = state { progress(value.fractionCompleted) }
-            }
-        }
-        defer { monitor.cancel(); withExtendedLifetime(asset) {} }
-        do { try await session.export(to: target, as: .mp4) } catch {
-            try? FileManager.default.removeItem(at: target)
-            throw error
-        }
-        return target
     }
 }
 
-/// 录制格式选 GIF 时，录完直接转换；右下角显示进度，可以取消并保留 MP4
-@MainActor
-final class GIFExportPanel: NSObject {
-    private static var current: [GIFExportPanel] = []
-    private let panel: FloatingPanel
-    private let bar = NSProgressIndicator()
-    private var task: Task<Void, Never>?
+// MARK: - 界面
 
-    static func run(_ source: URL, removesSource: Bool) {
-        let export = GIFExportPanel()
-        current.append(export)
-        export.start(source, removesSource: removesSource)
+private struct RecordingEditorView: View {
+    @ObservedObject var model: RecordingEditorModel
+    let describe: (String, URL, Bool) -> Void
+
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack(spacing: 0) {
+                PlayerSurface(player: model.player)
+                    .onTapGesture { model.togglePlay() }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                Divider()
+                EditorInspector(model: model).frame(width: 264)
+            }
+            Divider()
+            transport
+            Timeline(model: model).frame(height: TimelineView.height)
+            Divider()
+            footer
+        }
+        .onAppear { refresh() }
+        .onChange(of: model.url) { refresh() }
+        .onChange(of: model.isDirty) { refresh() }
     }
 
-    private override init() {
-        let area = NSScreen.main?.visibleFrame ?? .zero
-        panel = FloatingPanel(rect: NSRect(x: area.maxX - 276, y: area.minY + 16, width: 260, height: 74), level: .statusBar)
-        super.init()
-        let title = NSTextField(labelWithString: "正在生成 GIF…")
-        title.textColor = ToolbarStyle.icon
-        let cancel = NSButton(title: "取消", target: self, action: #selector(cancel))
-        cancel.toolTip = "停止转换，保留录好的 MP4"
-        cancel.controlSize = .small
-        bar.isIndeterminate = false
-        bar.maxValue = 1
-        let top = NSStackView(views: [title, NSView(), cancel])
-        let stack = NSStackView(views: [top, bar])
-        stack.orientation = .vertical
-        stack.edgeInsets = NSEdgeInsets(top: 12, left: 14, bottom: 12, right: 14)
-        stack.appearance = NSAppearance(named: .darkAqua)
-        stack.frame = NSRect(origin: .zero, size: panel.frame.size)
-        stack.autoresizingMask = [.width, .height]
-        let background = HUDBackgroundView(frame: stack.frame)
-        background.addSubview(stack)
-        panel.contentView = background
-        panel.canHide = false
-        panel.orderFrontRegardless()
+    private func refresh() { describe(model.url.lastPathComponent, model.url, model.isDirty) }
+
+    private var transport: some View {
+        HStack(spacing: 10) {
+            Button { model.togglePlay() } label: { Image(systemName: model.isPlaying ? "pause.fill" : "play.fill").frame(width: 18) }
+                .help("播放或暂停（空格）")
+            Text("\(Self.clock(model.playhead)) / \(Self.clock(model.project.duration))").monospacedDigit().foregroundStyle(.secondary)
+            Spacer()
+            Button { model.split() } label: { Label("切开", systemImage: "scissors") }.help("在播放头处切开（S 或 ⌘B）")
+            Button { model.addZoom() } label: { Label("缩放", systemImage: "plus.magnifyingglass") }.help("在播放头处添加缩放（Z）")
+            Button { model.deleteSelection() } label: { Label("删除", systemImage: "trash") }.help("删除选中的片段、缩放或字幕（⌫）").disabled(model.selection == nil)
+            Divider().frame(height: 16)
+            Button { model.undo() } label: { Image(systemName: "arrow.uturn.backward") }.help("撤销（⌘Z）").disabled(!model.canUndo)
+            Button { model.redo() } label: { Image(systemName: "arrow.uturn.forward") }.help("重做（⇧⌘Z）").disabled(!model.canRedo)
+        }
+        .padding(.horizontal, 14)
+        .frame(height: 40)
+        .disabled(model.isBusy)
     }
 
-    @objc private func cancel() { task?.cancel() }
+    private var footer: some View {
+        HStack(spacing: 10) {
+            if let status = model.status {
+                Text(status).foregroundStyle(.secondary).lineLimit(1)
+                if let progress = model.progress {
+                    ProgressView(value: progress).frame(width: 140)
+                    Button("取消") { model.cancelJob() }
+                }
+            } else {
+                Text("拖动片段可换顺序，拖动选中片段的两端可裁剪").foregroundStyle(.tertiary).lineLimit(1)
+            }
+            Spacer()
+            Button("在访达中显示") { NSWorkspace.shared.activateFileViewerSelecting([model.url]) }
+            Button("导出 GIF") { model.exportGIF() }.disabled(model.isBusy)
+            Button("存储") { model.save() }
+                .buttonStyle(.borderedProminent)
+                .disabled(model.isBusy || !model.isDirty)
+                .help("更新视频文件，之前的版本移到废纸篓（⌘S）")
+        }
+        .padding(.horizontal, 14)
+        .frame(height: 46)
+    }
 
-    private func start(_ source: URL, removesSource: Bool) {
-        task = Task {
-            var result = source
-            do {
-                let target = ImageOutput.uniqueURL(ext: "gif")
-                try await GIFExporter.export(source, to: target) { value in Task { @MainActor [weak self] in self?.bar.doubleValue = value } }
-                result = target
-                if removesSource { try? FileManager.default.removeItem(at: source) }
-            } catch is CancellationError {
-            } catch { CaptureCoordinator.showError("无法生成 GIF，已保留 MP4", error) }
-            panel.close()
-            Self.current.removeAll { $0 === self }
-            NSWorkspace.shared.activateFileViewerSelecting([result])
+    static func clock(_ t: Double) -> String { String(format: "%02d:%04.1f", Int(t) / 60, t.truncatingRemainder(dividingBy: 60)) }
+}
+
+private struct PlayerSurface: NSViewRepresentable {
+    let player: AVPlayer
+
+    func makeNSView(context: Context) -> AVPlayerView {
+        let view = AVPlayerView()
+        view.controlsStyle = .none
+        view.allowsVideoFrameAnalysis = false   // 不显示系统的识字按钮
+        view.player = player
+        return view
+    }
+
+    func updateNSView(_ view: AVPlayerView, context: Context) {}
+}
+
+private struct Timeline: NSViewRepresentable {
+    let model: RecordingEditorModel
+    func makeNSView(context: Context) -> TimelineView { TimelineView(model: model) }
+    func updateNSView(_ view: TimelineView, context: Context) {}
+}
+
+/// 右侧面板：上面是选中项的设置，下面是整段录屏的设置
+private struct EditorInspector: View {
+    @ObservedObject var model: RecordingEditorModel
+    static let speeds = [0.5, 0.75, 1, 1.25, 1.5, 2, 3, 4, 8]
+
+    private func bind<T>(_ path: WritableKeyPath<RecordingProject, T>, key: String? = nil) -> Binding<T> {
+        Binding { model.project[keyPath: path] } set: { value in model.edit(key) { $0[keyPath: path] = value } }
+    }
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 18) {
+                selected
+                zooms
+                pointer
+                background
+                captions
+                if model.hasAudio { group("声音") { Toggle("去掉声音", isOn: bind(\.muted)) } }
+            }
+            .padding(14)
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .controlSize(.small)
+        .disabled(model.isBusy)
+    }
+
+    private func group(_ title: String, @ViewBuilder _ content: () -> some View) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text(title).font(.headline)
+            content()
         }
     }
+
+    private func note(_ text: String) -> some View {
+        Text(text).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+    }
+
+    @ViewBuilder private var selected: some View {
+        switch model.selection {
+        case .clip(let id):
+            if let i = model.project.clips.firstIndex(where: { $0.id == id }) {
+                group("选中的片段") {
+                    Picker("速度", selection: Binding { model.project.clips[safe: i]?.speed ?? 1 } set: { value in
+                        model.edit { if $0.clips.indices.contains(i) { $0.clips[i].speed = value } }
+                    }) { ForEach(Self.speeds, id: \.self) { Text("\($0.formatted()) 倍").tag($0) } }
+                    note("时长 \(RecordingEditorView.clock(model.project.clips[i].duration))")
+                }
+                Divider()
+            }
+        case .zoom(let id):
+            if let i = model.project.zooms.firstIndex(where: { $0.id == id }) {
+                let zoom = model.project.zooms[i]
+                group("选中的缩放") {
+                    HStack {
+                        Text("倍数")
+                        Slider(value: Binding { zoom.scale } set: { value in model.edit("zoom") { if $0.zooms.indices.contains(i) { $0.zooms[i].scale = value } } }, in: 1.2...4)
+                        Text("\(zoom.scale, specifier: "%.1f")×").monospacedDigit()
+                    }
+                    Toggle("跟随点击和鼠标", isOn: Binding { zoom.center == nil } set: { on in
+                        let center = CGPoint(x: 0.5, y: 0.5)
+                        model.edit { if $0.zooms.indices.contains(i) { $0.zooms[i].center = on ? nil : center } }
+                    })
+                    if let center = zoom.center {
+                        FocusPad(image: model.thumbnail(at: (zoom.start + zoom.end) / 2), scale: zoom.scale, center: center) { value in
+                            model.edit("focus") { if $0.zooms.indices.contains(i) { $0.zooms[i].center = value } }
+                        }
+                        note("拖动方框选择放大的位置")
+                    }
+                }
+                Divider()
+            }
+        case .caption(let id):
+            if model.project.captions.contains(where: { $0.id == id }) {
+                group("选中的字幕") { CaptionField(model: model, id: id) }
+                Divider()
+            }
+        case nil: EmptyView()
+        }
+    }
+
+    private var zooms: some View {
+        group("缩放") {
+            HStack {
+                Button("按点击生成") { model.addZoomsFromClicks() }.disabled(model.package.info.clicks.isEmpty)
+                Button("全部清除") { model.edit { $0.zooms = [] } }.disabled(model.project.zooms.isEmpty)
+            }
+            if model.package.info.clicks.isEmpty { note("录制时没有点击，可以在时间线上单击手动添加。") }
+        }
+    }
+
+    @ViewBuilder private var pointer: some View {
+        group("鼠标") {
+            if model.package.info.cursor != nil {
+                Toggle("隐藏鼠标", isOn: bind(\.cursor.hidden))
+                Group {
+                    Toggle("平滑移动", isOn: bind(\.cursor.smooth))
+                    Toggle("点击时显示圆环", isOn: bind(\.cursor.showsClicks))
+                    HStack {
+                        Text("大小")
+                        Slider(value: bind(\.cursor.size, key: "cursor"), in: 0.5...4)
+                        Text("\(model.project.cursor.size, specifier: "%.1f")×").monospacedDigit()
+                    }
+                }
+                .disabled(model.project.cursor.hidden)
+            } else {
+                note("这段录屏的鼠标已经画在视频里。录制前在选项中打开「录完可调整鼠标」，之后就能在这里调整。")
+            }
+        }
+    }
+
+    private var background: some View {
+        group("背景") {
+            Picker("底色", selection: Binding { model.project.backdrop?.preset ?? -1 } set: { value in
+                model.edit {
+                    var backdrop = $0.backdrop ?? Backdrop.saved   // 留白、圆角先沿用截图背景的设置
+                    backdrop.preset = value
+                    $0.backdrop = value < 0 ? nil : backdrop
+                }
+            }) {
+                Text("无").tag(-1)
+                ForEach(Backdrop.presets.indices, id: \.self) { Text(Backdrop.presets[$0].name).tag($0) }
+            }
+            if let backdrop = model.project.backdrop {
+                HStack {
+                    Text("留白")
+                    Slider(value: Binding { backdrop.padding } set: { value in model.edit("padding") { $0.backdrop?.padding = value } }, in: 0...160)
+                }
+                HStack {
+                    Text("圆角")
+                    Slider(value: Binding { backdrop.radius } set: { value in model.edit("radius") { $0.backdrop?.radius = value } }, in: 0...40)
+                }
+            }
+        }
+    }
+
+    @ViewBuilder private var captions: some View {
+        group("字幕") {
+            if model.hasAudio {
+                Picker("语言", selection: $model.captionLanguage) { ForEach(CaptionMaker.languages, id: \.id) { Text($0.title).tag($0.id) } }
+                Button(model.project.captions.isEmpty ? "识别语音生成字幕" : "重新识别") { model.makeCaptions() }
+                note("在本机识别，录音不会上传。")
+            } else { note("这段录屏没有声音。") }
+            if !model.project.captions.isEmpty {
+                Toggle("显示在画面上", isOn: bind(\.showsCaptions))
+                Picker("字号", selection: bind(\.captionSize)) {
+                    Text("小").tag(0)
+                    Text("中").tag(1)
+                    Text("大").tag(2)
+                }
+                .pickerStyle(.segmented)
+                HStack {
+                    Button("导出 SRT") { model.exportSRT() }
+                    Button("全部清除") { model.edit { $0.captions = [] } }
+                }
+                LazyVStack(alignment: .leading, spacing: 6) {
+                    ForEach(model.project.captions) { caption in
+                        Button { model.show(caption) } label: {
+                            HStack(alignment: .top, spacing: 6) {
+                                Text(RecordingSession.format(caption.start)).monospacedDigit().foregroundStyle(.secondary)
+                                Text(caption.text).multilineTextAlignment(.leading)
+                                Spacer(minLength: 0)
+                            }
+                            .padding(4)
+                            .background(model.selection == .caption(caption.id) ? Color.accentColor.opacity(0.35) : .clear, in: .rect(cornerRadius: 4))
+                            .contentShape(.rect)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+            }
+        }
+    }
+}
+
+private struct CaptionField: View {
+    @ObservedObject var model: RecordingEditorModel
+    let id: UUID
+
+    var body: some View {
+        TextField("字幕", text: Binding { model.project.captions.first { $0.id == id }?.text ?? "" } set: { value in
+            model.edit("caption-\(id)") { project in
+                if let i = project.captions.firstIndex(where: { $0.id == id }) { project.captions[i].text = value }
+            }
+        }, axis: .vertical)
+        .lineLimit(2...4)
+        .textFieldStyle(.roundedBorder)
+    }
+}
+
+/// 在缩略图上拖动方框，选择放大的位置
+private struct FocusPad: View {
+    let image: CGImage?
+    let scale: Double
+    let center: CGPoint
+    let changed: (CGPoint) -> Void
+
+    var body: some View {
+        let ratio = image.map { CGFloat($0.width) / CGFloat($0.height) } ?? 16 / 9
+        ZStack {
+            if let image { Image(decorative: image, scale: 1).resizable() } else { Color.black }
+            GeometryReader { area in
+                let w = area.size.width, h = area.size.height, half = 0.5 / scale
+                let x = min(max(center.x, half), 1 - half), y = min(max(center.y, half), 1 - half)
+                Rectangle()
+                    .strokeBorder(Color.yellow, lineWidth: 2)
+                    .background(Color.yellow.opacity(0.12))
+                    .frame(width: w / scale, height: h / scale)
+                    .position(x: x * w, y: (1 - y) * h)
+                Color.clear.contentShape(.rect).gesture(DragGesture(minimumDistance: 0).onChanged { drag in
+                    changed(CGPoint(x: min(max(drag.location.x / w, half), 1 - half), y: min(max(1 - drag.location.y / h, half), 1 - half)))
+                })
+            }
+        }
+        .aspectRatio(ratio, contentMode: .fit)
+        .frame(maxHeight: 180)
+        .clipShape(.rect(cornerRadius: 6))
+    }
+}
+
+private extension Array {
+    subscript(safe index: Int) -> Element? { indices.contains(index) ? self[index] : nil }
 }

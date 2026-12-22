@@ -1,5 +1,7 @@
 import AppKit
 
+if let code = CommandLineTool.run(CommandLine.arguments) { exit(code) }
+
 MainActor.assumeIsolated {
     let app = NSApplication.shared
     let delegate = AppDelegate()

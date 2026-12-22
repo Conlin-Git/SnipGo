@@ -42,26 +42,63 @@ struct RecentCaptureHistory {
     mutating func clear() { entries.removeAll() }
 }
 
-/// 最近完成的截图。默认退出后保留，关闭「退出后保留最近截图」则在退出时清空。
+/// 最近完成的截图和录屏。截图默认退出后保留，关闭「退出后保留最近截图」则在退出时清空。
 @MainActor
-final class RecentCaptures: NSObject, NSTableViewDataSource, NSTableViewDelegate {
+final class RecentCaptures: NSObject, NSTableViewDataSource, NSTableViewDelegate, NSMenuDelegate {
     static let shared = RecentCaptures()
 
     private var history = RecentCaptureHistory()
-    /// 列表中显示的截图：没有搜索时是全部
-    private var entries: [RecentCaptureHistory.Entry] = []
+    /// 列表里的一行
+    enum Row {
+        case capture(RecentCaptureHistory.Entry)
+        case recording(RecentRecording, URL)
+
+        var time: Date {
+            switch self {
+            case .capture(let entry): return entry.time
+            case .recording(let item, _): return item.time
+            }
+        }
+        var file: CaptureFile? { if case .capture(let entry) = self { return entry.file } else { return nil } }
+        var recording: URL? { if case .recording(_, let url) = self { return url } else { return nil } }
+        /// GIF 不能再剪辑
+        var canEdit: Bool { file != nil || recording?.pathExtension.lowercased() == "mp4" || recording?.pathExtension.lowercased() == "mov" }
+    }
+
+    /// 列表中显示的内容：按类别和搜索筛选过
+    private var rows: [Row] = []
+    private var thumbnails: [URL: NSImage] = [:]
+    private let kind = NSSegmentedControl(labels: ["全部", "截图", "录屏"], trackingMode: .selectOne, target: nil, action: nil)
     private var texts: [URL: String] = [:]
     private var indexing: Task<Void, Never>?
     private let search = NSSearchField()
 
     /// 空格分开的每个词都要出现在图中文字、时间或尺寸里
     static func filter(_ entries: [RecentCaptureHistory.Entry], query: String, text: (CaptureFile) -> String) -> [RecentCaptureHistory.Entry] {
+        entries.filter { matches(query, text($0.file), $0.time, $0.file.width, $0.file.height) }
+    }
+
+    private static func matches(_ query: String, _ text: String, _ time: Date, _ width: Int, _ height: Int) -> Bool {
         let words = query.split(whereSeparator: \.isWhitespace)
-        guard !words.isEmpty else { return entries }
-        return entries.filter { entry in
-            let content = text(entry.file) + "\n" + entry.time.formatted(date: .numeric, time: .shortened) + "\n\(entry.file.width)x\(entry.file.height)"
-            return words.allSatisfy { content.localizedCaseInsensitiveContains($0) }
-        }
+        guard !words.isEmpty else { return true }
+        let content = text + "\n" + time.formatted(date: .numeric, time: .shortened) + "\n\(width)x\(height)"
+        return words.allSatisfy { content.localizedCaseInsensitiveContains($0) }
+    }
+
+    /// 截图和录屏按时间排在一起；录屏按文件名和字幕搜索
+    static func rows(captures: [RecentCaptureHistory.Entry], recordings: [(item: RecentRecording, url: URL)], kind: Int, query: String,
+                     text: (CaptureFile) -> String) -> [Row] {
+        let shots = kind == 2 ? [] : filter(captures, query: query, text: text).map(Row.capture)
+        let videos = kind == 1 ? [] : recordings.filter { recording in
+            let captions = query.isEmpty ? "" : RecordingStore.package(for: recording.url)?.project.captions.map(\.text).joined(separator: "\n") ?? ""
+            return matches(query, recording.url.lastPathComponent + "\n" + captions, recording.item.time, recording.item.width, recording.item.height)
+        }.map { Row.recording($0.item, $0.url) }
+        return videos.isEmpty ? shots : (shots + videos).sorted { $0.time > $1.time }
+    }
+
+    func recordingsChanged() {
+        thumbnails.removeAll()   // 同一个文件可能刚重新存过
+        refresh()
     }
 
     /// 逐张识别还没有索引的截图，在后台慢慢做，不和截图抢资源
@@ -177,7 +214,7 @@ final class RecentCaptures: NSObject, NSTableViewDataSource, NSTableViewDelegate
     private func buildPanel() {
         let window = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 400, height: 480),
                              styleMask: [.titled, .closable, .utilityWindow], backing: .buffered, defer: false)
-        window.title = "最近截图"
+        window.title = "最近截图和录屏"
         window.isReleasedWhenClosed = false
         window.hidesOnDeactivate = false
         window.center()
@@ -190,11 +227,7 @@ final class RecentCaptures: NSObject, NSTableViewDataSource, NSTableViewDelegate
         table.dataSource = self
         table.delegate = self
         let menu = NSMenu()
-        for (i, title) in ["钉在桌面", "另存为…", "识别文字", "继续编辑", "纵向拼接选中的截图", "横向拼接选中的截图"].enumerated() {
-            let action = menu.addItem(withTitle: title, action: #selector(useCapture(_:)), keyEquivalent: "")
-            action.tag = i
-            action.target = self
-        }
+        menu.delegate = self
         table.menu = menu
         table.target = self
         table.doubleAction = #selector(editClicked)
@@ -212,11 +245,14 @@ final class RecentCaptures: NSObject, NSTableViewDataSource, NSTableViewDelegate
         editButton.target = self
         editButton.action = #selector(editSelected)
         let actions = NSStackView(views: [editButton, copyButton, clearButton])
-        search.placeholderString = "搜索图中的文字"
+        kind.selectedSegment = 0
+        kind.target = self
+        kind.action = #selector(searchChanged)
+        search.placeholderString = "搜索图中的文字、录屏的文件名和字幕"
         search.target = self
         search.action = #selector(searchChanged)
         search.sendsSearchStringImmediately = true
-        let stack = NSStackView(views: [search, status, scroll, actions])
+        let stack = NSStackView(views: [search, kind, status, scroll, actions])
         stack.orientation = .vertical
         stack.alignment = .leading
         stack.spacing = 8
@@ -230,12 +266,38 @@ final class RecentCaptures: NSObject, NSTableViewDataSource, NSTableViewDelegate
 
     private func refresh() {
         guard panel != nil else { return }
-        entries = Self.filter(history.entries, query: search.stringValue) { texts[$0.url] ?? "" }
+        let recordings = RecentRecordings.all()
+        rows = Self.rows(captures: history.entries, recordings: recordings, kind: kind.selectedSegment, query: search.stringValue) { texts[$0.url] ?? "" }
         table.reloadData()
-        status.stringValue = history.entries.isEmpty ? "完成截图后会显示在这里" : entries.isEmpty ? "没有找到相符的截图" : "双击继续编辑，拖到附件区或 Finder，按住 ⌘ 可多选"
-        clearButton.isEnabled = !history.entries.isEmpty
-        copyButton.isEnabled = table.numberOfSelectedRows == 1
-        editButton.isEnabled = copyButton.isEnabled
+        let empty = history.entries.isEmpty && recordings.isEmpty
+        status.stringValue = empty ? "完成截图或录屏后会显示在这里" : rows.isEmpty ? "没有找到相符的内容" : "双击继续编辑，拖到附件区或 Finder，按住 ⌘ 可多选"
+        clearButton.isEnabled = !empty
+        updateButtons()
+    }
+
+    private func updateButtons() {
+        let row = table.numberOfSelectedRows == 1 && rows.indices.contains(table.selectedRow) ? rows[table.selectedRow] : nil
+        copyButton.isEnabled = row != nil
+        editButton.isEnabled = row?.canEdit == true
+    }
+
+    func menuNeedsUpdate(_ menu: NSMenu) {
+        menu.removeAllItems()
+        guard rows.indices.contains(table.clickedRow) else { return }
+        func add(_ title: String, _ tag: Int) {
+            let item = menu.addItem(withTitle: title, action: #selector(useCapture(_:)), keyEquivalent: "")
+            item.tag = tag
+            item.target = self
+        }
+        let row = rows[table.clickedRow]
+        if row.recording != nil {
+            if row.canEdit { add("继续剪辑", 3) } else { add("打开", 6) }
+            add("复制文件", 7)
+            add("在访达中显示", 8)
+            add("从列表移除", 9)
+        } else {
+            for (i, title) in ["钉在桌面", "另存为…", "识别文字", "继续编辑", "纵向拼接选中的截图", "横向拼接选中的截图"].enumerated() { add(title, i) }
+        }
     }
 
     @objc private func searchChanged() { refresh() }
@@ -243,13 +305,24 @@ final class RecentCaptures: NSObject, NSTableViewDataSource, NSTableViewDelegate
     @objc func clear() {
         dismissThumbnail()
         history.clear()
+        RecentRecordings.clear()   // 只清列表，录屏文件还在原处
         refresh()
     }
 
     @objc private func useCapture(_ sender: NSMenuItem) {
-        guard entries.indices.contains(table.clickedRow) else { return }
-        let file = entries[table.clickedRow].file
-        if sender.tag == 3 { edit(file); return }
+        guard rows.indices.contains(table.clickedRow) else { return }
+        if sender.tag == 3 { edit(rows[table.clickedRow]); return }
+        if let url = rows[table.clickedRow].recording {
+            switch sender.tag {
+            case 6: NSWorkspace.shared.open(url)
+            case 7: copy(url)
+            case 8: NSWorkspace.shared.activateFileViewerSelecting([url])
+            case 9: RecentRecordings.remove(url); refresh()
+            default: break
+            }
+            return
+        }
+        guard let file = rows[table.clickedRow].file else { return }
         if sender.tag >= 4 { join(vertical: sender.tag == 4); return }
         if sender.tag == 1 {
             let save = NSSavePanel()
@@ -269,14 +342,23 @@ final class RecentCaptures: NSObject, NSTableViewDataSource, NSTableViewDelegate
         PinManager.pin(image, frame: NSRect(origin: NSEvent.mouseLocation, size: size), pointSize: size, lossless: true)
     }
 
-    private func edit(_ file: CaptureFile) {
-        panel?.orderOut(nil)   // 编辑界面铺满屏幕，历史面板不必留在后面
-        CaptureCoordinator.shared.edit(file)
+    private func edit(_ row: Row) {
+        if let file = row.file {
+            panel?.orderOut(nil)   // 编辑界面铺满屏幕，历史面板不必留在后面
+            CaptureCoordinator.shared.edit(file)
+        } else if let url = row.recording {
+            if row.canEdit { RecordingEditor.show(url) } else { NSWorkspace.shared.open(url) }
+        }
+    }
+
+    private func copy(_ url: URL) {
+        NSPasteboard.general.clearContents()
+        status.stringValue = NSPasteboard.general.writeObjects([url as NSURL]) ? "已复制文件，可以粘贴到聊天或访达" : "复制失败，请重试"
     }
 
     /// 按列表从旧到新的顺序拼成一张，复制并加入历史
     private func join(vertical: Bool) {
-        let files = table.selectedRowIndexes.filter { entries.indices.contains($0) }.map { entries[$0].file }.reversed()
+        let files = table.selectedRowIndexes.filter { rows.indices.contains($0) }.compactMap { rows[$0].file }.reversed()
         guard files.count > 1 else { status.stringValue = "按住 ⌘ 选中两张以上再拼接"; return }
         Task {
             var images: [(CGImage, CGFloat)] = []
@@ -300,43 +382,47 @@ final class RecentCaptures: NSObject, NSTableViewDataSource, NSTableViewDelegate
     }
 
     @objc private func editSelected() {
-        if entries.indices.contains(table.selectedRow) { edit(entries[table.selectedRow].file) }
+        if rows.indices.contains(table.selectedRow) { edit(rows[table.selectedRow]) }
     }
 
     @objc private func editClicked() {
-        if entries.indices.contains(table.clickedRow) { edit(entries[table.clickedRow].file) }
+        if rows.indices.contains(table.clickedRow) { edit(rows[table.clickedRow]) }
     }
 
     @objc private func copySelected() {
-        guard entries.indices.contains(table.selectedRow) else { return }
-        let entry = entries[table.selectedRow]
+        guard rows.indices.contains(table.selectedRow) else { return }
+        if let url = rows[table.selectedRow].recording { copy(url); return }
+        guard let file = rows[table.selectedRow].file else { return }
         Task {
-            do {
-                try await ImageOutput.copy(entry.file)
-                if entries.contains(where: { $0.file === entry.file }) { status.stringValue = "已复制截图" }
-            } catch {
-                if entries.contains(where: { $0.file === entry.file }) { status.stringValue = "复制失败，请重试" }
-            }
+            var done = true
+            do { try await ImageOutput.copy(file) } catch { done = false }
+            if rows.contains(where: { $0.file === file }) { status.stringValue = done ? "已复制截图" : "复制失败，请重试" }
         }
     }
 
-    func tableViewSelectionDidChange(_ notification: Notification) {
-        copyButton.isEnabled = table.numberOfSelectedRows == 1
-        editButton.isEnabled = copyButton.isEnabled
-    }
+    func tableViewSelectionDidChange(_ notification: Notification) { updateButtons() }
 
-    func numberOfRows(in tableView: NSTableView) -> Int { entries.count }
+    func numberOfRows(in tableView: NSTableView) -> Int { rows.count }
 
     func tableView(_ tableView: NSTableView, viewFor tableColumn: NSTableColumn?, row: Int) -> NSView? {
-        let entry = entries[row]
-        let preview = NSImageView(image: previewImage(entry.file))
+        let today = Calendar.current.isDateInToday(rows[row].time)
+        let time = rows[row].time.formatted(date: today ? .omitted : .numeric, time: .standard)
+        let preview = NSImageView(), title: String, summary: String
+        switch rows[row] {
+        case .capture(let entry):
+            preview.image = previewImage(entry.file)
+            title = "\(time)     \(entry.file.width) × \(entry.file.height)"
+            summary = (texts[entry.file.url] ?? "").split(whereSeparator: \.isNewline).prefix(3).joined(separator: " ")
+        case .recording(let item, let url):
+            preview.image = thumbnails[url] ?? NSImage(systemSymbolName: "film", accessibilityDescription: "录屏")
+            loadThumbnail(url)
+            title = "\(time)     \(url.pathExtension.uppercased()) \(RecordingSession.format(item.duration.rounded()))"
+            summary = url.lastPathComponent
+        }
         preview.imageScaling = .scaleProportionallyUpOrDown
         preview.widthAnchor.constraint(equalToConstant: 64).isActive = true
         preview.heightAnchor.constraint(equalToConstant: 42).isActive = true
-        let today = Calendar.current.isDateInToday(entry.time)
-        let time = entry.time.formatted(date: today ? .omitted : .numeric, time: .standard)
-        let summary = (texts[entry.file.url] ?? "").split(whereSeparator: \.isNewline).prefix(3).joined(separator: " ")
-        let label = NSTextField(labelWithString: "\(time)     \(entry.file.width) × \(entry.file.height)" + (summary.isEmpty ? "" : "\n" + summary))
+        let label = NSTextField(labelWithString: title + (summary.isEmpty ? "" : "\n" + summary))
         label.maximumNumberOfLines = 2
         label.lineBreakMode = .byTruncatingTail
         label.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
@@ -347,7 +433,17 @@ final class RecentCaptures: NSObject, NSTableViewDataSource, NSTableViewDelegate
     }
 
     func tableView(_ tableView: NSTableView, pasteboardWriterForRow row: Int) -> NSPasteboardWriting? {
-        entries[row].file.url as NSURL
+        (rows[row].file?.url ?? rows[row].recording) as NSURL?
+    }
+
+    private func loadThumbnail(_ url: URL) {
+        guard thumbnails[url] == nil else { return }
+        thumbnails[url] = NSImage(systemSymbolName: "film", accessibilityDescription: "录屏")
+        Task {
+            guard let image = await RecentRecordings.thumbnail(url) else { return }
+            thumbnails[url] = NSImage(cgImage: image, size: NSSize(width: image.width, height: image.height))
+            if let index = rows.firstIndex(where: { $0.recording == url }) { table.reloadData(forRowIndexes: [index], columnIndexes: [0]) }
+        }
     }
 
     private func previewImage(_ file: CaptureFile) -> NSImage {
@@ -357,7 +453,7 @@ final class RecentCaptures: NSObject, NSTableViewDataSource, NSTableViewDelegate
     func tableView(_ tableView: NSTableView, draggingSession session: NSDraggingSession,
                    willBeginAt screenPoint: NSPoint, forRowIndexes rowIndexes: IndexSet) {
         // 清空历史或加入新截图时，已开始的拖拽仍持有这些文件。
-        draggedFiles = rowIndexes.compactMap { entries.indices.contains($0) ? entries[$0].file : nil }
+        draggedFiles = rowIndexes.compactMap { rows.indices.contains($0) ? rows[$0].file : nil }
     }
 
     func tableView(_ tableView: NSTableView, draggingSession session: NSDraggingSession,

@@ -433,6 +433,54 @@ public struct PixelBufferFrame: StitchFrame {
     }
 }
 
+/// 沿对角线翻转的帧：左右滚动变成上下滚动，可以用同一套拼接
+public struct TransposedFrame: StitchFrame {
+    public let width: Int
+    public let height: Int
+    private let pixels: [UInt32]
+    private let space: CGColorSpace
+
+    public init(_ frame: StitchFrame, colorSpace: CGColorSpace? = nil) {
+        let w = frame.width, h = frame.height
+        width = h
+        height = w
+        space = colorSpace ?? CGColorSpace(name: CGColorSpace.sRGB)!
+        pixels = frame.withBGRA { source, stride in Self.transpose(UnsafeRawPointer(source), stride: stride, width: w, height: h) }
+    }
+
+    /// 分块处理，避免逐列跳读内存
+    static func transpose(_ source: UnsafeRawPointer, stride: Int, width w: Int, height h: Int) -> [UInt32] {
+        [UInt32](unsafeUninitializedCapacity: w * h) { out, count in
+            let target = out.baseAddress!, block = 32
+            for top in Swift.stride(from: 0, to: h, by: block) {
+                for left in Swift.stride(from: 0, to: w, by: block) {
+                    for y in top..<min(top + block, h) {
+                        let row = (source + y * stride).assumingMemoryBound(to: UInt32.self)
+                        for x in left..<min(left + block, w) { target[x * h + y] = row[x] }
+                    }
+                }
+            }
+            count = w * h
+        }
+    }
+
+    public func withBGRA<R>(_ body: (UnsafePointer<UInt8>, Int) -> R) -> R {
+        pixels.withUnsafeBytes { body($0.bindMemory(to: UInt8.self).baseAddress!, width * 4) }
+    }
+
+    public func makeCGImage() -> CGImage? { makeCGImage(in: CGRect(x: 0, y: 0, width: width, height: height)) }
+
+    public func makeCGImage(in rect: CGRect) -> CGImage? {
+        guard rect == rect.integral, !rect.isEmpty, CGRect(x: 0, y: 0, width: width, height: height).contains(rect) else { return nil }
+        let w = Int(rect.width), h = Int(rect.height)
+        guard let ctx = CGImage.bitmap(w, h, space), let dest = ctx.data else { return nil }
+        pixels.withUnsafeBytes { source in
+            for row in 0..<h { memcpy(dest + row * ctx.bytesPerRow, source.baseAddress! + ((Int(rect.minY) + row) * width + Int(rect.minX)) * 4, w * 4) }
+        }
+        return ctx.makeImage()
+    }
+}
+
 /// 单测 / 通用：CGImage 帧
 public struct CGImageFrame: StitchFrame {
     public let image: CGImage
@@ -464,6 +512,23 @@ public struct CGImageFrame: StitchFrame {
 }
 
 extension CGImage {
+    static func bitmap(_ width: Int, _ height: Int, _ space: CGColorSpace) -> CGContext? {
+        CGContext(data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: 0, space: space,
+                  bitmapInfo: CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue)
+    }
+
+    /// 沿对角线翻转，把横向拼好的长图转回来
+    public func transposed() -> CGImage? {
+        let space = colorSpace.flatMap { $0.model == .rgb ? $0 : nil } ?? CGColorSpace(name: CGColorSpace.sRGB)!
+        guard let input = Self.bitmap(width, height, space), let source = input.data, let output = Self.bitmap(height, width, space), let dest = output.data else { return nil }
+        input.draw(self, in: CGRect(x: 0, y: 0, width: width, height: height))
+        let pixels = TransposedFrame.transpose(source, stride: input.bytesPerRow, width: width, height: height)
+        pixels.withUnsafeBytes { raw in
+            for row in 0..<width { memcpy(dest + row * output.bytesPerRow, raw.baseAddress! + row * height * 4, height * 4) }
+        }
+        return output.makeImage()
+    }
+
     /// 深拷贝像素，释放对原始整帧缓冲的引用。
     func copyPixels() -> CGImage? {
         let space = colorSpace ?? CGColorSpace(name: CGColorSpace.sRGB)!

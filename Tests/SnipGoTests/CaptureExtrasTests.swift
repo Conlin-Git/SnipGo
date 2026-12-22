@@ -79,7 +79,7 @@ final class CaptureExtrasTests: XCTestCase {
 
     @MainActor
     func testRealWindowShapeHasTransparentCorners() async throws {
-        _ = NSApplication.shared
+        QuietWindows.install()
         let window = NSWindow(contentRect: NSRect(x: 200, y: 200, width: 320, height: 200), styleMask: [.titled, .closable], backing: .buffered, defer: false)
         window.isReleasedWhenClosed = false
         window.orderFrontRegardless()

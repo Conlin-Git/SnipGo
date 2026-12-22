@@ -1,20 +1,24 @@
 import AppKit
 
-/// QuickTime「新建录屏」风格的底部控制条：✕ | 录制整个屏幕 · 录制所选部分 | 选项 ⌄ · 录制
+/// QuickTime「新建录屏」风格的底部控制条：✕ | 录制整个屏幕 · 录制所选部分 · 录制窗口 | 选项 ⌄ · 录制
 final class RecordControlBar: NSVisualEffectView {
     enum Command {
         case close
         case fullScreen
         case region
+        case window
         case record
     }
 
+    enum Mode { case fullScreen, region, window }
+
     var onCommand: ((Command) -> Void)?
-    private(set) var isFullScreen = false
 
     private let stack = NSStackView()
     private var fullButton: NSButton!
     private var regionButton: NSButton!
+    private var windowButton: NSButton!
+    private let meter = MicrophoneMeter(frame: .zero)
     private var optionsButton: NSButton!
 
     init() {
@@ -52,23 +56,39 @@ final class RecordControlBar: NSVisualEffectView {
                                   action: #selector(regionClicked), size: 20)
         stack.addArrangedSubview(fullButton)
         stack.addArrangedSubview(regionButton)
+        windowButton = iconButton(["macwindow.badge.plus", "macwindow"], tip: "录制窗口，被挡住也能录到", action: #selector(windowClicked), size: 20)
+        stack.addArrangedSubview(windowButton)
         stack.addArrangedSubview(separator())
 
         optionsButton = textButton("选项", chevron: true, action: #selector(optionsClicked))
         stack.addArrangedSubview(optionsButton)
+        stack.addArrangedSubview(meter)
+        meter.isHidden = !AppSettings.recordMicrophone
         let record = textButton("录制", chevron: false, action: #selector(recordClicked))
         record.keyEquivalent = "\r"
         stack.addArrangedSubview(record)
 
         setFrameSize(stack.fittingSize)
-        setMode(fullScreen: false)
+        setMode(.region)
+    }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        if window != nil { meter.refresh() }
+    }
+
+    /// 打开或关掉麦克风后，音量条跟着显示并重新居中
+    private func refreshMeter() {
+        meter.refresh()
+        let middle = frame.midX
+        setFrameSize(stack.fittingSize)
+        setFrameOrigin(NSPoint(x: middle - frame.width / 2, y: frame.minY))
     }
 
     required init?(coder: NSCoder) { fatalError() }
 
-    func setMode(fullScreen: Bool) {
-        isFullScreen = fullScreen
-        for (b, on) in [(fullButton!, fullScreen), (regionButton!, !fullScreen)] {
+    func setMode(_ mode: Mode) {
+        for (b, on) in [(fullButton!, mode == .fullScreen), (regionButton!, mode == .region), (windowButton!, mode == .window)] {
             b.layer?.backgroundColor = on ? NSColor(white: 1, alpha: 0.2).cgColor : nil
             b.contentTintColor = on ? .white : NSColor(white: 1, alpha: 0.7)
         }
@@ -124,8 +144,9 @@ final class RecordControlBar: NSVisualEffectView {
     // MARK: - 动作
 
     @objc private func closeClicked() { onCommand?(.close) }
-    @objc private func fullClicked() { setMode(fullScreen: true); onCommand?(.fullScreen) }
-    @objc private func regionClicked() { setMode(fullScreen: false); onCommand?(.region) }
+    @objc private func fullClicked() { setMode(.fullScreen); onCommand?(.fullScreen) }
+    @objc private func regionClicked() { setMode(.region); onCommand?(.region) }
+    @objc private func windowClicked() { setMode(.window); onCommand?(.window) }
     @objc private func recordClicked() { onCommand?(.record) }
 
     @objc private func optionsClicked() {
@@ -150,13 +171,35 @@ final class RecordControlBar: NSVisualEffectView {
             menu.addItem(item)
         }
         menu.addItem(.separator())
+        // GIF 有自己的帧率，视频的帧率只影响 MP4
+        menu.addItem(NSMenuItem.sectionHeader(title: "帧率"))
+        for rate in AppSettings.recordsGIF ? AppSettings.gifRates : AppSettings.recordRates {
+            let item = NSMenuItem(title: "\(rate) 帧", action: #selector(selectRate(_:)), keyEquivalent: "")
+            item.target = self
+            item.tag = rate
+            item.state = (AppSettings.recordsGIF ? AppSettings.gifFPS : AppSettings.recordFPS) == rate ? .on : .off
+            if rate > 60 { item.toolTip = "需要高刷新率屏幕" }
+            menu.addItem(item)
+        }
+        menu.addItem(.separator())
         menu.addItem(NSMenuItem.sectionHeader(title: "声音"))
         toggle("录制麦克风", AppSettings.recordMicrophone, #selector(toggleMic))
+        let source = NSMenuItem(title: "选择麦克风", action: nil, keyEquivalent: "")
+        let sources = NSMenu()
+        for (title, id) in [("系统默认", "")] + Microphone.devices.map({ ($0.localizedName, $0.uniqueID) }) {
+            let item = sources.addItem(withTitle: title, action: #selector(selectMicrophone(_:)), keyEquivalent: "")
+            item.target = self
+            item.representedObject = id
+            item.state = (AppSettings.recordMicrophoneID ?? "") == id ? .on : .off
+        }
+        source.submenu = sources
+        menu.addItem(source)
         toggle("录制系统声音", AppSettings.recordSystemAudio, #selector(toggleAudio))
         menu.addItem(.separator())
         menu.addItem(NSMenuItem.sectionHeader(title: "选项"))
         toggle("显示鼠标指针", AppSettings.recordShowCursor, #selector(toggleCursor))
         toggle("点击时显示描边圆环", AppSettings.recordShowClicks, #selector(toggleClicks))
+        toggle("录完可调整鼠标", AppSettings.recordEditableCursor, #selector(toggleEditableCursor))
         toggle("显示快捷键按键", AppSettings.recordShowKeys, #selector(toggleKeys))
         toggle("显示摄像头画面", AppSettings.recordCamera, #selector(toggleCamera))
         menu.addItem(.separator())
@@ -175,11 +218,32 @@ final class RecordControlBar: NSVisualEffectView {
     @objc private func selectMP4() { AppSettings.recordsGIF = false }
     @objc private func selectGIF() { AppSettings.recordsGIF = true }
     @objc private func toggleCamera() { AppSettings.recordCamera.toggle() }
+    @objc private func toggleEditableCursor() { AppSettings.recordEditableCursor.toggle() }
     @objc private func toggleKeys() {
         AppSettings.recordShowKeys.toggle()
         if AppSettings.recordShowKeys { KeystrokeOverlay.requestAccess() }
     }
-    @objc private func toggleMic() { AppSettings.recordMicrophone.toggle() }
+    @objc private func selectRate(_ item: NSMenuItem) {
+        if AppSettings.recordsGIF { AppSettings.gifFPS = item.tag } else { AppSettings.recordFPS = item.tag }
+    }
+    @objc private func selectMicrophone(_ item: NSMenuItem) {
+        AppSettings.recordMicrophoneID = item.representedObject as? String
+        AppSettings.recordMicrophone = true
+        askForMicrophone()
+    }
+    @objc private func toggleMic() {
+        AppSettings.recordMicrophone.toggle()
+        askForMicrophone()
+    }
+    /// 第一次打开麦克风时先问权限，这样录制前就能看到音量
+    private func askForMicrophone() {
+        refreshMeter()
+        guard AppSettings.recordMicrophone else { return }
+        Task { [weak self] in
+            _ = await Permissions.ensureMicrophone()
+            self?.refreshMeter()
+        }
+    }
     @objc private func toggleAudio() { AppSettings.recordSystemAudio.toggle() }
     @objc private func toggleClicks() { AppSettings.recordShowClicks.toggle() }
     @objc private func toggleCursor() {

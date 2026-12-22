@@ -5,7 +5,8 @@ import CoreImage
 final class RecordingPointer {
     struct State: Equatable { var position: CGPoint? }
     private(set) var state = State()
-    private let region: CGRect
+    /// 录窗口时随窗口移动
+    var region: CGRect
     private let dot: CIImage
 
     init(region: CGRect) {

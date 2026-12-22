@@ -24,11 +24,24 @@ struct PreferencesView: View {
     @AppStorage(SettingsKey.recordFormat) private var recordFormat = "mp4"
     @AppStorage(SettingsKey.recordShowKeys) private var recordShowKeys = false
     @AppStorage(SettingsKey.recordCamera) private var recordCamera = false
+    @AppStorage(SettingsKey.recordEditableCursor) private var recordEditableCursor = false
+    @AppStorage(SettingsKey.allowsAutomation) private var allowsAutomation = false
+    @AppStorage(SettingsKey.recordFPS) private var recordFPS = 60
+    @AppStorage(SettingsKey.gifFPS) private var gifFPS = 15
+    @AppStorage(SettingsKey.recordMicrophoneID) private var microphoneID = ""
     @AppStorage(SettingsKey.recordOpensEditor) private var recordOpensEditor = true
     @AppStorage(SettingsKey.filePrefix) private var filePrefix = "SnipGo_"
     @AppStorage(SettingsKey.saveDirectory) private var saveDirectory = AppSettings.defaultSaveDirectory
     @State private var launchAtLogin = SMAppService.mainApp.status == .enabled
     @State private var launchError: String?
+
+    /// 路径里可能有空格，加上引号
+    private static let tool = "\"\(Bundle.main.executablePath ?? "")\""
+
+    private func copy(_ text: String) {
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(text, forType: .string)
+    }
 
     private var previewName: String {
         let f = DateFormatter()
@@ -84,8 +97,17 @@ struct PreferencesView: View {
                 VStack(alignment: .leading, spacing: 10) {
                     Toggle("录制系统声音", isOn: $recordSystemAudio)
                     Toggle("录制麦克风", isOn: $recordMicrophone)
+                    Picker("麦克风", selection: $microphoneID) {
+                        Text("系统默认").tag("")
+                        ForEach(Microphone.devices, id: \.uniqueID) { Text($0.localizedName).tag($0.uniqueID) }
+                    }
+                    .fixedSize()
+                    .disabled(!recordMicrophone)
                     Toggle("显示鼠标指针", isOn: $recordShowCursor)
                     Toggle("点击时显示描边圆环", isOn: $recordShowClicks)
+                    Toggle("录完可调整鼠标大小、平滑或隐藏", isOn: $recordEditableCursor)
+                        .disabled(!recordShowCursor || !recordOpensEditor || recordFormat == "gif")
+                        .help("录完要多花一点时间把鼠标合成进视频")
                     Toggle("显示快捷键按键（需要辅助功能权限）", isOn: $recordShowKeys)
                         .onChange(of: recordShowKeys) { _, on in if on { KeystrokeOverlay.requestAccess() } }
                     Toggle("显示摄像头画面", isOn: $recordCamera)
@@ -97,6 +119,16 @@ struct PreferencesView: View {
                     }
                     .fixedSize()
                     .help("GIF 没有声音，宽度最多 960 像素")
+                    Picker("帧率", selection: $recordFPS) {
+                        ForEach(AppSettings.recordRates, id: \.self) { Text("\($0) 帧").tag($0) }
+                    }
+                    .fixedSize()
+                    .help("不超过屏幕的刷新率")
+                    Picker("GIF 帧率", selection: $gifFPS) {
+                        ForEach(AppSettings.gifRates, id: \.self) { Text("\($0) 帧").tag($0) }
+                    }
+                    .fixedSize()
+                    .help("帧率越高越流畅，文件也越大")
                     Picker("输出分辨率", selection: $recordResolution) {
                         ForEach(RecordingResolution.allCases, id: \.self) { resolution in
                             Text(resolution.title).tag(resolution)
@@ -121,6 +153,20 @@ struct PreferencesView: View {
                         .font(.callout)
                         .foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+
+            row("命令行和 AI:") {
+                VStack(alignment: .leading, spacing: 6) {
+                    Toggle("允许命令行和 AI 客户端截图", isOn: $allowsAutomation)
+                        .onChange(of: allowsAutomation) { ControlServer.shared.refresh() }
+                    Text("打开后，这台 Mac 上你运行的任何程序都能通过 SnipGo 截图和录屏，不会再逐个询问。\n每次截图都会弹出缩略图，录屏会显示边框和菜单栏计时。")
+                        .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                    HStack(spacing: 10) {
+                        Button("拷贝命令行用法") { copy("\(Self.tool) help") }
+                        Button("拷贝 MCP 配置") { copy("{\n  \"mcpServers\": {\n    \"snipgo\": { \"command\": \"\(Bundle.main.executablePath ?? "")\", \"args\": [\"mcp\"] }\n  }\n}") }
+                    }
+                    .disabled(!allowsAutomation)
                 }
             }
 

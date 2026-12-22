@@ -56,7 +56,8 @@ final class RecordingExportTests: XCTestCase {
 
     /// 2 秒视频：左侧色块每半秒移动一次，其余时间静止，但每 1/30 秒都有一帧
     private func makeVideo(audio: Bool = false) async throws -> URL {
-        let url = folder.appending(path: "source.mp4")
+        let url = folder.appending(path: audio ? "sound.mp4" : "source.mp4")
+        if FileManager.default.fileExists(atPath: url.path) { return url }
         let writer = try AVAssetWriter(outputURL: url, fileType: .mp4)
         let input = AVAssetWriterInput(mediaType: .video, outputSettings: [AVVideoCodecKey: AVVideoCodecType.h264, AVVideoWidthKey: 640, AVVideoHeightKey: 360])
         let adaptor = AVAssetWriterInputPixelBufferAdaptor(assetWriterInput: input, sourcePixelBufferAttributes: [
@@ -93,6 +94,8 @@ final class RecordingExportTests: XCTestCase {
         XCTAssertLessThan(frames.count, 12, "静止画面合并成一帧")
         XCTAssertGreaterThanOrEqual(frames.count, 4)
         XCTAssertEqual(frames.reduce(0) { $0 + $1.delay }, 2, accuracy: 0.05)
+        try await GIFExporter.export(video, to: gif, maxWidth: 320, framesPerSecond: 30)
+        XCTAssertEqual(try decode(gif).reduce(0) { $0 + $1.delay }, 2, accuracy: 0.05, "换帧率不改变时长")
         try await GIFExporter.export(video, to: gif, range: CMTimeRange(start: CMTime(value: 1, timescale: 2), duration: CMTime(value: 1, timescale: 1)))
         XCTAssertEqual(try decode(gif).reduce(0) { $0 + $1.delay }, 1, accuracy: 0.06)
     }
@@ -100,10 +103,11 @@ final class RecordingExportTests: XCTestCase {
     /// 所有窗口都能建起来并关掉；设置了 SNIPGO_SNAPSHOTS 时存一份界面图
     @MainActor
     func testWindowsOpenAndClose() async throws {
-        _ = NSApplication.shared
+        QuietWindows.install()
         let video = try await makeVideo()
         let before = Set(NSApp.windows.map(ObjectIdentifier.init))
-        RecordingEditor.show(video)
+        let package = try await makePackage(RecordingInfo(clicks: [RecordedClick(time: 1, point: CGPoint(x: 0.5, y: 0.5))], density: 1))
+        RecordingEditor.open(package, url: video)
         PreferencesWindowController.shared.show()
         let thumbnail = RecentThumbnailPanel(image: NSImage(size: NSSize(width: 60, height: 40)), screen: try XCTUnwrap(NSScreen.main),
                                              export: { nil }, actions: [:], open: {})
@@ -134,27 +138,57 @@ final class RecordingExportTests: XCTestCase {
         XCTAssertTrue(FileManager.default.fileExists(atPath: video.path), "原视频保留")
     }
 
-    func testTrimKeepsOnlySelectedRange() async throws {
-        let video = try await makeVideo()
-        let range = CMTimeRange(start: CMTime(value: 11, timescale: 10), end: CMTime(value: 17, timescale: 10))
-        let result = try await RecordingTrimmer.export(video, range: range, muted: true)
-        let asset = AVURLAsset(url: result)
-        let seconds = try await asset.load(.duration).seconds
-        XCTAssertEqual(seconds, 0.6, accuracy: 0.05)
-        let generator = AVAssetImageGenerator(asset: asset)
+    /// 把录像放进临时工程目录
+    private func makePackage(_ info: RecordingInfo = RecordingInfo()) async throws -> RecordingPackage {
+        let old = RecordingStore.directory
+        RecordingStore.directory = folder.appending(path: "Projects")
+        addTeardownBlock { RecordingStore.directory = old }
+        return try await RecordingStore.create(from: try await makeVideo(), info: info)
+    }
+
+    private func frame(_ video: URL, at seconds: Double) async throws -> CGImage {
+        let generator = AVAssetImageGenerator(asset: AVURLAsset(url: video))
         generator.requestedTimeToleranceBefore = .zero
         generator.requestedTimeToleranceAfter = .zero
-        let first = try await generator.image(at: .zero).image
-        let row = SmartPixels(first)
+        return try await generator.image(at: CMTime(seconds: seconds, preferredTimescale: 600)).image
+    }
+
+    func testTrimKeepsOnlySelectedRange() async throws {
+        let package = try await makePackage()
+        var project = package.project
+        project.trimClip(project.clips[0].id, start: 1.1, end: 1.7)
+        project.muted = true
+        let result = try await RecordingExporter.export(package, project: project, nextTo: folder.appending(path: "a.mp4"))
+        let seconds = try await AVURLAsset(url: result).load(.duration).seconds
+        XCTAssertEqual(seconds, 0.6, accuracy: 0.05)
+        let row = SmartPixels(try await frame(result, at: 0))
         XCTAssertGreaterThan(row.red(at: 330, 180), 180)   // 1.1 秒时色块在第三个位置
         XCTAssertLessThan(row.green(at: 330, 180), 90)
         XCTAssertGreaterThan(row.green(at: 90, 180), 220, "剪掉的开头画面不应出现")
     }
 
+    func testReorderedClipsPlayInNewOrder() async throws {
+        let package = try await makePackage()
+        var project = package.project
+        XCTAssertTrue(project.split(at: 1))
+        project.moveClip(project.clips[1].id, to: 0)
+        project.clips[0].speed = 2
+        let result = try await RecordingExporter.export(package, project: project, nextTo: folder.appending(path: "a.mp4"))
+        let seconds = try await AVURLAsset(url: result).load(.duration).seconds
+        XCTAssertEqual(seconds, 1.5, accuracy: 0.06, "后半段两倍速，前半段原速")
+        let first = SmartPixels(try await frame(result, at: 0.02)), later = SmartPixels(try await frame(result, at: 0.55))
+        XCTAssertGreaterThan(first.green(at: 90, 180), 220, "开头放的是后半段")
+        XCTAssertGreaterThan(first.red(at: 330, 180), 180)
+        XCTAssertGreaterThan(later.red(at: 90, 180), 180, "然后才是原来的开头")
+        XCTAssertLessThan(later.green(at: 90, 180), 90)
+    }
+
     func testAutoZoomFollowsClicksAndStaysInside() {
-        let zoom = AutoZoom(clicks: [RecordedClick(time: 3, point: CGPoint(x: 0.95, y: 0.05)), RecordedClick(time: 2, point: CGPoint(x: 0.2, y: 0.5)),
-                                     RecordedClick(time: 12, point: CGPoint(x: 0.5, y: 0.5))])
-        XCTAssertEqual(zoom.segments.count, 2, "相邻点击连成一段")
+        let clicks = [RecordedClick(time: 3, point: CGPoint(x: 0.95, y: 0.05)), RecordedClick(time: 2, point: CGPoint(x: 0.2, y: 0.5)),
+                      RecordedClick(time: 12, point: CGPoint(x: 0.5, y: 0.5))]
+        let zooms = AutoZoom.zooms(for: clicks, length: 20)
+        XCTAssertEqual(zooms.count, 2, "相邻点击连成一段")
+        let zoom = ZoomTrack(zooms: zooms, clicks: clicks.sorted { $0.time < $1.time })
         XCTAssertEqual(zoom.state(at: 0).scale, 1)
         XCTAssertEqual(zoom.state(at: 8).scale, 1, "停顿后回到全景")
         XCTAssertEqual(zoom.state(at: 2.1).scale, AutoZoom.scale, accuracy: 0.001)
@@ -169,7 +203,7 @@ final class RecordingExportTests: XCTestCase {
             XCTAssertTrue(now.center.x >= half && now.center.x <= 1 - half && now.center.y >= half && now.center.y <= 1 - half)
             last = now
         }
-        XCTAssertTrue(AutoZoom(clicks: []).segments.isEmpty)
+        XCTAssertTrue(AutoZoom.zooms(for: [], length: 5).isEmpty)
     }
 
     func testOutputSizeSuitsEncoder() {
@@ -186,27 +220,79 @@ final class RecordingExportTests: XCTestCase {
     }
 
     func testEffectsAreBakedIntoExport() async throws {
-        let video = try await makeVideo()
         // 0.8 秒时点在红块中心：第二个位置 x=160...260，y=120...220
-        let info = RecordingInfo(clicks: [RecordedClick(time: 0.8, point: CGPoint(x: 210.0 / 640, y: 190.0 / 360))], density: 1)
-        let effects = RecordingEffects(zooms: true, backdrop: Backdrop(preset: 8, padding: 40, radius: 12, shadow: false), speed: 2)
-        let whole = CMTimeRange(start: .zero, duration: CMTime(value: 2, timescale: 1))
-        let result = try await RecordingTrimmer.export(video, range: whole, muted: true, effects: effects, info: info)
-        let asset = AVURLAsset(url: result)
-        let seconds = try await asset.load(.duration).seconds
+        let package = try await makePackage(RecordingInfo(clicks: [RecordedClick(time: 0.8, point: CGPoint(x: 210.0 / 640, y: 190.0 / 360))], density: 1))
+        var project = package.project
+        project.muted = true
+        project.zooms = AutoZoom.zooms(for: package.info.clicks, length: project.length)
+        project.backdrop = Backdrop(preset: 8, padding: 40, radius: 12, shadow: false)
+        project.clips[0].speed = 2
+        project.captions = [.init(start: 1.2, end: 1.8, text: "这里是字幕")]
+        let result = try await RecordingExporter.export(package, project: project, nextTo: folder.appending(path: "a.mp4"))
+        let seconds = try await AVURLAsset(url: result).load(.duration).seconds
         XCTAssertEqual(seconds, 1, accuracy: 0.06, "两倍速")
-        let generator = AVAssetImageGenerator(asset: asset)
-        generator.requestedTimeToleranceBefore = .zero
-        generator.requestedTimeToleranceAfter = .zero
-        let image = try await generator.image(at: CMTime(value: 45, timescale: 100)).image   // 原录像 0.9 秒，已推近
+        let image = try await frame(result, at: 0.45)   // 原录像 0.9 秒，已推近
         XCTAssertEqual([image.width, image.height], [720, 440])
         let pixels = SmartPixels(image)
         func redWidth(_ y: Int) -> Int { (0..<image.width).filter { pixels.red(at: $0, y) > 180 && pixels.green(at: $0, y) < 110 }.count }
         XCTAssertGreaterThan(pixels.green(at: 5, 5), 240, "背景露在四周")
         XCTAssertEqual(Double(redWidth(220)), 180, accuracy: 14, "100 像素的红块放大 1.8 倍")
-        let plain = try await RecordingTrimmer.export(video, range: whole, muted: true, effects: RecordingEffects(speed: 0.5))
-        let slow = try await AVURLAsset(url: plain).load(.duration).seconds
-        XCTAssertEqual(slow, 4, accuracy: 0.1)
+        func dark(_ p: SmartPixels) -> Int { (0..<720).filter { x in p.red(at: x, 406) < 130 && p.green(at: x, 406) < 130 }.count }
+        XCTAssertEqual(dark(pixels), 0, "还没到字幕的时间")
+        let titled = SmartPixels(try await frame(result, at: 0.75))
+        XCTAssertGreaterThan(dark(titled), 40, "底部有字幕底框")
+    }
+
+    /// 录像里没有指针，合成时按大小画在正确位置，也可以完全隐藏
+    func testCursorIsDrawnAfterRecording() async throws {
+        let png = try XCTUnwrap(NSBitmapImageRep(cgImage: solid(.init(red: 0, green: 0, blue: 1, alpha: 1), 40)).representation(using: .png, properties: [:]))
+        let track = CursorTrack(samples: [.init(time: 0, x: 0.75, y: 0.25, image: 0), .init(time: 2, x: 0.75, y: 0.25, image: 0)],
+                                images: [.init(png: png, width: 10, height: 10, hotX: 0, hotY: 0)])
+        let package = try await makePackage(RecordingInfo(density: 1, cursor: track))
+        XCTAssertNil(package.rendered, "还没合成过鼠标")
+        func blueWidth(_ project: RecordingProject) async throws -> Int {
+            let image = try await frame(try await RecordingExporter.export(package, project: project, nextTo: folder.appending(path: "a.mp4")), at: 1)
+            let pixels = SmartPixels(image)
+            // 热点在左上角：指针从 (480, 270) 向右下展开
+            return (0..<640).filter { pixels.blue(at: $0, 273) > 180 && pixels.red(at: $0, 273) < 90 }.count
+        }
+        var project = package.project
+        let normal = try await blueWidth(project)
+        XCTAssertEqual(Double(normal), 10, accuracy: 3)
+        project.cursor.size = 3
+        let big = try await blueWidth(project)
+        XCTAssertEqual(Double(big), 30, accuracy: 4)
+        project.cursor.hidden = true
+        let none = try await blueWidth(project)
+        XCTAssertEqual(none, 0)
+    }
+
+    private func solid(_ color: CGColor, _ side: Int) -> CGImage {
+        let ctx = CGContext(data: nil, width: side, height: side, bitsPerComponent: 8, bytesPerRow: 0, space: CGColorSpace(name: CGColorSpace.sRGB)!,
+                            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
+        ctx.setFillColor(color)
+        ctx.fill(CGRect(x: 0, y: 0, width: side, height: side))
+        return ctx.makeImage()!
+    }
+
+    func testProjectSurvivesSavingAndRenaming() async throws {
+        var package = try await makePackage(RecordingInfo(clicks: [RecordedClick(time: 1, point: .zero)], density: 2))
+        let video = folder.appending(path: "成片.mp4")
+        try FileManager.default.copyItem(at: package.source, to: video)
+        RecordingStore.link(video, to: package.id)
+        package.project.split(at: 0.5)
+        try RecordingStore.save(package)
+        let renamed = folder.appending(path: "改了名.mp4")
+        try FileManager.default.moveItem(at: video, to: renamed)
+        let loaded = try XCTUnwrap(RecordingStore.package(for: renamed))
+        XCTAssertEqual(loaded.project, package.project)
+        XCTAssertEqual(loaded.info, package.info)
+        XCTAssertNotEqual(loaded.rendered, loaded.project, "方案改过但还没存进视频，重新打开后仍能存储")
+        // 清理只留最近的，正在编辑的不动
+        let other = try await RecordingStore.create(from: renamed, info: RecordingInfo())
+        RecordingStore.cleanUp(keeping: 0, except: [package.id])
+        XCTAssertNotNil(RecordingStore.load(package.id))
+        XCTAssertNil(RecordingStore.load(other.id))
     }
 
     private struct SmartPixels {
@@ -221,6 +307,7 @@ final class RecordingExportTests: XCTestCase {
         }
         func red(at x: Int, _ y: Int) -> UInt8 { data[(y * width + x) * 4] }
         func green(at x: Int, _ y: Int) -> UInt8 { data[(y * width + x) * 4 + 1] }
+        func blue(at x: Int, _ y: Int) -> UInt8 { data[(y * width + x) * 4 + 2] }
     }
 
     @MainActor

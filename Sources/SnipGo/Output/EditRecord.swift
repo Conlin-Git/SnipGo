@@ -12,6 +12,9 @@ struct EditRecord: Codable {
         var fontSize: CGFloat
         var number: Int
         var variant: Int
+        // 1.6 新增；旧记录里没有
+        var rotation: CGFloat?
+        var picture: Data?
     }
 
     var size: CGSize
@@ -23,19 +26,23 @@ struct EditRecord: Codable {
         self.backdrop = backdrop
         items = annotations.map {
             Item(tool: $0.tool, color: AnnotationPalette.hex($0.color), width: $0.width, points: $0.points, text: $0.text,
-                 fontSize: $0.fontSize, number: $0.number, variant: $0.variant)
+                 fontSize: $0.fontSize, number: $0.number, variant: $0.variant, rotation: $0.rotation == 0 ? nil : $0.rotation, picture: $0.picture?.png)
         }
     }
 
     var annotations: [Annotation] {
         items.map {
             Annotation(tool: $0.tool, color: AnnotationPalette.color(hex: $0.color) ?? .red, width: $0.width, points: $0.points, text: $0.text,
-                       fontSize: $0.fontSize, number: $0.number, variant: $0.variant)
+                       fontSize: $0.fontSize, number: $0.number, variant: $0.variant, rotation: $0.rotation ?? 0,
+                       picture: $0.picture.flatMap { StickerImage(png: $0) })
         }.filter { !$0.points.isEmpty }
     }
 }
 
 extension Annotation {
+    /// 位置、大小和角度都没变
+    func sameShape(as other: Annotation) -> Bool { points == other.points && size == other.size && rotation == other.rotation }
+
     /// 先平移再缩放；放大倍数和步骤编号不随尺寸变化
     func mapped(offset: CGPoint, scale: CGFloat) -> Annotation {
         var result = self
