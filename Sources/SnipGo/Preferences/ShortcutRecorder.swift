@@ -106,10 +106,8 @@ final class ShortcutRecorderControl: NSView {
         default:
             break
         }
-        // 至少需要 ⌘ / ⌃ / ⌥ 之一；F1–F12（Mac 键盘上即 fn+F1…F12）可单独使用
-        guard !mods.intersection([.command, .control, .option]).isEmpty || Shortcut.isFunctionKey(event.keyCode)
-        else { NSSound.beep(); return }
-        action.shortcut = Shortcut(keyCode: UInt32(event.keyCode), modifiers: mods, key: Shortcut.keyName(for: event))
+        guard let shortcut = Shortcut(recorded: event) else { NSSound.beep(); return }
+        action.shortcut = shortcut
         endRecording(changed: true)
     }
 

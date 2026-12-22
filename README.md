@@ -348,4 +348,6 @@ swift test           # 运行单元测试（长图拼接、OCR 排版、取色�
 
 钉图支持 ⌘ 滚轮调整透明度，右键可识别文字、翻译或开启鼠标穿透。从 SnipGo 菜单选择「恢复钉图鼠标操作」可取消穿透。最近截图右键可另存为、钉图或识别文字。
 
-音羽 2.1.0 起由宿主统一更新私有副本。发布时需在同级目录准备 Misaka 仓库及匹配的适配补丁，或用 OTOHA_PROJECT 指定仓库路径。Otoha- 开头的签名附件仅供音羽使用。
+音羽 2.1.0 起由宿主统一更新私有副本。托管版与独立版使用同一份程序，由 `scripts/hosted.sh` 加上音羽标记和设置清单后重新签名，打包时不需要音羽仓库。Otoha- 开头的签名附件仅供音羽使用。
+
+音羽按 [OtohaSettings.json](Resources/OtohaSettings.json) 在自己的窗口里显示设置，托管时的行为见 [SnipGo/HostedMode.swift](Sources/SnipGo/HostedMode.swift)。新增或修改偏好设置时同步改清单，测试会核对键、选项和默认值。字段说明见 MacRelease 的 README。

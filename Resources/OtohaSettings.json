@@ -1,0 +1,177 @@
+{
+  "schema": 1,
+  "pages": [
+    {
+      "title": "截图",
+      "sections": [
+        {
+          "title": "完成后",
+          "rows": [
+            {"type": "toggle", "key": "playSound", "label": "播放提示音", "default": true},
+            {"type": "toggle", "key": "saveOnCopy", "label": "复制的同时保存到文件", "default": false},
+            {"type": "choice", "key": "savedCopy", "label": "保存截图后复制", "default": "none", "options": [{"value": "none", "title": "不复制"}, {"value": "path", "title": "文件路径"}, {"value": "markdown", "title": "Markdown 图片"}]},
+            {"type": "toggle", "key": "recognizeCopies", "label": "截图识字后直接复制", "note": "不打开结果卡片", "default": false}
+          ]
+        },
+        {
+          "title": "保存",
+          "rows": [
+            {"type": "folder", "key": "saveDirectory", "label": "保存位置", "default": "~/Desktop"},
+            {"type": "segment", "key": "dateFolders", "label": "按日期建子文件夹", "default": "none", "options": [{"value": "none", "title": "不分"}, {"value": "month", "title": "按月"}, {"value": "day", "title": "按天"}]},
+            {"type": "text", "key": "filePrefix", "label": "文件名前缀", "note": "{app} 会换成截图时最前面的应用名", "default": "SnipGo_"}
+          ]
+        },
+        {
+          "title": "图片",
+          "rows": [
+            {"type": "segment", "key": "imageFormat", "label": "格式", "default": "png", "options": [{"value": "jpg", "title": "jpg"}, {"value": "png", "title": "png"}, {"value": "heic", "title": "heic"}, {"value": "avif", "title": "avif"}]},
+            {"type": "slider", "key": "imageQuality", "label": "画质", "note": "png 始终无损", "default": 0.92, "min": 0.3, "max": 1, "step": 0.01, "scale": 100, "unit": "%", "enabledWhen": [{"key": "imageFormat", "not": "png"}]},
+            {"type": "toggle", "key": "saveAt1x", "label": "复制和保存时缩小到 1 倍", "note": "文件更小，Retina 屏上略模糊", "default": false},
+            {"type": "choice", "key": "windowStyle", "label": "单击窗口截图", "default": "shadow", "options": [{"value": "shadow", "title": "圆角和阴影"}, {"value": "rounded", "title": "只保留圆角"}, {"value": "plain", "title": "矩形原样"}]}
+          ]
+        },
+        {
+          "title": "选区和钉图",
+          "rows": [
+            {"type": "toggle", "key": "snapsSelection", "label": "拖选区时贴合界面边缘", "note": "按住 ⌘ 临时关闭", "default": true},
+            {"type": "toggle", "key": "pixelLabels", "label": "选区尺寸显示物理像素", "default": false},
+            {"type": "toggle", "key": "preventDoubleClose", "label": "禁用双击关闭钉图", "default": false}
+          ]
+        },
+        {
+          "title": "最近截图",
+          "rows": [
+            {"type": "stepper", "key": "recentLimit", "label": "最多保留", "default": 5, "min": 1, "max": 100, "step": 1, "unit": "张"},
+            {"type": "toggle", "key": "keepRecent", "label": "退出后保留最近截图", "default": true}
+          ]
+        }
+      ]
+    },
+    {
+      "title": "录屏",
+      "sections": [
+        {
+          "title": "声音",
+          "rows": [
+            {"type": "toggle", "key": "recordSystemAudio", "label": "录制系统声音", "default": false},
+            {"type": "toggle", "key": "recordMicrophone", "label": "录制麦克风", "default": false},
+            {"type": "choice", "key": "recordMicrophoneID", "label": "麦克风", "default": "", "options": [{"value": "", "title": "系统默认"}], "enabledWhen": [{"key": "recordMicrophone"}]}
+          ]
+        },
+        {
+          "title": "画面",
+          "rows": [
+            {"type": "toggle", "key": "recordShowCursor", "label": "显示鼠标指针", "default": true},
+            {"type": "toggle", "key": "recordShowClicks", "label": "点击时显示描边圆环", "default": true},
+            {"type": "toggle", "key": "recordShowKeys", "label": "显示快捷键按键", "note": "需要辅助功能权限", "default": false},
+            {"type": "toggle", "key": "recordCamera", "label": "显示摄像头画面", "default": false},
+            {"type": "choice", "key": "recordCameraID", "label": "摄像头", "default": "", "options": [{"value": "", "title": "系统默认"}], "enabledWhen": [{"key": "recordCamera"}]}
+          ]
+        },
+        {
+          "title": "录制",
+          "rows": [
+            {"type": "toggle", "key": "recordCountdown", "label": "录制前倒计时 3 秒", "default": false},
+            {"type": "toggle", "key": "recordOpensEditor", "label": "录完打开剪辑窗口", "default": true},
+            {"type": "toggle", "key": "recordEditableCursor", "label": "录完可调整鼠标和摄像头", "note": "单独录制鼠标和摄像头，录完要多花一点时间合成", "default": false, "enabledWhen": [{"any": [{"key": "recordShowCursor"}, {"key": "recordCamera"}]}, {"key": "recordOpensEditor"}, {"key": "recordFormat", "not": "gif"}]}
+          ]
+        },
+        {
+          "title": "输出",
+          "rows": [
+            {"type": "segment", "key": "recordFormat", "label": "录制格式", "default": "mp4", "options": [{"value": "mp4", "title": "MP4 视频"}, {"value": "gif", "title": "GIF 动图"}], "note": "GIF 没有声音，宽度最多 960 像素"},
+            {"type": "choice", "key": "recordFPS", "label": "帧率", "default": 60, "options": [{"value": 24, "title": "24 帧"}, {"value": 30, "title": "30 帧"}, {"value": 60, "title": "60 帧"}, {"value": 120, "title": "120 帧"}], "note": "不超过屏幕的刷新率"},
+            {"type": "choice", "key": "gifFPS", "label": "GIF 帧率", "default": 15, "options": [{"value": 10, "title": "10 帧"}, {"value": 15, "title": "15 帧"}, {"value": 20, "title": "20 帧"}, {"value": 30, "title": "30 帧"}]},
+            {"type": "choice", "key": "recordResolution", "label": "输出分辨率", "default": "original", "options": [{"value": "original", "title": "原始分辨率"}, {"value": "p2160", "title": "4K（2160p）"}, {"value": "p1440", "title": "1440p"}, {"value": "p1080", "title": "1080p"}, {"value": "p720", "title": "720p"}], "note": "按选区比例缩小，小选区保留原始尺寸"}
+          ]
+        }
+      ]
+    },
+    {
+      "title": "快捷键",
+      "sections": [
+        {
+          "title": "截图",
+          "rows": [
+            {"type": "shortcut", "id": "capture", "label": "截图"},
+            {"type": "shortcut", "id": "fullScreen", "label": "全屏截图"},
+            {"type": "shortcut", "id": "currentWindow", "label": "截取当前窗口"},
+            {"type": "shortcut", "id": "delayed", "label": "延时截图"},
+            {"type": "shortcut", "id": "repeatLast", "label": "重复上次区域"},
+            {"type": "shortcut", "id": "scroll", "label": "长截图"},
+            {"type": "shortcut", "id": "recognize", "label": "截图识字"},
+            {"type": "status", "id": "shortcuts", "label": "点按右侧按钮后按下新的组合键，需包含 ⌘、⌃ 或 ⌥，F1–F12 可单独使用。按 Esc 取消，按 Delete 清除。"}
+          ]
+        },
+        {
+          "title": "屏幕工具",
+          "rows": [
+            {"type": "shortcut", "id": "pinClipboard", "label": "钉住剪贴板内容"},
+            {"type": "shortcut", "id": "livePin", "label": "实时贴窗"},
+            {"type": "shortcut", "id": "liveTranslate", "label": "屏幕翻译"},
+            {"type": "shortcut", "id": "ruler", "label": "屏幕标尺"}
+          ]
+        },
+        {
+          "title": "最近和打开",
+          "rows": [
+            {"type": "shortcut", "id": "recent", "label": "最近截图"},
+            {"type": "shortcut", "id": "editLast", "label": "编辑最近一张"},
+            {"type": "shortcut", "id": "openFile", "label": "打开图片或录屏"}
+          ]
+        },
+        {
+          "title": "录屏",
+          "note": "录屏快捷键在录制中再按一次即停止。和其他应用的快捷键冲突时检测不到，按了没有反应就换一组。",
+          "rows": [
+            {"type": "shortcut", "id": "record", "label": "录屏"},
+            {"type": "shortcut", "id": "pauseRecord", "label": "暂停或继续录屏"},
+            {"type": "shortcut", "id": "drawOnRecording", "label": "录屏时画标注"}
+          ]
+        }
+      ]
+    },
+    {
+      "title": "权限",
+      "sections": [
+        {
+          "title": "必需",
+          "rows": [
+            {"type": "permission", "id": "screen", "label": "屏幕与系统音频录制", "note": "截图和录屏都需要"}
+          ]
+        },
+        {
+          "title": "按需",
+          "note": "授权后如系统提示重新打开，请退出 SnipGo 再从音羽打开。",
+          "rows": [
+            {"type": "permission", "id": "microphone", "label": "麦克风", "note": "录制麦克风时需要"},
+            {"type": "permission", "id": "camera", "label": "摄像头", "note": "录屏叠加摄像头画面时需要"},
+            {"type": "permission", "id": "accessibility", "label": "辅助功能", "note": "显示按键和长截图自动滚动时需要"}
+          ]
+        }
+      ]
+    },
+    {
+      "title": "更多",
+      "sections": [
+        {
+          "title": "备份设置",
+          "rows": [
+            {"type": "action", "id": "exportSettings", "label": "导出设置", "note": "包含快捷键、截图和录屏选项", "button": "导出…"},
+            {"type": "action", "id": "importSettings", "label": "导入设置", "note": "同名的设置会被覆盖", "button": "导入…"},
+            {"type": "status", "id": "transfer", "label": "不含保存位置、设备选择、贴纸和背景图片，也不含「允许命令行和 AI 客户端截图」。"}
+          ]
+        },
+        {
+          "title": "命令行和 AI",
+          "note": "打开后，这台 Mac 上你运行的任何程序都能通过 SnipGo 截图和录屏，不会再逐个询问。每次截图都会弹出缩略图，录屏会显示边框和菜单栏计时。",
+          "rows": [
+            {"type": "toggle", "key": "allowsAutomation", "label": "允许命令行和 AI 客户端截图", "default": false},
+            {"type": "action", "id": "copyCLI", "label": "命令行用法", "button": "拷贝", "enabledWhen": [{"key": "allowsAutomation"}]},
+            {"type": "action", "id": "copyMCP", "label": "MCP 配置", "button": "拷贝", "enabledWhen": [{"key": "allowsAutomation"}]}
+          ]
+        }
+      ]
+    }
+  ]
+}

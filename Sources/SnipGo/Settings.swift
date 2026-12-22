@@ -411,6 +411,12 @@ struct Shortcut: Equatable {
         self.init(keyCode: code, modifiers: NSEvent.ModifierFlags(rawValue: mods), key: key)
     }
 
+    /// 刚按下的组合键。至少需要 ⌘ / ⌃ / ⌥ 之一；F1–F12（Mac 键盘上即 fn+F1…F12）可单独使用
+    init?(recorded event: NSEvent) {
+        guard !event.modifierFlags.intersection([.command, .control, .option]).isEmpty || Self.isFunctionKey(event.keyCode) else { return nil }
+        self.init(keyCode: UInt32(event.keyCode), modifiers: event.modifierFlags, key: Self.keyName(for: event))
+    }
+
     var carbonModifiers: UInt32 {
         var m: UInt32 = 0
         if modifiers.contains(.command) { m |= UInt32(cmdKey) }

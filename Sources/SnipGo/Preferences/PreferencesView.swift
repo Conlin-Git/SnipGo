@@ -40,37 +40,8 @@ struct PreferencesView: View {
     @State private var launchAtLogin = SMAppService.mainApp.status == .enabled
     @State private var launchError: String?
 
-    /// 路径里可能有空格，加上引号
-    private static let tool = "\"\(Bundle.main.executablePath ?? "")\""
-
-    private func copy(_ text: String) {
-        NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(text, forType: .string)
-    }
-
     /// 系统只在 SnipGo 自己重复设置时报告失败，和其他应用冲突时照样返回成功
     static func conflictNote(_ list: String) -> String { "快捷键重复，没有生效：" + list }
-
-    private func exportSettings() {
-        let panel = NSSavePanel()
-        panel.nameFieldStringValue = "SnipGo 设置.\(SettingsTransfer.fileExtension)"
-        guard panel.runModal() == .OK, let url = panel.url else { return }
-        do {
-            try SettingsTransfer.export().write(to: url, options: .atomic)
-            transferMessage = "已导出到 \(url.lastPathComponent)"
-        } catch { transferMessage = "导出失败：\(error.localizedDescription)" }
-    }
-
-    private func importSettings() {
-        let panel = NSOpenPanel()
-        panel.message = "选择 SnipGo 导出的设置文件，同名的设置会被覆盖"
-        guard panel.runModal() == .OK, let url = panel.url else { return }
-        do {
-            let count = try SettingsTransfer.import(Data(contentsOf: url))
-            NotificationCenter.default.post(name: .shortcutsChanged, object: nil)
-            transferMessage = "已导入 \(count) 项设置"
-        } catch { transferMessage = "导入失败：\(error.localizedDescription)" }
-    }
 
     private var previewName: String {
         let f = DateFormatter()
@@ -83,12 +54,14 @@ struct PreferencesView: View {
         // 参考样式：右对齐的标签列 + 左对齐的内容列，分组之间留出较大间距
         ScrollView {
         Grid(alignment: .topLeading, horizontalSpacing: 12, verticalSpacing: 18) {
-            row("启动:") {
-                VStack(alignment: .leading, spacing: 4) {
-                    Toggle("开机自动运行 SnipGo", isOn: $launchAtLogin)
-                        .onChange(of: launchAtLogin) { _, on in setLaunchAtLogin(on) }
-                    if let launchError {
-                        Text(launchError).font(.caption).foregroundStyle(.red)
+            if !OtohaBridge.hosted {
+                row("启动:") {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Toggle("开机自动运行 SnipGo", isOn: $launchAtLogin)
+                            .onChange(of: launchAtLogin) { _, on in setLaunchAtLogin(on) }
+                        if let launchError {
+                            Text(launchError).font(.caption).foregroundStyle(.red)
+                        }
                     }
                 }
             }
@@ -202,8 +175,8 @@ struct PreferencesView: View {
             row("备份设置:") {
                 VStack(alignment: .leading, spacing: 6) {
                     HStack(spacing: 10) {
-                        Button("导出设置…") { exportSettings() }
-                        Button("导入设置…") { importSettings() }
+                        Button("导出设置…") { transferMessage = SettingsTransfer.exportWithPanel() ?? transferMessage }
+                        Button("导入设置…") { transferMessage = SettingsTransfer.importWithPanel() ?? transferMessage }
                     }
                     Text(transferMessage ?? "包含快捷键、截图和录屏选项。不含保存位置、设备选择、贴纸和背景图片，也不含「允许命令行和 AI 客户端截图」。")
                         .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
@@ -217,8 +190,8 @@ struct PreferencesView: View {
                     Text("打开后，这台 Mac 上你运行的任何程序都能通过 SnipGo 截图和录屏，不会再逐个询问。\n每次截图都会弹出缩略图，录屏会显示边框和菜单栏计时。")
                         .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                     HStack(spacing: 10) {
-                        Button("拷贝命令行用法") { copy("\(Self.tool) help") }
-                        Button("拷贝 MCP 配置") { copy("{\n  \"mcpServers\": {\n    \"snipgo\": { \"command\": \"\(Bundle.main.executablePath ?? "")\", \"args\": [\"mcp\"] }\n  }\n}") }
+                        Button("拷贝命令行用法") { CommandLineHelp.copyUsage() }
+                        Button("拷贝 MCP 配置") { CommandLineHelp.copyMCP() }
                     }
                     .disabled(!allowsAutomation)
                 }
@@ -315,6 +288,7 @@ final class PreferencesWindowController: NSWindowController {
         tabs.transitionOptions = [.allowUserInteraction]
         tabs.addTabViewItem(Self.tab(PreferencesView(), label: "通用", symbol: "gearshape"))
         tabs.addTabViewItem(Self.tab(AboutView(), label: "关于", symbol: "info.circle"))
+        if OtohaBridge.hosted { tabs.addTabViewItem(Self.tab(CaptureAccessView(), label: "权限", symbol: "hand.raised")) }
 
         let window = NSWindow(contentViewController: tabs)
         window.title = "偏好设置"
@@ -342,10 +316,59 @@ final class PreferencesWindowController: NSWindowController {
         show()
     }
 
+    /// 音羽托管版缺少屏幕录制权限时先打开「权限」页
+    func showPreferences() {
+        if OtohaBridge.hosted {
+            (contentViewController as? NSTabViewController)?.selectedTabViewItemIndex = CGPreflightScreenCaptureAccess() ? 0 : 2
+        }
+        show()
+    }
+
     func show() {
         NSApp.activate(ignoringOtherApps: true)
-        window?.center()
+        if !OtohaBridge.hosted || window?.isVisible != true { window?.center() }
         showWindow(nil)
         window?.makeKeyAndOrderFront(nil)
+    }
+}
+
+/// 「命令行和 AI」两个拷贝按钮的内容
+@MainActor
+enum CommandLineHelp {
+    private static let path = Bundle.main.executablePath ?? ""
+
+    /// 路径里可能有空格，加上引号
+    static func copyUsage() { copy("\"\(path)\" help") }
+    static func copyMCP() { copy("{\n  \"mcpServers\": {\n    \"snipgo\": { \"command\": \"\(path)\", \"args\": [\"mcp\"] }\n  }\n}") }
+
+    private static func copy(_ text: String) {
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(text, forType: .string)
+    }
+}
+
+extension SettingsTransfer {
+    /// 选好位置并导出，返回要显示的结果；取消时返回 nil
+    @MainActor
+    static func exportWithPanel() -> String? {
+        let panel = NSSavePanel()
+        panel.nameFieldStringValue = "SnipGo 设置.\(fileExtension)"
+        guard panel.runModal() == .OK, let url = panel.url else { return nil }
+        do {
+            try export().write(to: url, options: .atomic)
+            return "已导出到 \(url.lastPathComponent)"
+        } catch { return "导出失败：\(error.localizedDescription)" }
+    }
+
+    @MainActor
+    static func importWithPanel() -> String? {
+        let panel = NSOpenPanel()
+        panel.message = "选择 SnipGo 导出的设置文件，同名的设置会被覆盖"
+        guard panel.runModal() == .OK, let url = panel.url else { return nil }
+        do {
+            let count = try `import`(Data(contentsOf: url))
+            NotificationCenter.default.post(name: .shortcutsChanged, object: nil)
+            return "已导入 \(count) 项设置"
+        } catch { return "导入失败：\(error.localizedDescription)" }
     }
 }

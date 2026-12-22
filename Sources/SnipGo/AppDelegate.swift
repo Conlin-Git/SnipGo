@@ -14,7 +14,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         AppSettings.registerDefaults()
         setupMainMenu()
         Updater.shared.start()
-        setupStatusItem()
+        if !OtohaBridge.hosted { setupStatusItem() }
         registerHotKeys()
         installKeyMonitor()
 
@@ -46,6 +46,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         nc.addObserver(forName: .recordingStateChanged, object: nil, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated {
                 self?.updateGlobalEscape()
+                if OtohaBridge.hosted { self?.updateHostedStatusItem() }
                 self?.updateStatusButton()
             }
         }
@@ -54,11 +55,33 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             MainActor.assumeIsolated { self?.updateGlobalEscape() }
         }
 
-        // 检查屏幕录制权限（未授权时系统会弹出授权；更新后旧授权失效时先清除再申请）
-        Permissions.checkScreenCaptureOnLaunch()
+        guard OtohaBridge.hosted else {
+            // 检查屏幕录制权限（未授权时系统会弹出授权；更新后旧授权失效时先清除再申请）
+            Permissions.checkScreenCaptureOnLaunch()
+            return
+        }
+        HostedMode.start()
+        DispatchQueue.main.async {
+            switch OtohaBridge.launch() {
+            case .settings: PreferencesWindowController.shared.showPreferences()
+            case .action(let id): HostedMode.perform(id)
+            case .menu: self.presentHostedMenu()
+            case .background: break
+            }
+        }
+    }
+
+    /// 音羽托管时没有菜单栏图标，菜单在鼠标处弹出
+    private func presentHostedMenu() {
+        rebuildMenu()
+        menu.popUp(positioning: nil, at: NSEvent.mouseLocation, in: nil)
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        if OtohaBridge.hosted {
+            presentHostedMenu()
+            return false
+        }
         PreferencesWindowController.shared.show()
         return true
     }
@@ -222,7 +245,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     @objc func openPreferences() {
-        PreferencesWindowController.shared.show()
+        PreferencesWindowController.shared.showPreferences()
     }
 
     @objc func checkForUpdates() {
@@ -238,6 +261,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         statusItem.menu = menu
         updateStatusButton()
         rebuildMenu()
+    }
+
+    private static let hostedItemName = "SnipGoRecording"
+    private static let hostedItemPosition = "NSStatusItem Preferred Position " + hostedItemName
+
+    /// 音羽托管时只在录屏期间占用菜单栏，显示计时和停止按钮
+    private func updateHostedStatusItem() {
+        let defaults = AppSettings.defaults
+        if RecordingSession.current != nil, statusItem == nil {
+            // 新图标默认排在最左边，会被 BarFold 一类的工具收起来；首次放在最右侧，之后沿用用户拖动的位置
+            if defaults.object(forKey: Self.hostedItemPosition) == nil { defaults.set(0, forKey: Self.hostedItemPosition) }
+            setupStatusItem()
+            statusItem.autosaveName = Self.hostedItemName
+        } else if RecordingSession.current == nil, let item = statusItem {
+            // 移除图标时系统会一并删掉记住的位置
+            let position = defaults.object(forKey: Self.hostedItemPosition)
+            NSStatusBar.system.removeStatusItem(item)
+            statusItem = nil
+            defaults.set(position, forKey: Self.hostedItemPosition)
+        }
     }
 
     private func updateStatusButton() {
@@ -344,7 +387,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.addItem(prefs)
         let update = NSMenuItem(title: "检查更新…", action: #selector(checkForUpdates), keyEquivalent: "")
         update.target = self
-        menu.addItem(update)
+        if !OtohaBridge.hosted { menu.addItem(update) }
         menu.addItem(.separator())
         menu.addItem(NSMenuItem(title: "退出 SnipGo", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q"))
     }
