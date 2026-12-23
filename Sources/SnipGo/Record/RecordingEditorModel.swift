@@ -29,7 +29,12 @@ final class RecordingEditorModel: ObservableObject {
     private let camera: (asset: AVAsset, offset: Double)?
     private var observer: Any?
     private var refresh: Task<Void, Never>?
-    private var needsTimeline = true
+    private var needsRefresh = false, needsTimeline = true, needsEffects = true
+    private var previewFailed = false
+    private let cache = RenderingCache()
+    private var media: Task<Void, Never>?
+    private var saving: Task<Void, Never>?
+    private var quitting: Any?
     private var job: Task<Void, Never>?
     private var continuous: (key: String, time: Date)?
 
@@ -47,11 +52,18 @@ final class RecordingEditorModel: ObservableObject {
                 self.isPlaying = self.player.rate != 0
             }
         }
+        quitting = NotificationCenter.default.addObserver(forName: NSApplication.willTerminateNotification, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated { self?.writeNow() }
+        }
         rebuild(timeline: true)
-        Task { await loadMedia() }
+        media = Task { await loadMedia() }
     }
 
     func close() {
+        writeNow()
+        if let quitting { NotificationCenter.default.removeObserver(quitting) }
+        quitting = nil
+        media?.cancel()
         refresh?.cancel()
         job?.cancel()
         player.pause()
@@ -70,8 +82,9 @@ final class RecordingEditorModel: ObservableObject {
         var images: [CGImage] = []
         for i in 0..<count {
             let time = CMTime(seconds: package.project.length * (Double(i) + 0.5) / Double(count), preferredTimescale: 600)
-            guard let image = try? await generator.image(at: time).image else { continue }
-            images.append(image)
+            let image = try? await generator.image(at: time).image
+            guard !Task.isCancelled else { return }   // 窗口已经关了
+            if let image { images.append(image) }
         }
         thumbnails = images
     }
@@ -155,8 +168,26 @@ final class RecordingEditorModel: ObservableObject {
         playhead = min(playhead, next.duration)
         notice = nil
         package.project = next
-        try? RecordingStore.save(package)   // 随改随存，直接关窗口也不丢
-        rebuild(timeline: old.clips != next.clips || old.muted != next.muted)
+        writeSoon()   // 随改随存，直接关窗口也不丢
+        var quieter = old
+        quieter.volumes = next.volumes
+        rebuild(timeline: old.clips != next.clips || old.muted != next.muted, effects: quieter != next)
+    }
+
+    /// 拖滑杆时每秒改动上百次，隔一会儿写一次就够；关窗口、退出应用、开始导出前会立刻写完
+    private func writeSoon() {
+        guard saving == nil else { return }
+        saving = Task {
+            try? await Task.sleep(for: .milliseconds(300))
+            if !Task.isCancelled { writeNow() }
+        }
+    }
+
+    private func writeNow() {
+        guard let saving else { return }
+        saving.cancel()
+        self.saving = nil
+        try? RecordingStore.save(package)
     }
 
     func split() { edit { $0.split(at: playhead) } }
@@ -205,7 +236,8 @@ final class RecordingEditorModel: ObservableObject {
 
     // MARK: 播放
 
-    private var isSeeking = false
+    private(set) var isSeeking = false
+    private var seeks = 0
 
     func togglePlay() {
         if player.rate != 0 { player.pause(); isPlaying = false; return }
@@ -217,40 +249,66 @@ final class RecordingEditorModel: ObservableObject {
     func seek(to time: Double) {
         playhead = min(max(0, time), project.duration)
         isSeeking = true
-        let target = playhead
-        player.seek(to: CMTime(seconds: target, preferredTimescale: 600), toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] _ in
-            Task { @MainActor in if self?.playhead == target { self?.isSeeking = false } }
+        seeks += 1
+        // 认次数，不认位置：等待途中剪短片段会挪动 playhead，按位置比对就再也等不到
+        let number = seeks
+        player.seek(to: CMTime(seconds: playhead, preferredTimescale: 600), toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] _ in
+            Task { @MainActor in if self?.seeks == number { self?.isSeeking = false } }
         }
     }
 
-    /// 片段变了要换新的播放内容；只改效果时更换合成即可
-    private func rebuild(timeline: Bool) {
-        refresh?.cancel()
-        if timeline { needsTimeline = true }   // 被后面的刷新取消时，由后面的补上
-        let project = project, info = package.info
+    /// 片段变了要换新的播放内容；只改效果时更换合成，只改音量时换混音即可。
+    /// 一次只准备一份：途中又有改动就先换上这一份，再接着做最新的，拖滑杆时预览一直跟着变，也不会积压。
+    private func rebuild(timeline: Bool, effects: Bool = true) {
+        if timeline { needsTimeline = true }
+        if effects { needsEffects = true }
+        needsRefresh = true
+        guard refresh == nil else { return }
         refresh = Task {
-            do {
-                if needsTimeline {
-                    let content = try await RecordingCompositor.timeline(asset, camera: camera, project: project)
-                    let effects = try await RecordingCompositor.effects(for: content, project: project, info: info)
-                    guard !Task.isCancelled else { return }
-                    let item = AVPlayerItem(asset: content)
-                    item.audioTimePitchAlgorithm = .spectral
+            while needsRefresh, !Task.isCancelled {
+                needsRefresh = false
+                await updatePreview()
+            }
+            refresh = nil
+        }
+    }
+
+    private func updatePreview() async {
+        // 用已经确定的方案：project 在时间线上拖动时是半途的样子，松手放回原处就不会再刷新
+        let project = package.project, info = package.info, timeline = needsTimeline, redraws = needsEffects
+        (needsTimeline, needsEffects) = (false, false)
+        do {
+            if timeline {
+                let content = try await RecordingCompositor.timeline(asset, camera: camera, project: project)
+                let effects = try await RecordingCompositor.effects(for: content, project: project, info: info, cache: cache)
+                let mix = try await RecordingCompositor.mix(for: content, project: project)
+                guard !Task.isCancelled else { return }
+                let item = AVPlayerItem(asset: content)
+                item.audioTimePitchAlgorithm = .spectral
+                item.videoComposition = effects
+                item.audioMix = mix
+                let resume = player.rate != 0
+                player.replaceCurrentItem(with: item)
+                seek(to: playhead)
+                if resume { player.play() }
+            } else if let item = player.currentItem {
+                let effects = redraws ? try await RecordingCompositor.effects(for: item.asset, project: project, info: info, cache: cache) : nil
+                let mix = try await RecordingCompositor.mix(for: item.asset, project: project)
+                guard !Task.isCancelled else { return }
+                item.audioMix = mix
+                if redraws {
                     item.videoComposition = effects
-                    item.audioMix = try await RecordingCompositor.mix(for: content, project: project)
-                    let resume = player.rate != 0
-                    player.replaceCurrentItem(with: item)
-                    needsTimeline = false
-                    seek(to: playhead)
-                    if resume { player.play() }
-                } else if let item = player.currentItem {
-                    let effects = try await RecordingCompositor.effects(for: item.asset, project: project, info: info)
-                    guard !Task.isCancelled else { return }
-                    item.videoComposition = effects
-                    item.audioMix = try await RecordingCompositor.mix(for: item.asset, project: project)
                     if player.rate == 0 { seek(to: playhead) }   // 暂停时也要重画当前画面
                 }
-            } catch { if !Task.isCancelled { status = "预览失败：\(error.localizedDescription)" } }
+            }
+            if previewFailed { previewFailed = false; status = nil }
+        } catch {
+            guard !Task.isCancelled else { return }
+            // 没做成的留给下一次改动补上
+            if timeline { needsTimeline = true }
+            if redraws { needsEffects = true }
+            status = "预览失败：\(error.localizedDescription)"
+            previewFailed = true
         }
     }
 
@@ -258,9 +316,11 @@ final class RecordingEditorModel: ObservableObject {
 
     private func run(_ title: String, _ work: @escaping (@escaping @Sendable (Double) -> Void) async throws -> Void) {
         guard job == nil else { return }
+        writeNow()
         player.pause()
         isPlaying = false
         status = title
+        previewFailed = false
         progress = 0
         job = Task {
             var failure: Error?
@@ -296,6 +356,7 @@ final class RecordingEditorModel: ObservableObject {
         let package = package, target = url, project = project
         run("正在存储…") { [weak self] report in
             let draft = try await RecordingExporter.export(package, nextTo: target, progress: report)
+            defer { try? FileManager.default.removeItem(at: draft) }   // 取消或放不过去时不留下隐藏的大文件；已经换过去的不受影响
             try Task.checkCancellation()
             let place = try RecordingExporter.replace(target, with: draft, project: package.id)
             guard let self else { return }

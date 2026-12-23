@@ -165,4 +165,24 @@ final class RecordingDraftTests: XCTestCase {
         XCTAssertEqual(later.count, 1)
         XCTAssertEqual(RecordingDraft.paths, [])
     }
+
+    /// 关两次时，不能把后来拿到同一个编号的文件关掉；忘了关的在释放时放开
+    func testClosingTwiceLeavesOtherFilesAlone() throws {
+        let url = folder.appending(path: ".snipgo-c.mp4"), other = folder.appending(path: "other")
+        try Data([1]).write(to: url)
+        try Data([2]).write(to: other)
+        let draft = RecordingDraft(url)
+        draft.close()
+        let files = (0..<8).map { _ in open(other.path, O_RDONLY) }
+        defer { files.forEach { close($0) } }
+        draft.close()
+        XCTAssertTrue(files.allSatisfy { fcntl($0, F_GETFD) != -1 })
+        var forgotten: RecordingDraft? = RecordingDraft(url)
+        let blocked = open(url.path, O_RDONLY)
+        defer { close(blocked) }
+        XCTAssertNotNil(forgotten)
+        XCTAssertNotEqual(flock(blocked, LOCK_EX | LOCK_NB), 0)
+        forgotten = nil
+        XCTAssertEqual(flock(blocked, LOCK_EX | LOCK_NB), 0)
+    }
 }

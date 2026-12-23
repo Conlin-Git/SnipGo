@@ -3,7 +3,7 @@ import Carbon.HIToolbox
 
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
-    private var statusItem: NSStatusItem!
+    private var statusItem: NSStatusItem?
     private let menu = NSMenu()
     private var keyMonitor: Any?
     private var editingShortcut = false
@@ -23,7 +23,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         RecordingDraft.recoverOnLaunch()
         let nc = NotificationCenter.default
         nc.addObserver(forName: .shortcutsChanged, object: nil, queue: .main) { [weak self] _ in
-            MainActor.assumeIsolated { self?.registerHotKeys() }
+            // 录制时先不注册，按下的组合键要交给输入框；录完时会统一注册
+            MainActor.assumeIsolated { if self?.editingShortcut == false { self?.registerHotKeys() } }
         }
         nc.addObserver(forName: .shortcutRecordingBegan, object: nil, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated {
@@ -113,15 +114,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let needsEscape = capture.isActive ? capture.isPreparingSelection : RecordingSession.current?.isSaving == false
         let enabled = !editingShortcut && needsEscape
         guard usesGlobalEscape != enabled else { return }
-        usesGlobalEscape = enabled
         let center = HotKeyCenter.shared
-        guard enabled else { center.unregister(id: escapeHotKeyID); return }
+        guard enabled else { center.unregister(id: escapeHotKeyID); usesGlobalEscape = false; return }
         let escape = Shortcut(keyCode: UInt32(kVK_Escape), modifiers: [], key: "Esc")
-        if !center.register(id: escapeHotKeyID, shortcut: escape, handler: { [weak self] in
-            _ = self?.handleEscape()
-        }) {
-            NSLog("SnipGo: 无法注册全局 Esc")
-        }
+        usesGlobalEscape = center.register(id: escapeHotKeyID, shortcut: escape) { [weak self] in _ = self?.handleEscape() }
+        if !usesGlobalEscape { NSLog("SnipGo: 无法注册全局 Esc") }   // 下次状态变化时再试
     }
 
     private func installKeyMonitor() {
@@ -230,7 +227,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     func applicationWillTerminate(_ notification: Notification) {
         ControlServer.shared.stop()
         RecordingSession.finishBeforeExit()
-        if !AppSettings.keepRecent { RecentCaptures.shared.clear() }
+        RecentCaptures.shared.finishBeforeExit()
     }
 
     @objc private func restorePins() { PinManager.restoreMouse() }
@@ -256,9 +253,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     // MARK: - 菜单栏
 
     private func setupStatusItem() {
-        statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+        let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+        statusItem = item
         menu.delegate = self
-        statusItem.menu = menu
+        item.menu = menu
         updateStatusButton()
         rebuildMenu()
     }
@@ -273,7 +271,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             // 新图标默认排在最左边，会被 BarFold 一类的工具收起来；首次放在最右侧，之后沿用用户拖动的位置
             if defaults.object(forKey: Self.hostedItemPosition) == nil { defaults.set(0, forKey: Self.hostedItemPosition) }
             setupStatusItem()
-            statusItem.autosaveName = Self.hostedItemName
+            statusItem?.autosaveName = Self.hostedItemName
         } else if RecordingSession.current == nil, let item = statusItem {
             // 移除图标时系统会一并删掉记住的位置
             let position = defaults.object(forKey: Self.hostedItemPosition)
@@ -284,13 +282,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     private func updateStatusButton() {
-        guard let button = statusItem?.button else { return }
+        guard let item = statusItem, let button = item.button else { return }
         if RecordingSession.current?.isSaving == true {
             button.image = nil
             button.title = "正在保存录屏…"
             button.toolTip = button.title
             button.action = nil
-            statusItem.menu = nil
+            item.menu = nil
         } else if let rec = RecordingSession.current {
             // QuickTime 风格：菜单栏显示停止按钮，单击即停止录制
             let img = NSImage(systemSymbolName: "stop.circle.fill", accessibilityDescription: "停止录制")
@@ -301,7 +299,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             button.font = .monospacedDigitSystemFont(ofSize: 12, weight: .medium)
             button.toolTip = HotKeyAction.record.shortcut.map { "停止录制（\($0.displayString)）" } ?? "停止录制"
             button.toolTip = (button.toolTip ?? "") + " · ⌥ 点按暂停或继续 · 右键打开菜单"
-            statusItem.menu = nil
+            item.menu = nil
             button.target = self
             button.sendAction(on: [.leftMouseUp, .rightMouseUp])
             button.action = #selector(recordingButtonClicked(_:))
@@ -313,7 +311,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             button.toolTip = "SnipGo"
             button.sendAction(on: .leftMouseUp)
             button.action = nil
-            statusItem.menu = menu
+            item.menu = menu
         }
         rebuildMenu()
     }

@@ -5,6 +5,8 @@ import VisionKit
 /// 盖在选区上的实况文本：直接在图上拖选文字。只有文字所在的位置响应鼠标，其余操作照常交给选区。
 @MainActor
 final class LiveTextView: NSView {
+    /// 所有卡片共用一个分析器
+    private static let analyzer = ImageAnalyzer()
     private let overlay = ImageAnalysisOverlayView()
     private var task: Task<Void, Never>?
     private let pixels: CGSize
@@ -23,7 +25,7 @@ final class LiveTextView: NSView {
         addSubview(overlay)
         let picture = NSImage(cgImage: image, size: frame.size)
         task = Task { [weak self] in
-            let analysis = try? await ImageAnalyzer().analyze(picture, orientation: .up, configuration: .init([.text]))
+            let analysis = try? await Self.analyzer.analyze(picture, orientation: .up, configuration: .init([.text]))
             guard !Task.isCancelled, let self, let analysis else { return }
             self.overlay.analysis = analysis
         }

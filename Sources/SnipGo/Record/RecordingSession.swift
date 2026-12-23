@@ -254,6 +254,12 @@ final class RecordingSession: NSObject, SCStreamDelegate {
         let size = AppSettings.recordResolution.outputSize(for: CGSize(width: extent.width * scale, height: extent.height * scale))
         cfg.width = Int(size.width)
         cfg.height = Int(size.height)
+        // 画布先按选区所在屏幕的倍率建好；窗口这时可能在另一种倍率的屏幕上，以实际输出为准
+        if let doodle {
+            let k = size.width / max(extent.width, 1)
+            overlayScale = k
+            doodle.scale = k
+        }
         cfg.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(fps))
         var pointer: RecordingPointer?
         if AppSettings.recordShowClicks, !editsCursor {
@@ -290,8 +296,17 @@ final class RecordingSession: NSObject, SCStreamDelegate {
             cursor = CursorRecorder(region: { [weak self] in self?.region ?? .zero }, isOver: { [weak self] in self?.isOver($0) ?? false }, place: { [weak self] in self?.placement?.place($0) ?? $0 }) { [weak self] in self?.clock }
         }
         if window != nil { followWindow() }
+        camera?.startRecording()
         try await s.startCapture()
         guard Self.current === self else { try? await s.stopCapture(); return }
+        // 刚开始就停下，一帧画面都还没来：当作取消，不报「没有收到画面」
+        if stopping, stopError == nil, recorder.origin == nil {
+            if !streamEnded { try? await s.stopCapture() }
+            recorder.cancel()
+            try? FileManager.default.removeItem(at: rawURL)
+            complete(saved: false)
+            return
+        }
         startDate = Date()
         if stopping { finishRecording(); return }
         // 记下点击位置，剪辑时可以据此自动放大

@@ -90,4 +90,33 @@ final class AutoScrollerTests: XCTestCase {
         let limit = await run(other) { scroller in Task { await Task.yield(); scroller.reachedLimit = true } }
         XCTAssertEqual(limit, .limit)
     }
+
+    /// 竖着滚不动时改试横向。横向的总长从选区宽度算起，比原来的高度小也算有进展；横向也滚不动时下次仍从竖向开始
+    func testSwitchingToSideways() async {
+        func run(sideways: Int) async -> (reason: AutoScroller.Stop?, scroller: AutoScroller, steps: Int) {
+            var reason: AutoScroller.Stop?, x = 0, steps = 0
+            weak var current: AutoScroller?
+            let scroller = AutoScroller(viewHeight: 900, viewWidth: 300, environment: .init(scroll: { _ in }, scrollSideways: { distance in
+                steps += 1
+                guard sideways > 0 else { return }
+                x = min(sideways, x + Int(distance))
+                current?.totalHeight = 300 + x
+            }, pointerInside: { true }, sleep: { _ in await Task.yield() }))
+            current = scroller
+            scroller.totalHeight = 900
+            scroller.onStop = { reason = $0 }
+            scroller.start()
+            let end = Date().addingTimeInterval(10)
+            while reason == nil, Date() < end { await Task.yield() }
+            return (reason, scroller, steps)
+        }
+        let long = await run(sideways: 1000)
+        XCTAssertEqual(long.reason, .bottom)
+        XCTAssertEqual(long.scroller.totalHeight, 1300, "一直滚到头")
+        XCTAssertTrue(long.scroller.horizontal)
+        let stuck = await run(sideways: 0)
+        XCTAssertEqual(stuck.reason, .bottom)
+        XCTAssertGreaterThan(stuck.steps, 0)
+        XCTAssertFalse(stuck.scroller.horizontal)
+    }
 }

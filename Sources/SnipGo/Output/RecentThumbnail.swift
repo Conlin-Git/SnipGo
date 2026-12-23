@@ -5,7 +5,7 @@ final class RecentThumbnailPanel: NSPanel {
     override var canBecomeKey: Bool { false }
     override var canBecomeMain: Bool { false }
 
-    init(image: NSImage, screen: NSScreen, export: @escaping () -> NSURL?, actions: [RecentThumbnailAction: () -> Void], open: @escaping () -> Void) {
+    init(image: NSImage, screen: NSScreen, export: @escaping () -> NSURL?, dropped: @escaping () -> Void = {}, actions: [RecentThumbnailAction: () -> Void], open: @escaping () -> Void) {
         let area = screen.visibleFrame
         let rect = NSRect(x: area.maxX - 222, y: area.minY + 16, width: 206, height: 74)
         super.init(contentRect: rect, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
@@ -18,7 +18,7 @@ final class RecentThumbnailPanel: NSPanel {
         canHide = false
         collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]
         animationBehavior = .none
-        contentView = RecentThumbnailView(image: image, size: rect.size, export: export, actions: actions, open: open)
+        contentView = RecentThumbnailView(image: image, size: rect.size, export: export, dropped: dropped, actions: actions, open: open)
     }
 
     func present() {
@@ -60,16 +60,20 @@ private final class FirstClickButton: NSButton {
 private final class RecentThumbnailView: NSVisualEffectView, NSDraggingSource {
     private let preview: NSImageView
     private let export: () -> NSURL?
+    private let dropped: () -> Void
     private let actions: [RecentThumbnailAction: () -> Void]
     private let open: () -> Void
     private var buttons: [FirstClickButton] = []
     private var dismissTask: Task<Void, Never>?
     private var press: NSPoint?
     private var dragging = false
+    /// 拖到一半时缩略图可能被新截图顶掉，留住自己才等得到拖放结束
+    private var whileDragging: RecentThumbnailView?
     private var hovering = false
 
-    init(image: NSImage, size: NSSize, export: @escaping () -> NSURL?, actions: [RecentThumbnailAction: () -> Void], open: @escaping () -> Void) {
+    init(image: NSImage, size: NSSize, export: @escaping () -> NSURL?, dropped: @escaping () -> Void, actions: [RecentThumbnailAction: () -> Void], open: @escaping () -> Void) {
         self.export = export
+        self.dropped = dropped
         self.actions = actions
         self.open = open
         preview = NSImageView(image: image)
@@ -154,6 +158,7 @@ private final class RecentThumbnailView: NSVisualEffectView, NSDraggingSource {
         press = nil
         guard let url = export() else { NSSound.beep(); scheduleDismissal(); return }
         dragging = true
+        whileDragging = self
         let item = NSDraggingItem(pasteboardWriter: url)
         item.setDraggingFrame(preview.frame, contents: preview.image)
         beginDraggingSession(with: [item], event: event, source: self)
@@ -163,6 +168,8 @@ private final class RecentThumbnailView: NSVisualEffectView, NSDraggingSource {
 
     func draggingSession(_ session: NSDraggingSession, endedAt point: NSPoint, operation: NSDragOperation) {
         dragging = false
+        whileDragging = nil
+        dropped()
         if operation == .copy { window?.orderOut(nil) }
         else { hovering = window?.frame.contains(point) == true; scheduleDismissal() }
     }

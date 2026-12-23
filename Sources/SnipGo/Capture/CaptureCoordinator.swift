@@ -195,13 +195,21 @@ final class CaptureCoordinator: SelectionViewDelegate {
                 CopyToast.show("无法打开这张图片", success: false, near: NSEvent.mouseLocation)
                 return
             }
-            presentEditor(source)
+            guard let screen = Self.mouseScreen else { isActive = false; return }
+            presentEditor(source, on: screen)
         }
+    }
+
+    /// 鼠标所在的屏幕；合盖、插拔显示器的瞬间可能一块都没有
+    private static var mouseScreen: NSScreen? {
+        let mouse = NSEvent.mouseLocation
+        return NSScreen.screens.first { $0.frame.contains(mouse) } ?? NSScreen.main ?? NSScreen.screens.first
     }
 
     /// 图片在屏幕上的显示范围：四周留出工具栏，放不下时缩小；原点对齐像素，导出时不重采样
     static func editorArea(image: CGSize, size: CGSize, visible: CGRect) -> (area: CGRect, zoom: CGFloat) {
         let room = CGSize(width: max(200, visible.width - 80), height: max(200, visible.height - 210))
+        let size = CGSize(width: size.width >= 1 ? size.width : max(1, image.width), height: size.height >= 1 ? size.height : max(1, image.height))   // 编辑记录损坏时尺寸可能是 0
         let zoom = min(1, room.width / size.width, room.height / size.height)
         let density = image.width / (size.width * zoom)
         let shown = CGSize(width: image.width / density, height: image.height / density)
@@ -235,20 +243,19 @@ final class CaptureCoordinator: SelectionViewDelegate {
 
     /// 换一张底图继续编辑：先铺好新的再撤下旧的，中间不露出桌面
     private func reopen(_ source: EditSource) {
+        guard let screen = Self.mouseScreen else { return }   // 原来的画面还在，屏幕回来后接着改
         let old = overlays, oldCanvas = canvas
         overlays.removeAll()
         contents.removeAll()
         intent = .select
-        presentEditor(source)
+        presentEditor(source, on: screen)
         canvas?.canRestoreCut = !beforeCuts.isEmpty
         canvas?.refreshBars()
         old.forEach { $0.orderOut(nil); $0.close() }
         oldCanvas?.detachViews()
     }
 
-    private func presentEditor(_ source: EditSource) {
-        let mouse = NSEvent.mouseLocation
-        let screen = NSScreen.screens.first { $0.frame.contains(mouse) } ?? NSScreen.main ?? NSScreen.screens[0]
+    private func presentEditor(_ source: EditSource, on screen: NSScreen) {
         let (area, zoom) = Self.editorArea(image: CGSize(width: source.base.width, height: source.base.height), size: source.record.size, visible: screen.visibleFrame)
         let canvas = CaptureCanvas(mode: .screenshot)
         canvas.isShaped = source.base.hasTransparentCorner
@@ -328,6 +335,8 @@ final class CaptureCoordinator: SelectionViewDelegate {
     private func finish() {
         snapshotTask?.cancel()
         snapshotTask = nil
+        screensTask?.cancel()
+        screensTask = nil
         AnnotationColorPicker.shared.close()
         if mode == .screenshot, let canvas, !canvas.isEditing, let selection = canvas.selection { AppSettings.lastSelection = selection }
         overlays.forEach { $0.orderOut(nil) }
@@ -399,7 +408,7 @@ final class CaptureCoordinator: SelectionViewDelegate {
     }
 
     /// 撤下选区前先取好的画面和标注
-    private struct Shot {
+    private struct Shot: @unchecked Sendable {
         let image: CGImage
         /// 没有标注的底图，只在有标注或背景时保留，供历史记录继续编辑
         let base: CGImage?
@@ -425,6 +434,12 @@ final class CaptureCoordinator: SelectionViewDelegate {
     private func finished(_ shot: Shot) async -> Output {
         let shape = await shot.canvas.windowShape()
         let style = shot.backdrop == nil ? AppSettings.windowStyle : .rounded   // 有背景时由背景统一加阴影
+        let isShaped = shape != nil || shot.canvas.isShaped
+        // 整屏大小的阴影、背景和缩放要几百毫秒，不能占着主线程
+        return await Task.detached(priority: .userInitiated) { Self.compose(shot, shape: shape, style: style, isShaped: isShaped) }.value
+    }
+
+    nonisolated private static func compose(_ shot: Shot, shape: (rect: CGRect, mask: CGImage)?, style: WindowStyle, isShaped: Bool) -> Output {
         func shaped(_ image: CGImage) -> (image: CGImage, size: NSSize) {
             guard let shape else { return (image, shot.size) }
             let rect = shape.rect.offsetBy(dx: -shot.selection.minX, dy: -shot.selection.minY)
@@ -438,19 +453,19 @@ final class CaptureCoordinator: SelectionViewDelegate {
                 $0.mapped(offset: CGPoint(x: inset, y: inset), scale: 1)
             }, backdrop: shot.backdrop))
         }
-        if let result = shot.backdrop?.render(image, size: size, shaped: shape != nil || shot.canvas.isShaped) { (image, size) = result }
-        return (Self.scaled(image, size: size), size, edit)
+        if let result = shot.backdrop?.render(image, size: size, shaped: isShaped) { (image, size) = result }
+        return (scaled(image, size: size), size, edit)
     }
 
     /// 偏好设置要求时把 Retina 截图缩小到 1 倍；历史记录里的底图仍是原尺寸
-    static func scaled(_ image: CGImage, size: NSSize) -> CGImage {
+    nonisolated static func scaled(_ image: CGImage, size: NSSize) -> CGImage {
         let scale = size.width / CGFloat(max(image.width, 1))
         guard AppSettings.saveAt1x, scale < 0.99 else { return image }
         return AnnotationRenderer.resized(image, scale: scale) ?? image
     }
 
-    /// 复制到剪贴板，按偏好设置同时存文件。`content` 在后台准备最终图片。
-    private func deliver(_ content: @escaping @MainActor () async -> Output) {
+    /// 复制到剪贴板，按偏好设置同时存文件。`content` 在后台准备最终图片，`toast` 在真正放进剪贴板之后才提示。
+    private func deliver(toast: String? = nil, _ content: @escaping @MainActor () async -> Output) {
         // 第一次保存要弹窗选位置，这时不接受下一张
         let asks = AppSettings.saveOnCopy && SaveLocationGuide.isNeeded
         if asks { isOutputInProgress = true }
@@ -468,6 +483,7 @@ final class CaptureCoordinator: SelectionViewDelegate {
                 try await ImageOutput.copy(image, pointSize: size, prepared: file)
                 // 下一张可能正在截屏，缩略图不能进画面
                 outputSucceeded(file, edit: edit, showsThumbnail: !isActive)
+                if let toast, !isActive { CopyToast.show(toast, near: NSEvent.mouseLocation) }
             } catch {
                 if let file { RecentCaptures.shared.add(file, edit: edit, showsThumbnail: !isActive) }
                 Self.showError("复制失败", error)
@@ -477,8 +493,8 @@ final class CaptureCoordinator: SelectionViewDelegate {
         }
     }
 
-    private func deliver(_ image: CGImage, pointSize: NSSize) {
-        deliver { (Self.scaled(image, size: pointSize), pointSize, nil) }
+    private func deliver(_ image: CGImage, pointSize: NSSize, toast: String? = nil) {
+        deliver(toast: toast) { (await Task.detached(priority: .userInitiated) { Self.scaled(image, size: pointSize) }.value, pointSize, nil) }
     }
 
     private func saveAfterCopy(_ image: CGImage, pointSize: NSSize, file: CaptureFile?,
@@ -561,8 +577,7 @@ final class CaptureCoordinator: SelectionViewDelegate {
                 guard let subject else { canvas.flash("没有识别到主体，换个范围再试"); return }
                 finish()
                 let scale = size.width / CGFloat(image.width)
-                deliver(subject, pointSize: NSSize(width: CGFloat(subject.width) * scale, height: CGFloat(subject.height) * scale))
-                CopyToast.show("已抠图并复制", near: NSEvent.mouseLocation)
+                deliver(subject, pointSize: NSSize(width: CGFloat(subject.width) * scale, height: CGFloat(subject.height) * scale), toast: "已抠图并复制")
             }
         case .cutStrip(let strip): cut(strip, in: view)
         case .restoreCut:

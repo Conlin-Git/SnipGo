@@ -6,7 +6,7 @@ enum SettingsTransfer {
     static let fileExtension = "snipgosettings"
     private static let marker = "SnipGoSettings"
 
-    private static let fixed: Set<String> = [
+    static let fixed: Set<String> = [
         SettingsKey.playSound, SettingsKey.imageFormat, SettingsKey.imageQuality, SettingsKey.saveAt1x, SettingsKey.dateFolders, SettingsKey.recognizeCopies,
         SettingsKey.recordResolution, SettingsKey.recordSystemAudio, SettingsKey.recordMicrophone, SettingsKey.recordShowCursor, SettingsKey.recordShowClicks,
         SettingsKey.recordFormat, SettingsKey.recordShowKeys, SettingsKey.recordCamera, SettingsKey.recordFPS, SettingsKey.gifFPS, SettingsKey.savedCopy,
@@ -20,8 +20,9 @@ enum SettingsTransfer {
     /// 可以带走的键：固定的几十个，加上快捷键和各工具的画法
     static func isPortable(_ key: String) -> Bool {
         fixed.contains(key) || HotKeyAction.allCases.contains { $0.defaultsKey == key }
-            || key.hasPrefix("annotationVariant.") && Int(key.dropFirst("annotationVariant.".count)).flatMap(AnnotationTool.init) != nil
+            || key.hasPrefix(variantPrefix) && Int(key.dropFirst(variantPrefix.count)).flatMap(AnnotationTool.init) != nil
     }
+    private static let variantPrefix = "annotationVariant."
 
     static func export(from defaults: UserDefaults = AppSettings.defaults, domain: String = Bundle.main.bundleIdentifier ?? "") throws -> Data {
         // 只取用户改过的，没改过的跟着新版本的默认值走
@@ -49,11 +50,35 @@ enum SettingsTransfer {
             guard let shortcut = value as? [String: Any] else { return false }
             return shortcut.isEmpty || Shortcut(saved: shortcut) != nil
         }
+        // true 和 1 都是 NSNumber，要分开；XML 里还能写 nan 和 inf
+        let text = value as? String, isBool = CFGetTypeID(value as CFTypeRef) == CFBooleanGetTypeID()
+        let number = isBool ? nil : (value as? NSNumber)?.doubleValue, whole = number.flatMap(Int.init(exactly:))
+        if key.hasPrefix(variantPrefix) {
+            guard let tool = Int(key.dropFirst(variantPrefix.count)).flatMap(AnnotationTool.init), let whole else { return false }
+            return whole == 0 || tool.variants.indices.contains(whole)
+        }
         switch key {
         case SettingsKey.backdrop: return (value as? Data).flatMap { try? JSONDecoder().decode(Backdrop.self, from: $0) } != nil
-        case SettingsKey.filePrefix: return (value as? String).map { AppSettings.safePrefix($0) == $0 } ?? false
-        case SettingsKey.imageFormat: return (value as? String).flatMap(ImageFormat.init) != nil
-        default: return value is String || value is NSNumber
+        case SettingsKey.filePrefix: return text.map { AppSettings.safePrefix($0) == $0 } ?? false
+        case SettingsKey.imageFormat: return text.flatMap(ImageFormat.init) != nil
+        case SettingsKey.recordResolution: return text.flatMap(RecordingResolution.init) != nil
+        case SettingsKey.savedCopy: return text.flatMap(SavedCopy.init) != nil
+        case SettingsKey.windowStyle: return text.flatMap(WindowStyle.init) != nil
+        case SettingsKey.dateFolders: return text.flatMap(DateFolders.init) != nil
+        case SettingsKey.recordFormat: return text == "mp4" || text == "gif"
+        case SettingsKey.annotationCustomColor: return text.flatMap(AnnotationPalette.color(hex:)) != nil
+        case SettingsKey.translateTarget, "stampChoice": return text != nil
+        case SettingsKey.imageQuality: return number.map { (0.3...1).contains($0) } ?? false
+        case "liveTranslateInterval": return number.map(LiveTranslationModel.intervals.contains) ?? false
+        case SettingsKey.recordFPS: return whole.map(AppSettings.recordRates.contains) ?? false
+        case SettingsKey.gifFPS: return whole.map(AppSettings.gifRates.contains) ?? false
+        case SettingsKey.captureDelay: return whole.map(AppSettings.captureDelays.contains) ?? false
+        case SettingsKey.annotationColor: return whole.map { (0...AnnotationPalette.customIndex).contains($0) } ?? false
+        case SettingsKey.annotationSize: return whole.map(AnnotationPalette.lineWidths.indices.contains) ?? false
+        case "recentLimit": return whole.map { (1...RecentCaptureHistory.maximum).contains($0) } ?? false
+        case "annotationTextStyle": return whole.map { (0...3).contains($0) } ?? false
+        case "annotationTextAlignment": return whole.flatMap(Annotation.Alignment.init) != nil
+        default: return isBool || whole == 0 || whole == 1   // 其余都是开关；用 defaults 命令写的可能是 0 和 1
         }
     }
 }

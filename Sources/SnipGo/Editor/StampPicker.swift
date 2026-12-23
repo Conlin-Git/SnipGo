@@ -46,7 +46,11 @@ private struct StampPickerView: View {
         }
         .padding(12)
         .environment(\.colorScheme, .dark)
-        .onAppear { pictures = StickerStore.all() }
+        .task {
+            // 最多几十张图，读取放在后台；等待时刚添加的排在前面
+            let saved = await Task.detached(priority: .userInitiated) { StickerStore.all() }.value
+            pictures += saved.filter { !pictures.contains($0) }
+        }
     }
 
     private var emojis: some View {
@@ -81,7 +85,7 @@ private struct StampPickerView: View {
                                 .background(Color.white.opacity(0.08), in: .rect(cornerRadius: 8)).contentShape(.rect)
                         }
                         .buttonStyle(.plain)
-                        .contextMenu { Button("删除") { StickerStore.remove(picture); pictures = StickerStore.all() } }
+                        .contextMenu { Button("删除") { StickerStore.remove(picture); pictures.removeAll { $0 == picture } } }
                     }
                 }
             }

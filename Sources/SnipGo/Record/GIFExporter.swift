@@ -62,12 +62,14 @@ enum GIFExporter {
 
         let encoder = try GIFEncoder(url: target, width: width, height: height)
         var held: (frame: [UInt8], start: Double)?
-        var skipped: [UInt8]?   // 离上一帧太近、暂时没写的最新画面
+        var skipped: CVPixelBuffer?   // 离上一帧太近、暂时没写的最新画面。多数最后用不上，用到时才复制像素
         let step = 1 / rate, length = span.duration.seconds
         /// 画面在跳过的那一帧停了下来，而且空得出一帧的时间：补上它，免得一直停在倒数第二个样子
         func settle(until time: Double) throws {
             defer { skipped = nil }
-            guard let frame = skipped, let current = held, time - current.start >= 2 * step * 0.95, !same(current.frame, frame, width: width, height: height) else { return }
+            guard let skipped, let current = held, time - current.start >= 2 * step * 0.95 else { return }
+            let frame = copy(skipped, width: width, height: height)
+            guard !same(current.frame, frame, width: width, height: height) else { return }
             try encoder.add(current.frame, from: current.start, to: current.start + step)
             held = (frame, current.start + step)
         }
@@ -76,7 +78,7 @@ enum GIFExporter {
             try autoreleasepool {
                 guard let buffer = sample.imageBuffer else { return }
                 let time = max(0, (sample.presentationTimeStamp - span.start).seconds)
-                if let held, time - held.start < step * 0.95 { skipped = copy(buffer, width: width, height: height); return }
+                if let held, time - held.start < step * 0.95 { skipped = buffer; return }
                 try settle(until: time)
                 let frame = copy(buffer, width: width, height: height)
                 if let current = held {

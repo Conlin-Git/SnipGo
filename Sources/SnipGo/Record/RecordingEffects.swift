@@ -47,6 +47,43 @@ enum AutoZoom {
     }
 }
 
+/// 剪辑时反复换方案，背景、指针路径这些只随少数几项变化。留着上一次的，拖别的滑杆时不用重画。只给同一段录屏用。
+final class RenderingCache: @unchecked Sendable {
+    typealias Picture = (image: CIImage, hot: CGPoint)
+    typealias Frame = (background: CIImage, mask: CIImage)
+    private let lock = NSLock()
+    private var paths: [Bool: CursorPath] = [:]
+    private var pictures: [Picture]?
+    private var frame: (backdrop: Backdrop, hasPicture: Bool, render: CGSize, content: CGRect, value: Frame)?
+
+    func path(smooth: Bool, _ make: () -> CursorPath) -> CursorPath {
+        lock.withLock {
+            if let known = paths[smooth] { return known }
+            let path = make()
+            paths[smooth] = path
+            return path
+        }
+    }
+
+    func pictures(_ make: () -> [Picture]) -> [Picture] {
+        lock.withLock {
+            let list = pictures ?? make()
+            pictures = list
+            return list
+        }
+    }
+
+    func frame(_ backdrop: Backdrop, render: CGSize, content: CGRect, _ make: () -> Frame?) -> Frame? {
+        let hasPicture = backdrop.picture.map(BackdropPicture.exists) ?? false   // 图片可能在别处删掉了，那时改用预设颜色
+        return lock.withLock {
+            if let frame, frame.backdrop == backdrop, frame.hasPicture == hasPicture, frame.render == render, frame.content == content { return frame.value }
+            let value = make()
+            if let value { frame = (backdrop, hasPicture, render, content, value) }
+            return value
+        }
+    }
+}
+
 /// 逐帧合成：指针 → 缩放 → 背景 → 摄像头 → 文字 → 字幕。预览和导出共用。
 struct RecordingRenderer: @unchecked Sendable {
     let render: CGSize
@@ -65,21 +102,24 @@ struct RecordingRenderer: @unchecked Sendable {
     private let camera: (box: CGRect, mask: CIImage, rim: CIImage)?
     private static let ring = makeRing()
 
-    init(project: RecordingProject, info: RecordingInfo, size: CGSize, limit: CGFloat = RecordingCompositor.limit) {
+    init(project: RecordingProject, info: RecordingInfo, size: CGSize, limit: CGFloat = RecordingCompositor.limit, cache: RenderingCache? = nil) {
+        let cache = cache ?? RenderingCache()
         self.project = project
         self.size = size
         density = info.density
         clicks = info.clicks
         (render, content) = RecordingCompositor.layout(for: size, backdrop: project.backdrop, density: info.density, limit: limit)
-        let path = info.cursor.map { CursorPath($0, smooth: project.cursor.smooth, clicks: info.clicks) }
+        let path = info.cursor.map { track in cache.path(smooth: project.cursor.smooth) { CursorPath(track, smooth: project.cursor.smooth, clicks: info.clicks) } }
         self.path = path
         zoom = ZoomTrack(zooms: project.zooms, clicks: info.clicks, pointer: path.map { path in { path.position(at: $0) ?? CGPoint(x: 0.5, y: 0.5) } })
-        pictures = (info.cursor?.images ?? []).compactMap { picture in
+        pictures = cache.pictures { (info.cursor?.images ?? []).compactMap { picture in
             guard let source = CGImageSourceCreateWithData(picture.png as CFData, nil), let image = CGImageSourceCreateImageAtIndex(source, 0, nil) else { return nil }
             let k = picture.width / Double(image.width)   // 还原为 pt 尺寸
             return (CIImage(cgImage: image).transformed(by: CGAffineTransform(scaleX: k, y: k)), CGPoint(x: picture.hotX, y: picture.height - picture.hotY))
-        }
-        frame = project.backdrop.flatMap { [render, content] in RecordingCompositor.frame($0, render: render, content: content, density: info.density * content.width / size.width) }
+        } }
+        frame = project.backdrop.flatMap { [render, content] backdrop in cache.frame(backdrop, render: render, content: content) {
+            RecordingCompositor.frame(backdrop, render: render, content: content, density: info.density * content.width / size.width)
+        } }
         painter = TextPainter(render: render)
         captionSize = max(14, min(render.width, render.height * 1.6) * [0.026, 0.034, 0.045][min(max(project.captionSize, 0), 2)])
         camera = info.camera == nil || project.camera.hidden ? nil : Self.cameraFrame(project.camera, render: render, content: content)
@@ -186,10 +226,13 @@ struct RecordingRenderer: @unchecked Sendable {
 }
 
 /// 文字和字幕的图层，左下角在原点；同样的文字只排版一次
-private final class TextPainter: @unchecked Sendable {
+final class TextPainter: @unchecked Sendable {
     private let render: CGSize
     private let lock = NSLock()
-    private var cache: [String: CIImage] = [:]
+    private var cache: [String: (image: CIImage, used: Int)] = [:]
+    private var clock = 0
+    /// 每张图都不大；字幕很多时丢掉最久没用的，不整批清空，预览来回拖动时不用重新排版
+    static let limit = 300
 
     init(render: CGSize) { self.render = render }
 
@@ -199,21 +242,25 @@ private final class TextPainter: @unchecked Sendable {
         let key = "\(size)|\(AnnotationPalette.hex(color))|\(filled)|\(text)"
         lock.lock()
         defer { lock.unlock() }
-        if let cached = cache[key] { return cached }
-        let plain = AnnotationPalette.hex(color) == "#FFFFFF", style = NSMutableParagraphStyle()
-        style.alignment = .center
-        var attributes: [NSAttributedString.Key: Any] = [.font: NSFont.systemFont(ofSize: size, weight: .semibold), .paragraphStyle: style,
-                                                         .foregroundColor: filled && !plain ? Annotation.ink(on: color) : color]
-        if !filled {
-            // 没有底色时靠阴影和画面分开
-            let shadow = NSShadow()
-            shadow.shadowColor = NSColor.black.withAlphaComponent(0.75)
-            shadow.shadowBlurRadius = size * 0.14
-            shadow.shadowOffset = NSSize(width: 0, height: -size * 0.03)
-            attributes[.shadow] = shadow
+        clock += 1
+        if let cached = cache[key]?.image {
+            cache[key]?.used = clock
+            return cached
         }
-        let string = NSAttributedString(string: text, attributes: attributes), options: NSString.DrawingOptions = [.usesLineFragmentOrigin, .usesFontLeading]
-        let bounds = string.boundingRect(with: CGSize(width: render.width * 0.86, height: render.height * 0.9), options: options)
+        // 这里在视频合成的后台线程上运行，用 CoreText 排版，不碰 AppKit 的绘图状态
+        let plain = AnnotationPalette.hex(color) == "#FFFFFF", ink = filled && !plain ? Annotation.ink(on: color) : color
+        let font = NSFont.systemFont(ofSize: size, weight: .semibold) as CTFont
+        let string = NSAttributedString(string: text, attributes: [.init(kCTFontAttributeName as String): font, .init(kCTForegroundColorAttributeName as String): ink.cgColor])
+        // 行高只看系统字体，中文、表情用替补字体也一样高，字幕底色的高度才一致
+        let descent = CTFontGetDescent(font).rounded(), row = CTFontGetAscent(font).rounded() + descent
+        let typesetter = CTTypesetterCreateWithAttributedString(string), room = CGSize(width: render.width * 0.86, height: render.height * 0.9)
+        var lines: [(line: CTLine, width: CGFloat)] = [], start = 0
+        while start < string.length, CGFloat(lines.count + 1) * row <= max(room.height, row) {
+            let count = max(1, CTTypesetterSuggestLineBreak(typesetter, start, room.width)), line = CTTypesetterCreateLine(typesetter, CFRange(location: start, length: count))
+            lines.append((line, CTLineGetTypographicBounds(line, nil, nil, nil)))
+            start += count
+        }
+        let bounds = CGSize(width: lines.map(\.width).max() ?? 0, height: CGFloat(lines.count) * row)
         let pad = size * 0.45, w = ceil(bounds.width) + pad * 2, h = ceil(bounds.height) + pad
         guard let ctx = CGContext(data: nil, width: Int(w), height: Int(h), bitsPerComponent: 8, bytesPerRow: 0, space: CGColorSpace(name: CGColorSpace.sRGB)!,
                                   bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return nil }
@@ -222,13 +269,16 @@ private final class TextPainter: @unchecked Sendable {
             ctx.addPath(CGPath(roundedRect: CGRect(x: 0, y: 0, width: CGFloat(Int(w)), height: CGFloat(Int(h))), cornerWidth: size * 0.3, cornerHeight: size * 0.3, transform: nil))
             ctx.fillPath()
         }
-        NSGraphicsContext.saveGraphicsState()
-        NSGraphicsContext.current = NSGraphicsContext(cgContext: ctx, flipped: false)
-        string.draw(with: CGRect(x: pad, y: pad / 2, width: ceil(bounds.width), height: ceil(bounds.height)), options: options)
-        NSGraphicsContext.restoreGraphicsState()
-        let image = ctx.makeImage().map { CIImage(cgImage: $0) }
-        if cache.count > 300 { cache.removeAll() }
-        cache[key] = image
+        // 没有底色时靠阴影和画面分开
+        if !filled { ctx.setShadow(offset: CGSize(width: 0, height: -size * 0.03), blur: size * 0.14, color: CGColor(gray: 0, alpha: 0.75)) }
+        for (i, item) in lines.enumerated() {
+            let shown = item.width - CTLineGetTrailingWhitespaceWidth(item.line)   // 行尾的空格不参与居中
+            ctx.textPosition = CGPoint(x: pad + (ceil(bounds.width) - shown) / 2, y: pad / 2 + CGFloat(lines.count - 1 - i) * row + descent)
+            CTLineDraw(item.line, ctx)
+        }
+        guard let image = ctx.makeImage().map({ CIImage(cgImage: $0) }) else { return nil }
+        if cache.count >= Self.limit { for old in cache.sorted(by: { $0.value.used < $1.value.used }).prefix(Self.limit / 4) { cache[old.key] = nil } }
+        cache[key] = (image, clock)
         return image
     }
 }
@@ -261,7 +311,9 @@ final class RecordingLayerCompositor: NSObject, AVVideoCompositing, @unchecked S
 
     func renderContextChanged(_ newRenderContext: AVVideoCompositionRenderContext) {}
 
-    func startRequest(_ request: AVAsynchronousVideoCompositionRequest) {
+    func startRequest(_ request: AVAsynchronousVideoCompositionRequest) { autoreleasepool { compose(request) } }
+
+    private func compose(_ request: AVAsynchronousVideoCompositionRequest) {
         guard let instruction = request.videoCompositionInstruction as? Instruction, let screen = request.sourceFrame(byTrackID: instruction.screen),
               let output = request.renderContext.newPixelBuffer() else { request.finish(with: RecordingWriter.error("无法合成这一帧。")); return }
         let source = CIImage(cvPixelBuffer: screen), face = request.sourceFrame(byTrackID: instruction.camera).map { CIImage(cvPixelBuffer: $0) }
@@ -372,11 +424,11 @@ enum RecordingCompositor {
         info.needsRendering || !project.zooms.isEmpty || project.backdrop != nil || (project.showsCaptions && !project.captions.isEmpty) || !project.titles.isEmpty
     }
 
-    static func effects(for timeline: AVAsset, project: RecordingProject, info: RecordingInfo, output: Output? = nil) async throws -> AVVideoComposition? {
+    static func effects(for timeline: AVAsset, project: RecordingProject, info: RecordingInfo, output: Output? = nil, cache: RenderingCache? = nil) async throws -> AVVideoComposition? {
         let videos = try await timeline.loadTracks(withMediaType: .video)
         guard let track = videos.first else { return nil }
         let (size, rate) = try await track.load(.naturalSize, .nominalFrameRate)
-        let renderer = RecordingRenderer(project: project, info: info, size: size, limit: output?.limit ?? limit)
+        let renderer = RecordingRenderer(project: project, info: info, size: size, limit: output?.limit ?? limit, cache: cache)
         guard renderer.isNeeded || videos.count > 1 else { return nil }
         let composition: AVMutableVideoComposition
         if videos.count > 1 {

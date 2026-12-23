@@ -31,6 +31,7 @@ final class CaptureExtrasTests: XCTestCase {
         let fresh = try await ImageOutput.prepare(image, pointSize: NSSize(width: 32, height: 16))
         try FileManager.default.setAttributes([.creationDate: Date(timeIntervalSinceNow: 5)], ofItemAtPath: fresh.url.path)
 
+        ImageOutput.finishCleanup()
         let saved = await ImageOutput.storedFiles(before: now, limit: 2)
         XCTAssertEqual(saved.map { $0.file.url.lastPathComponent }, ["SnipGo-10.png", "SnipGo-20.png"])
         XCTAssertEqual(saved.first?.file.width, 64)

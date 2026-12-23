@@ -26,6 +26,11 @@ final class ScreenRuler {
 
     func show(_ snapshots: [ScreenSnapshot]) {
         guard !closed else { return }
+        guard !snapshots.isEmpty else {   // 合盖或插拔显示器的瞬间；不关掉的话下次按快捷键只会“关闭”一个看不见的标尺
+            close()
+            CopyToast.show("没有可用的显示器", success: false, near: NSEvent.mouseLocation)
+            return
+        }
         let front = NSWorkspace.shared.frontmostApplication
         previousApp = front?.processIdentifier == ProcessInfo.processInfo.processIdentifier ? nil : front
         let mouse = NSEvent.mouseLocation
@@ -67,6 +72,7 @@ final class RulerView: NSView {
     private let image: CGImage
     private let scale: CGFloat
     private var finder: EdgeFinder?
+    private var preparing: Task<EdgeFinder?, Never>?
     private(set) var live: Measure?
     private(set) var kept: [Measure] = []
     private var tolerance = 10
@@ -87,12 +93,16 @@ final class RulerView: NSView {
         canvas.autoresizingMask = [.width, .height]
         addSubview(canvas)
         // 整屏像素取出来要几十毫秒，放到后台
+        let work = Task.detached(priority: .userInitiated) { Task.isCancelled ? nil : EdgeFinder(image) }
+        preparing = work
         Task { [weak self] in
-            let finder = await Task.detached(priority: .userInitiated) { EdgeFinder(image) }.value
+            let finder = await work.value
             self?.finder = finder
             self?.refresh()
         }
     }
+
+    deinit { preparing?.cancel() }
 
     required init?(coder: NSCoder) { fatalError() }
 
@@ -154,6 +164,13 @@ final class RulerView: NSView {
         refresh()
     }
 
+    /// 按键跟着鼠标走：移到另一块屏幕后不用先点一下
+    override func mouseEntered(with event: NSEvent) {
+        guard dragStart == nil, let window, !window.isKeyWindow else { return }
+        window.makeKey()
+        window.makeFirstResponder(self)
+    }
+
     override func mouseExited(with event: NSEvent) { cursor = nil; refresh() }
 
     override func mouseDown(with event: NSEvent) {
@@ -200,8 +217,10 @@ final class RulerView: NSView {
             tolerance = min(max(tolerance + (event.keyCode == 126 ? -4 : 4), 2), 60)
             message = "灵敏度 \(tolerance <= 6 ? "高" : tolerance <= 18 ? "中" : "低")"
             refresh()
-        case 8: if let m = live { copy(m); refresh() }
-        default: super.keyDown(with: event)
+        default:
+            // 按字符判断，其他键盘布局的 C 不在同一个位置；俄文这类布局没有拉丁字母，仍按键位
+            let text = event.charactersIgnoringModifiers?.lowercased() ?? ""
+            if text == "c" || event.keyCode == 8 && !text.allSatisfy(\.isASCII) { if let m = live { copy(m); refresh() } } else { super.keyDown(with: event) }
         }
     }
 

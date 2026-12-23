@@ -39,7 +39,7 @@ final class ScrollViewportTests: XCTestCase {
                 fill(width / 2, width / 2 + 240, ((y + animation) * 77) % 241)
             }
         }
-        return PixelBufferFrame(buffer: buffer) { _ in XCTFail("不应转换整个采集缓冲区"); return nil }
+        return try XCTUnwrap(PixelBufferFrame(buffer: buffer) { _ in XCTFail("不应转换整个采集缓冲区"); return nil })
     }
 
     func testLocalAnimationDoesNotExtendScreenshot() throws {

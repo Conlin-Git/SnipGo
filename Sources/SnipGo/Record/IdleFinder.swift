@@ -63,10 +63,12 @@ enum IdleFinder {
         let reader = try AVAssetReader(asset: asset)
         reader.add(output)
         guard reader.startReading() else { throw reader.error ?? CaptionMaker.Failure("无法读取声音。") }
+        defer { reader.cancelReading() }
         var energy = [Float](repeating: 0, count: count)
-        while let sample = output.copyNextSampleBuffer() {
+        while try autoreleasepool(invoking: {
+            guard let sample = output.copyNextSampleBuffer() else { return false }
             try Task.checkCancellation()
-            guard let block = sample.dataBuffer else { continue }
+            guard let block = sample.dataBuffer else { return true }
             let first = Int((sample.presentationTimeStamp.seconds * rate).rounded())
             try block.withUnsafeMutableBytes { raw in
                 for (i, value) in raw.bindMemory(to: Float.self).enumerated() {
@@ -74,7 +76,8 @@ enum IdleFinder {
                     if slot >= 0, slot < count { energy[slot] += value * value }
                 }
             }
-        }
+            return true
+        }) {}
         if reader.status == .failed { throw reader.error ?? CaptionMaker.Failure("无法读取声音。") }
         let level = energy.map { 10 * log10(max($0 / Float(size), 1e-9)) }
         let floor = level.sorted()[count / 10], threshold = min(max(floor + 12, -50), -34)
@@ -92,11 +95,13 @@ enum IdleFinder {
         let reader = try AVAssetReader(asset: asset)
         reader.add(output)
         guard reader.startReading() else { throw reader.error ?? CaptionMaker.Failure("无法读取画面。") }
+        defer { reader.cancelReading() }
         var moving = [Bool](repeating: false, count: count), last: [Float]?, reported = 0.0
         let block = 16, columns = (w + block - 1) / block, rows = (h + block - 1) / block
-        while let sample = output.copyNextSampleBuffer() {
+        while try autoreleasepool(invoking: {
+            guard let sample = output.copyNextSampleBuffer() else { return false }
             try Task.checkCancellation()
-            guard let buffer = sample.imageBuffer else { continue }
+            guard let buffer = sample.imageBuffer else { return true }
             let time = sample.presentationTimeStamp.seconds
             var sums = [Float](repeating: 0, count: columns * rows)
             CVPixelBufferLockBaseAddress(buffer, .readOnly)
@@ -114,7 +119,8 @@ enum IdleFinder {
             }
             last = sums
             if time / length - reported > 0.02 { reported = time / length; progress(min(reported, 1)) }
-        }
+            return true
+        }) {}
         if reader.status == .failed { throw reader.error ?? CaptionMaker.Failure("无法读取画面。") }
         return moving
     }

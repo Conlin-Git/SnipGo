@@ -90,12 +90,17 @@ enum ControlSocket {
         let fd = socket(AF_UNIX, SOCK_STREAM, 0)
         guard fd >= 0 else { throw ControlError("无法创建连接。") }
         defer { close(fd) }
-        var on: Int32 = 1
+        // SnipGo 卡住时不能一直等。录屏要等录完，GIF 还要转换，按时长放宽
+        let seconds = request.seconds.flatMap { $0.isFinite ? $0 : nil } ?? 0
+        let limit = request.command == .record ? 600 + min(max(seconds, 0), 600) * 3 : 120
+        var on: Int32 = 1, sending = timeval(tv_sec: 10, tv_usec: 0), waiting = timeval(tv_sec: Int(limit), tv_usec: 0)
         setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &on, socklen_t(MemoryLayout<Int32>.size))
+        setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &sending, socklen_t(MemoryLayout<timeval>.size))
+        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &waiting, socklen_t(MemoryLayout<timeval>.size))
         guard try withAddress(path, { connect(fd, $0, $1) }) == 0 else {
             throw ControlError("连接不上 SnipGo。请先打开 SnipGo，并在 偏好设置 › 命令行和 AI 中打开「允许命令行和 AI 客户端截图」。")
         }
-        guard write(try JSONEncoder().encode(request) + Data([10]), to: fd), let line = readLine(fd) else { throw ControlError("SnipGo 没有返回结果，可能已经退出。") }
+        guard write(try JSONEncoder().encode(request) + Data([10]), to: fd), let line = readLine(fd) else { throw ControlError("SnipGo 没有返回结果，可能已经退出或没有响应。") }
         let reply = try JSONDecoder().decode(ControlReply.self, from: line)
         if let error = reply.error { throw ControlError(error) }
         return reply

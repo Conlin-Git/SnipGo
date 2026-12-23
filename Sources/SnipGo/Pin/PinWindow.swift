@@ -16,8 +16,10 @@ enum PinManager {
     ///   - remember: 是否加入最近截图
     static func pin(_ image: CGImage, frame: NSRect, pointSize: NSSize, lossless: Bool = false, remember: Bool = true,
                     edit: EditSource? = nil) {
-        let screen = NSScreen.screens.first { $0.frame.intersects(frame) } ?? NSScreen.main ?? NSScreen.screens[0]
-        let visible = screen.visibleFrame
+        guard pointSize.width > 0, pointSize.height > 0 else { return }
+        // 合盖、插拔显示器的瞬间可能一块屏幕都没有；图不能丢，先按原位置钉着，屏幕回来后照常显示
+        let screen = NSScreen.screens.first { $0.frame.intersects(frame) } ?? NSScreen.main ?? NSScreen.screens.first
+        let visible = screen?.visibleFrame ?? NSRect(origin: frame.origin, size: NSSize(width: 1440, height: 900))
         // 太大的图（如长图）先缩小到屏幕内
         let fit = min(1, (visible.height * 0.9) / pointSize.height, (visible.width * 0.9) / pointSize.width)
         var rect = NSRect(x: frame.minX, y: frame.maxY - pointSize.height * fit,
@@ -120,10 +122,10 @@ final class PinWindow: NSPanel {
         }
     }
 
+    /// 历史里已有的文件。没有时返回 nil，由复制和保存直接编码，不必先写一份临时文件再删掉
     private func preparedFile() async -> CaptureFile? {
         if let captureFile { return captureFile }
-        if let preparingFile { return await preparingFile.value }
-        return try? await ImageOutput.prepare(image, pointSize: baseSize)
+        return await preparingFile?.value
     }
 
     func copyImage() {
@@ -244,7 +246,7 @@ final class PinView: NSView {
     }
 
     override func magnify(with event: NSEvent) {
-        pinWindow?.zoom(by: 1 + event.magnification, anchor: NSEvent.mouseLocation)
+        pinWindow?.zoom(by: max(0.1, 1 + event.magnification), anchor: NSEvent.mouseLocation)
     }
 
     override func keyDown(with event: NSEvent) {

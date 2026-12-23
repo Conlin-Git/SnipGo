@@ -8,22 +8,20 @@ final class HotKeyCenter {
     private var refs: [UInt32: EventHotKeyRef] = [:]
     private var handlers: [UInt32: () -> Void] = [:]
     private var installed = false
-    private let signature: OSType = 0x534E_4750 // 'SNGP'
+    private static let signature: OSType = 0x534E_4750 // 'SNGP'
 
     private func installIfNeeded() {
         guard !installed else { return }
-        installed = true
         var spec = EventTypeSpec(eventClass: OSType(kEventClassKeyboard), eventKind: UInt32(kEventHotKeyPressed))
-        InstallEventHandler(GetApplicationEventTarget(), { _, event, _ -> OSStatus in
+        installed = InstallEventHandler(GetApplicationEventTarget(), { _, event, _ -> OSStatus in
             var hk = EventHotKeyID()
             let status = GetEventParameter(event, EventParamName(kEventParamDirectObject), EventParamType(typeEventHotKeyID),
                                            nil, MemoryLayout<EventHotKeyID>.size, nil, &hk)
-            if status == noErr {
-                let id = hk.id
-                DispatchQueue.main.async { HotKeyCenter.shared.fire(id) }
-            }
+            guard status == noErr, hk.signature == HotKeyCenter.signature else { return OSStatus(eventNotHandledErr) }
+            let id = hk.id
+            DispatchQueue.main.async { HotKeyCenter.shared.fire(id) }
             return noErr
-        }, 1, &spec, nil, nil)
+        }, 1, &spec, nil, nil) == noErr
     }
 
     private func fire(_ id: UInt32) {
@@ -37,7 +35,7 @@ final class HotKeyCenter {
         unregister(id: id)
         var ref: EventHotKeyRef?
         let status = RegisterEventHotKey(shortcut.keyCode, shortcut.carbonModifiers,
-                                         EventHotKeyID(signature: signature, id: id),
+                                         EventHotKeyID(signature: Self.signature, id: id),
                                          GetApplicationEventTarget(), 0, &ref)
         guard status == noErr, let ref else { return false }
         refs[id] = ref

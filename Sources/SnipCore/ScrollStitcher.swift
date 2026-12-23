@@ -52,6 +52,8 @@ public final class ScrollStitcher: @unchecked Sendable {
     private var looseStrips = 0
     private var rejected = 0
     private var initialFooter = 0
+    /// 最近一帧逐行看都和上一次接上的画面一样。整行内容只要动了就不算，包括只有一小块在横着滚
+    public private(set) var isStill = false
 
     /// 行匹配阈值：各列块平均亮度差的均值
     private let rowThreshold: Float = 1.5
@@ -78,6 +80,7 @@ public final class ScrollStitcher: @unchecked Sendable {
 
     @discardableResult
     public func process(_ frame: StitchFrame) -> Result {
+        isStill = false
         guard frame.width > 0, frame.height > 0 else { return .rejected }
         if head != nil, totalHeight >= heightLimit { return .limitReached }
         guard head == nil || (frame.width == frameWidth && frame.height == frameHeight) else { return .rejected }
@@ -105,17 +108,28 @@ public final class ScrollStitcher: @unchecked Sendable {
             // 完全相同 → 没滚动
             var same = true
             for i in 0..<H where rowDiff(prev, i, feats, i) >= rowThreshold { same = false; break }
-            if same { return .unchanged }
+            if same { isStill = true; return .unchanged }
             (top, bottom) = detectFixed(prev, feats)
         }
 
         if rejected >= 2 && stripRows > 0 {
             let candidate = detectFixed(prev, feats)
-            top = candidate.0
-            bottom = candidate.1
+            // 上下各三分之一都没动，是中间有动画，不是多出来的固定栏
+            if candidate.0 < H / 3 || candidate.1 < H / 3 {
+                (top, bottom) = candidate
+            }
         }
-        let offset = findOffset(prev, feats, top: top, bottom: bottom)
-            ?? contentOffset(prev, feats, top: top, bottom: bottom)
+        var offset = findOffset(prev, feats, top: top, bottom: bottom)
+        if offset == nil {
+            offset = contentOffset(prev, feats, top: top, bottom: bottom)
+            // 滚到一半才出现的吸顶、吸底栏会让整行对不上。认出来后按固定栏处理，否则吸底栏会跟着每一段重复拼进去
+            if let dy = offset, dy > 0, stripRows > 0, rejected < 2 {
+                let fixed = detectFixed(prev, feats)
+                if fixed.0 + fixed.1 <= H / 3 {
+                    (top, bottom) = (max(top, fixed.0), max(bottom, fixed.1))
+                }
+            }
+        }
         guard let dy = offset else {
             rejected += 1
             return .rejected
@@ -123,7 +137,10 @@ public final class ScrollStitcher: @unchecked Sendable {
         if dy == 0 { return .unchanged }
 
         let end = H - bottom
-        let previousFooter = stripRows == 0 ? bottom : fixedBottom
+        // 吸底栏比之前高，说明上一段末尾这几行就是它（两帧里位置和内容都一样），撤下来从这一帧重新接。
+        // 就算其实是普通内容，重新接上的也是同样的行
+        let isFirst = stripRows == 0, baked = isFirst ? 0 : max(0, bottom - fixedBottom)
+        let previousFooter = isFirst ? bottom : fixedBottom + baked
         let newRows = dy + previousFooter - bottom
         let add = min(newRows, heightLimit - totalHeight + previousFooter - bottom)
         guard add > 0, end >= newRows else {
@@ -139,7 +156,8 @@ public final class ScrollStitcher: @unchecked Sendable {
             footer = nextFooter
         } else { footer = nil }
         rejected = 0
-        if stripRows == 0 { initialFooter = bottom }
+        removeTail(baked)
+        if isFirst { initialFooter = bottom }
         fixedTop = top
         fixedBottom = bottom
         strips.append(strip)
@@ -153,13 +171,28 @@ public final class ScrollStitcher: @unchecked Sendable {
         return totalHeight == heightLimit ? .limitReached : .appended(add)
     }
 
+    /// 撤下已经拼好的最后几行
+    private func removeTail(_ rows: Int) {
+        guard rows > 0 else { return }
+        var rows = rows
+        while rows > 0, let last = strips.popLast() {
+            looseStrips = max(0, looseStrips - 1)
+            stripRows -= min(rows, last.height)
+            if last.height > rows, let kept = last.cropping(to: CGRect(x: 0, y: 0, width: last.width, height: last.height - rows)) {
+                strips.append(kept)
+                looseStrips += 1
+            }
+            rows -= min(rows, last.height)
+        }
+        // 首帧之后的都撤完了还不够，首帧也少取几行
+        if rows > 0 { initialFooter += rows; (thumbs, thumbRows) = ([], 0) }
+        while thumbRows > stripRows, thumbs.count > 1 { thumbRows -= thumbs.removeLast().rows }
+    }
+
     private func compactTail() {
         let tail = strips.suffix(looseStrips)
         var y = tail.reduce(0) { $0 + $1.height }
-        guard let space = head?.colorSpace, y * frameWidth < 16_000_000,
-              let ctx = CGContext(data: nil, width: frameWidth, height: y, bitsPerComponent: 8, bytesPerRow: 0,
-                space: space, bitmapInfo: CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue)
-        else { return }
+        guard y * frameWidth < 16_000_000, let ctx = canvas(frameWidth, y) else { return }
         ctx.interpolationQuality = .none
         ctx.setBlendMode(.copy)
         for image in tail {
@@ -171,79 +204,153 @@ public final class ScrollStitcher: @unchecked Sendable {
 
     // MARK: - 合成
 
-    /// 合成完整长图；scale < 1 时生成缩略预览。
-    public func compose(scale: CGFloat = 1) -> CGImage? {
-        guard let head else { return nil }
-        let total = totalHeight
-        let outW = max(1, Int((CGFloat(frameWidth) * scale).rounded()))
-        let outH = max(1, Int((CGFloat(total) * scale).rounded()))
-        let space = head.colorSpace ?? CGColorSpace(name: CGColorSpace.sRGB)!
-        guard let ctx = CGContext(data: nil, width: outW, height: outH, bitsPerComponent: 8, bytesPerRow: 0,
-                                  space: space, bitmapInfo: CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue)
-            ?? CGContext(data: nil, width: outW, height: outH, bitsPerComponent: 8, bytesPerRow: 0,
-                         space: CGColorSpace(name: CGColorSpace.sRGB)!,
-                         bitmapInfo: CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue)
-        else { return nil }
-        ctx.interpolationQuality = scale < 1 ? .medium : .none
+    /// 与首帧同一色彩空间的画布；有的显示器色彩空间不能直接画，改用 sRGB
+    private func canvas(_ width: Int, _ height: Int) -> CGContext? {
+        head?.colorSpace.flatMap { CGImage.bitmap(width, height, $0) } ?? CGImage.bitmap(width, height, CGColorSpace(name: CGColorSpace.sRGB)!)
+    }
 
+    /// 首帧去掉吸底的部分
+    private var top: CGImage? { stripRows == 0 ? head : head?.cropping(to: CGRect(x: 0, y: 0, width: frameWidth, height: frameHeight - initialFooter)) }
+
+    /// 合成完整长图；scale < 1 时缩小。transposed 时沿对角线翻转着画，横向长图不用先拼好再转，少占几份整图的内存
+    public func compose(scale: CGFloat = 1, transposed: Bool = false) -> CGImage? {
+        guard let top else { return nil }
+        let pieces = stripRows == 0 ? [top] : [top] + strips + [footer].compactMap { $0 }
+        return render(pieces.map { ($0, $0.height) }, width: max(1, Int((CGFloat(frameWidth) * scale).rounded())), height: max(1, Int((CGFloat(totalHeight) * scale).rounded())),
+                      smooth: scale < 1, transposed: transposed)
+    }
+
+    /// 从上到下画各段；rows 为它对应的原图行数
+    private func render(_ pieces: [(image: CGImage, rows: Int)], width: Int, height: Int, smooth: Bool, transposed: Bool = false) -> CGImage? {
+        guard let ctx = transposed ? canvas(height, width) : canvas(width, height) else { return nil }
+        ctx.interpolationQuality = smooth ? .medium : .none
+        if transposed { ctx.concatenate(CGAffineTransform(a: 0, b: -1, c: -1, d: 0, tx: CGFloat(height), ty: CGFloat(width))) }
         // 从顶部累计源图行数，共享取整后的目标边界，避免相邻条带各自覆盖半个像素。
+        let total = pieces.reduce(0) { $0 + $1.rows }
         var sourceEnd = 0
         var targetEnd = 0
-        func draw(_ img: CGImage) {
-            sourceEnd += img.height
+        for (image, rows) in pieces {
+            sourceEnd += rows
             let start = targetEnd
-            targetEnd = (sourceEnd * outH + total / 2) / total
-            guard targetEnd > start else { return }
-            ctx.draw(img, in: CGRect(x: 0, y: outH - targetEnd, width: outW, height: targetEnd - start))
-        }
-        if stripRows == 0 {
-            draw(head)
-        } else {
-            let headRows = frameHeight - initialFooter
-            if let top = head.cropping(to: CGRect(x: 0, y: 0, width: frameWidth, height: headRows)) {
-                draw(top)
-            }
-            strips.forEach(draw)
-            if let footer { draw(footer) }
+            targetEnd = (sourceEnd * height + total / 2) / total
+            guard targetEnd > start else { continue }
+            ctx.draw(image, in: CGRect(x: 0, y: height - targetEnd, width: width, height: targetEnd - start))
         }
         return ctx.makeImage()
+    }
+
+    /// 已经接好的部分缩小后的样子，依次为首帧和之后各段
+    private var thumbs: [(image: CGImage, rows: Int)] = []
+    private var thumbScale: CGFloat = 0
+    /// thumbs 盖到了第几行新内容
+    private var thumbRows = 0
+
+    /// 实时预览。接好的内容不会再变，缩小一次就留着，之后只处理新接上的，图再长也不会越来越慢。
+    public func preview(scale: CGFloat, maxHeight: CGFloat, transposed: Bool = false) -> CGImage? {
+        guard let top else { return nil }
+        let fit = min(scale, maxHeight / CGFloat(totalHeight))
+        guard scale < 1, stripRows > 0 else { return compose(scale: fit, transposed: transposed) }
+        let width = max(1, Int((CGFloat(frameWidth) * scale).rounded()))
+        func shrink(_ pieces: [CGImage]) -> Bool {
+            let rows = pieces.reduce(0) { $0 + $1.height }
+            guard rows > 0, let image = render(pieces.map { ($0, $0.height) }, width: width, height: max(1, Int((CGFloat(rows) * scale).rounded(.up))), smooth: true) else { return false }
+            thumbs.append((image, rows))
+            return true
+        }
+        if thumbScale != scale || thumbs.isEmpty {
+            (thumbs, thumbRows, thumbScale) = ([], 0, scale)
+            guard shrink([top]) else { return compose(scale: fit, transposed: transposed) }
+        }
+        var row = 0, fresh: [CGImage] = []
+        for strip in strips {
+            defer { row += strip.height }
+            guard row + strip.height > thumbRows else { continue }
+            let done = max(0, thumbRows - row)   // 几条合并成一条后，前面一截可能已经缩过
+            guard let part = done == 0 ? strip : strip.cropping(to: CGRect(x: 0, y: done, width: strip.width, height: strip.height - done)) else { return compose(scale: fit, transposed: transposed) }
+            fresh.append(part)
+        }
+        if !fresh.isEmpty {
+            guard shrink(fresh) else { return compose(scale: fit, transposed: transposed) }
+            thumbRows = stripRows
+        }
+        return render(thumbs + [footer].compactMap { $0.map { ($0, $0.height) } }, width: max(1, Int((CGFloat(frameWidth) * fit).rounded())),
+                      height: max(1, Int((CGFloat(totalHeight) * fit).rounded())), smooth: true, transposed: transposed)
     }
 
     // MARK: - 特征与匹配
 
     static func extract(_ frame: StitchFrame, detailThreshold: Float) -> Features {
+        if let frame = frame as? TransposedFrame { return extract(columnsOf: frame.source, detailThreshold: detailThreshold) }
         let W = frame.width, H = frame.height
         let B = Features.blocks
         var values = [Float](repeating: 0, count: H * B)
         var detail = [Bool](repeating: false, count: H)
-        let step = W > 800 ? 3 : 2
-        let samplesPerRow = (W + step - 1) / step
-        let columns = (0..<samplesPerRow).map { $0 * step * B / W }
-        var counts = [Float](repeating: 0, count: B)
-        for column in columns { counts[column] += 1 }
+        let (step, columns, counts) = sampling(W)
         frame.withBGRA { base, bpr in
-            for y in 0..<H {
-                let row = base + y * bpr
-                var prevL: Int = -1
-                var edge = 0
-                var samples = 0
-                var x = 0
-                while x < W {
-                    let p = row + x * 4
-                    let l = (Int(p[2]) * 77 + Int(p[1]) * 150 + Int(p[0]) * 29) >> 8
-                    values[y * B + columns[samples]] += Float(l)
-                    if prevL >= 0 { edge += abs(l - prevL) }
-                    prevL = l
-                    samples += 1
-                    x += step
+            values.withUnsafeMutableBufferPointer { values in columns.withUnsafeBufferPointer { columns in
+                for y in 0..<H {
+                    let row = base + y * bpr, out = values.baseAddress! + y * B
+                    var prevL: Int = -1
+                    var edge = 0
+                    var samples = 0
+                    var x = 0
+                    while x < W {
+                        let l = luma(row + x * 4)
+                        out[columns[samples]] += Float(l)
+                        if prevL >= 0 { edge += abs(l - prevL) }
+                        prevL = l
+                        samples += 1
+                        x += step
+                    }
+                    for b in 0..<B {
+                        if counts[b] > 0 { out[b] /= counts[b] }
+                    }
+                    detail[y] = samples > 1 && Float(edge) / Float(samples - 1) > detailThreshold
                 }
-                for b in 0..<B {
-                    if counts[b] > 0 { values[y * B + b] /= counts[b] }
-                }
-                detail[y] = samples > 1 && Float(edge) / Float(samples - 1) > detailThreshold
-            }
+            } }
         }
         return Features(rows: H, values: values, detail: detail)
+    }
+
+    @inline(__always)
+    private static func luma(_ p: UnsafePointer<UInt8>) -> Int { (Int(p[2]) * 77 + Int(p[1]) * 150 + Int(p[0]) * 29) >> 8 }
+
+    /// 一行里隔几个像素取一点，各点归到哪个列块，每个列块有几点
+    private static func sampling(_ width: Int) -> (step: Int, columns: [Int], counts: [Float]) {
+        let step = width > 800 ? 3 : 2
+        let columns = (0..<(width + step - 1) / step).map { $0 * step * Features.blocks / width }
+        var counts = [Float](repeating: 0, count: Features.blocks)
+        for column in columns { counts[column] += 1 }
+        return (step, columns, counts)
+    }
+
+    /// 翻转后的帧的特征。翻转后的一行是原图的一列，按原图逐行读，不用先翻转整帧；取的点和结果都与翻转后再算相同
+    private static func extract(columnsOf source: StitchFrame, detailThreshold: Float) -> Features {
+        let W = source.height, H = source.width, B = Features.blocks
+        var values = [Float](repeating: 0, count: H * B)
+        let (step, columns, counts) = sampling(W)
+        var previous = [Int](repeating: 0, count: H), edges = previous, sums = [Float](repeating: 0, count: H)
+        source.withBGRA { base, bpr in
+            values.withUnsafeMutableBufferPointer { values in previous.withUnsafeMutableBufferPointer { previous in
+                edges.withUnsafeMutableBufferPointer { edges in sums.withUnsafeMutableBufferPointer { sums in
+                    for (sample, block) in columns.enumerated() {
+                        let row = base + sample * step * bpr
+                        for y in 0..<H {
+                            let l = luma(row + y * 4)
+                            sums[y] += Float(l)
+                            if sample > 0 { edges[y] += abs(l - previous[y]) }
+                            previous[y] = l
+                        }
+                        guard sample == columns.count - 1 || columns[sample + 1] != block else { continue }
+                        for y in 0..<H {
+                            values[y * B + block] = sums[y] / counts[block]
+                            sums[y] = 0
+                        }
+                    }
+                } }
+            } }
+        }
+        return Features(rows: H, values: values, detail: edges.map { columns.count > 1 && Float($0) / Float(columns.count - 1) > detailThreshold })
     }
 
     @inline(__always)
@@ -433,7 +540,11 @@ public struct PixelBufferFrame: StitchFrame {
     public let buffer: CVPixelBuffer
     let makeImage: (CVPixelBuffer) -> CGImage?
 
-    public init(buffer: CVPixelBuffer, makeImage: @escaping (CVPixelBuffer) -> CGImage?) {
+    /// 不是 BGRA，或者读不到像素时返回 nil
+    public init?(buffer: CVPixelBuffer, makeImage: @escaping (CVPixelBuffer) -> CGImage?) {
+        guard CVPixelBufferGetPixelFormatType(buffer) == kCVPixelFormatType_32BGRA, CVPixelBufferLockBaseAddress(buffer, .readOnly) == kCVReturnSuccess else { return nil }
+        defer { CVPixelBufferUnlockBaseAddress(buffer, .readOnly) }
+        guard CVPixelBufferGetBaseAddress(buffer) != nil else { return nil }
         self.buffer = buffer
         self.makeImage = makeImage
     }
@@ -469,39 +580,39 @@ public struct PixelBufferFrame: StitchFrame {
     }
 }
 
-/// 沿对角线翻转的帧：左右滚动变成上下滚动，可以用同一套拼接
+/// 沿对角线翻转的帧：左右滚动变成上下滚动，可以用同一套拼接。只翻转真正要取的那一条，不翻转整帧
 public struct TransposedFrame: StitchFrame {
     public let width: Int
     public let height: Int
-    private let pixels: [UInt32]
+    let source: StitchFrame
     private let space: CGColorSpace
 
     public init(_ frame: StitchFrame, colorSpace: CGColorSpace? = nil) {
-        let w = frame.width, h = frame.height
-        width = h
-        height = w
+        width = frame.height
+        height = frame.width
+        source = frame
         space = colorSpace ?? CGColorSpace(name: CGColorSpace.sRGB)!
-        pixels = frame.withBGRA { source, stride in Self.transpose(UnsafeRawPointer(source), stride: stride, width: w, height: h) }
     }
 
-    /// 分块处理，避免逐列跳读内存
-    static func transpose(_ source: UnsafeRawPointer, stride: Int, width w: Int, height h: Int) -> [UInt32] {
-        [UInt32](unsafeUninitializedCapacity: w * h) { out, count in
-            let target = out.baseAddress!, block = 32
-            for top in Swift.stride(from: 0, to: h, by: block) {
-                for left in Swift.stride(from: 0, to: w, by: block) {
-                    for y in top..<min(top + block, h) {
-                        let row = (source + y * stride).assumingMemoryBound(to: UInt32.self)
-                        for x in left..<min(left + block, w) { target[x * h + y] = row[x] }
-                    }
+    /// 把 w × h 的画面翻转成 h × w。分块处理，避免逐列跳读内存
+    static func transpose(_ source: UnsafeRawPointer, stride: Int, width w: Int, height h: Int, to target: UnsafeMutableRawPointer, stride targetStride: Int) {
+        let block = 32
+        for top in Swift.stride(from: 0, to: h, by: block) {
+            for left in Swift.stride(from: 0, to: w, by: block) {
+                for y in top..<min(top + block, h) {
+                    let row = (source + y * stride).assumingMemoryBound(to: UInt32.self)
+                    for x in left..<min(left + block, w) { (target + x * targetStride).assumingMemoryBound(to: UInt32.self)[y] = row[x] }
                 }
             }
-            count = w * h
         }
     }
 
     public func withBGRA<R>(_ body: (UnsafePointer<UInt8>, Int) -> R) -> R {
-        pixels.withUnsafeBytes { body($0.bindMemory(to: UInt8.self).baseAddress!, width * 4) }
+        var pixels = [UInt32](repeating: 0, count: width * height)
+        return pixels.withUnsafeMutableBytes { raw in
+            if let target = raw.baseAddress { source.withBGRA { Self.transpose($0, stride: $1, width: height, height: width, to: target, stride: width * 4) } }
+            return body(raw.bindMemory(to: UInt8.self).baseAddress!, width * 4)
+        }
     }
 
     public func makeCGImage() -> CGImage? { makeCGImage(in: CGRect(x: 0, y: 0, width: width, height: height)) }
@@ -510,9 +621,8 @@ public struct TransposedFrame: StitchFrame {
         guard rect == rect.integral, !rect.isEmpty, CGRect(x: 0, y: 0, width: width, height: height).contains(rect) else { return nil }
         let w = Int(rect.width), h = Int(rect.height)
         guard let ctx = CGImage.bitmap(w, h, space), let dest = ctx.data else { return nil }
-        pixels.withUnsafeBytes { source in
-            for row in 0..<h { memcpy(dest + row * ctx.bytesPerRow, source.baseAddress! + ((Int(rect.minY) + row) * width + Int(rect.minX)) * 4, w * 4) }
-        }
+        // 翻转后的第 y 行是原图的第 y 列
+        source.withBGRA { Self.transpose($0 + Int(rect.minX) * $1 + Int(rect.minY) * 4, stride: $1, width: h, height: w, to: dest, stride: ctx.bytesPerRow) }
         return ctx.makeImage()
     }
 }
@@ -531,8 +641,8 @@ public struct CGImageFrame: StitchFrame {
         data.withUnsafeMutableBytes { raw in
             let ctx = CGContext(data: raw.baseAddress, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w * 4,
                                 space: CGColorSpace(name: CGColorSpace.sRGB)!,
-                                bitmapInfo: CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue)!
-            ctx.draw(image, in: CGRect(x: 0, y: 0, width: w, height: h))
+                                bitmapInfo: CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue)
+            ctx?.draw(image, in: CGRect(x: 0, y: 0, width: w, height: h))
         }
         bytes = data
     }
@@ -558,10 +668,7 @@ extension CGImage {
         let space = colorSpace.flatMap { $0.model == .rgb ? $0 : nil } ?? CGColorSpace(name: CGColorSpace.sRGB)!
         guard let input = Self.bitmap(width, height, space), let source = input.data, let output = Self.bitmap(height, width, space), let dest = output.data else { return nil }
         input.draw(self, in: CGRect(x: 0, y: 0, width: width, height: height))
-        let pixels = TransposedFrame.transpose(source, stride: input.bytesPerRow, width: width, height: height)
-        pixels.withUnsafeBytes { raw in
-            for row in 0..<width { memcpy(dest + row * output.bytesPerRow, raw.baseAddress! + row * height * 4, height * 4) }
-        }
+        TransposedFrame.transpose(source, stride: input.bytesPerRow, width: width, height: height, to: dest, stride: output.bytesPerRow)
         return output.makeImage()
     }
 

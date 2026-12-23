@@ -49,6 +49,7 @@ final class EditHistoryTests: XCTestCase {
         XCTAssertEqual(SmartEditTests.rgba(source.base).bytes, SmartEditTests.rgba(base).bytes, "底图无损")
         XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: root.path).count, 3)
         file = nil
+        ImageOutput.finishCleanup()
         XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: root.path), [], "截图移出历史时，未打码的底图必须一起删除")
     }
 

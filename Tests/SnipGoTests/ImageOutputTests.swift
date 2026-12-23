@@ -80,10 +80,12 @@ final class ImageOutputTests: XCTestCase {
             XCTAssertLessThanOrEqual(max(capture.preview.width, capture.preview.height), 224)
         }
 
+        ImageOutput.finishCleanup()
         XCTAssertEqual(history.entries.map { $0.file.url }, Array(urls.suffix(2).reversed()))
         XCTAssertTrue(urls.prefix(3).allSatisfy { !FileManager.default.fileExists(atPath: $0.path) })
         XCTAssertTrue(urls.suffix(2).allSatisfy { FileManager.default.fileExists(atPath: $0.path) })
         history.clear()
+        ImageOutput.finishCleanup()
         XCTAssertTrue(urls.allSatisfy { !FileManager.default.fileExists(atPath: $0.path) })
     }
 

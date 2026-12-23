@@ -21,16 +21,16 @@ final class ControlServer {
     func start() {
         guard listener == nil else { return }
         let path = ControlSocket.path
-        try? FileManager.default.createDirectory(atPath: (path as NSString).deletingLastPathComponent, withIntermediateDirectories: true)
+        try? FileManager.default.createDirectory(atPath: (path as NSString).deletingLastPathComponent, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         unlink(path)   // 上次异常退出留下的
         let fd = socket(AF_UNIX, SOCK_STREAM, 0)
         guard fd >= 0 else { return }
-        let old = umask(0o177)   // 套接字只有当前用户能读写
+        // 套接字只有当前用户能读写。umask 是整个进程共用的，改它会影响别的线程正在建的文件；先改权限再 listen，中间也没有人连得上
         let bound = (try? ControlSocket.withAddress(path) { bind(fd, $0, $1) }) == 0
-        umask(old)
-        guard bound, listen(fd, 8) == 0 else {
-            close(fd)
+        guard bound, chmod(path, 0o600) == 0, listen(fd, 8) == 0 else {
             NSLog("SnipGo: 无法启动命令行服务（%d）", errno)
+            close(fd)
+            if bound { unlink(path) }
             return
         }
         self.path = path
@@ -60,39 +60,55 @@ final class ControlServer {
         private var finished = false
         private var onClose: (@MainActor () -> Void)?
         private var watcher: DispatchSourceRead?
+        /// 还在用 fd 的有几处：回写结果，以及监听断开。都用完才能关闭，否则这个编号会被新连接占用，关到别人头上
+        private var users = 1
 
         init(_ fd: Int32) { self.fd = fd }
 
-        /// 对方提前断开（比如按了 ⌃C）时回调一次
+        /// 对方提前断开（比如按了 ⌃C）时回调一次；再次调用换掉回调
         func whenClosed(_ action: @escaping @MainActor () -> Void) {
-            lock.withLock { onClose = action }
-            let source = DispatchSource.makeReadSource(fileDescriptor: fd, queue: .global())
-            source.setEventHandler { [weak self] in
-                guard let self else { return }
-                var byte: UInt8 = 0
-                guard recv(self.fd, &byte, 1, MSG_PEEK) <= 0 else { return }
-                source.cancel()
-                let action = self.lock.withLock { self.finished ? nil : self.onClose }
-                if let action { Task { @MainActor in action() } }
+            lock.withLock {
+                guard !finished else { return }
+                onClose = action
+                guard watcher == nil else { return }
+                let source = DispatchSource.makeReadSource(fileDescriptor: fd, queue: .global())
+                source.setEventHandler { [weak self] in self?.readable() }
+                source.setCancelHandler { [self] in release() }
+                users += 1
+                watcher = source
+                source.resume()
             }
-            source.resume()
-            watcher = source
+        }
+
+        /// 只关心对方有没有断开。请求之后多发来的内容读掉不管，留着会让系统不停地通知有数据可读
+        private func readable() {
+            var byte: UInt8 = 0
+            let count = recv(fd, &byte, 1, 0)
+            guard count == 0 || count < 0 && errno != EAGAIN && errno != EINTR else { return }
+            let (source, action) = lock.withLock { (watcher, finished ? nil : onClose) }
+            source?.cancel()
+            if let action { Task { @MainActor in action() } }
         }
 
         func finish(_ reply: ControlReply) {
-            lock.withLock { finished = true }
-            watcher?.cancel()
+            let source = lock.withLock { finished = true; onClose = nil; return watcher }
+            source?.cancel()
             // 对方可能迟迟不读，不能在主线程上等
-            DispatchQueue.global(qos: .userInitiated).async { [fd] in
+            DispatchQueue.global(qos: .userInitiated).async { [self] in
                 if let data = try? JSONEncoder().encode(reply) { _ = ControlSocket.write(data + Data([10]), to: fd) }
-                close(fd)
+                release()
             }
+        }
+
+        private func release() {
+            if lock.withLock({ users -= 1; return users == 0 }) { close(fd) }
         }
     }
 
     private nonisolated static func serve(_ fd: Int32, _ server: ControlServer?) {
         var on: Int32 = 1, timeout = timeval(tv_sec: 10, tv_usec: 0)
-        setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &on, socklen_t(MemoryLayout<Int32>.size))
+        // 对方已经断开时这一步会失败，之后再往里写，系统会用 SIGPIPE 结束整个应用
+        guard setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &on, socklen_t(MemoryLayout<Int32>.size)) == 0 else { close(fd); return }
         setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size))
         setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size))
         DispatchQueue.global(qos: .userInitiated).async {
@@ -209,6 +225,7 @@ enum ControlActions {
             }
             disconnected { RecordingSession.stopCurrent() }
         }
+        disconnected {}   // 已经录完，之后对方断开不能停掉别的录屏
         var result = video
         if request.gif == true {
             result = video.deletingPathExtension().appendingPathExtension("gif")

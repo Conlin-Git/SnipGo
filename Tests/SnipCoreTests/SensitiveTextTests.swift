@@ -46,6 +46,18 @@ final class SensitiveTextTests: XCTestCase {
         }
     }
 
+    /// 字段名、占位值、数量和算式不遮；真正的密钥一个不漏
+    func testFieldNamesAndCountsAreNotSecrets() {
+        for text in ["pk_user_subscription_id", "SELECT pk_customer_order_items FROM t", "max_token: 4096", "total_token=15234", "maxToken: 8192", "password: null", "password: undefined,", "token = false;", "secret: none",
+                     "0000-0000-0000-0000", "1111 1111 1111 1111", "5+100 200 300 400"] { XCTAssertEqual(found(text), [], text) }
+        for (text, value) in [("sk-proj-a8F3k2L9d0S1a8f3", "sk-proj-a8F3k2L9d0S1a8f3"), ("pk_live_51HxYzAbCdEfGhIjKl", "pk_live_51HxYzAbCdEfGhIjKl"), ("SK-ABCDEF0123456789XY", "SK-ABCDEF0123456789XY"),
+                              ("access_token: a8f3k2l9d0s1", "a8f3k2l9d0s1"), ("refreshToken=abcd-efgh", "abcd-efgh"), ("验证码：482913", "482913"), ("password: 123456", "123456"), ("token: 482913", "482913"),
+                              ("password: nullify9", "nullify9"), ("admin_token: s3cr3tvalue", "s3cr3tvalue"), ("ADMIN_TOKEN=abcd1234efgh", "abcd1234efgh"), ("adminToken = Xy12345678", "Xy12345678"),
+                              ("INPUT_TOKEN=ab12cd34", "ab12cd34"), (#""admin_token": "s3cr3tvalue""#, "s3cr3tvalue"), ("max_token: 12ab34cd", "12ab34cd"), ("admin_token: 48291357", "48291357"), ("密码：password", "password")] { XCTAssertEqual(found(text), ["secret:\(value)"], text) }
+        XCTAssertEqual(found("Tel+44 20 7946 0958"), ["phone:+44 20 7946 0958"])
+        XCTAssertEqual(found("卡号 6222-0000-0000-0000"), ["bankCard:6222-0000-0000-0000"])
+    }
+
     func testNumberSplitAcrossFragments() {
         func piece(_ text: String, _ x0: Double, _ x1: Double, _ y: Double = 10) -> TextFragment {
             TextFragment(text: text, minX: x0, minY: y, maxX: x1, maxY: y + 20)

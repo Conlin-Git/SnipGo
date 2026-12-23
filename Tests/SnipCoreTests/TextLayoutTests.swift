@@ -89,4 +89,17 @@ final class TextLayoutTests: XCTestCase {
         XCTAssertEqual(TextLayout.paragraphs("a\nb\n\n\nc\n  \nd"), ["a\nb", "c", "d"])
         XCTAssertEqual(TextLayout.paragraphs("\n\n"), [])
     }
+
+    /// 左边一个大图标、右边三行小字：图标只归到一行，三行各自独立
+    func testTallItemDoesNotSwallowTheNextLines() {
+        func f(_ text: String, _ x: Double, _ y0: Double, _ y1: Double) -> TextFragment { TextFragment(text: text, minX: x, minY: y0, maxX: x + 100, maxY: y1) }
+        let items = [f("标题", 200, 2, 18), f("说明", 200, 22, 38), f("时间", 200, 42, 58), f("A", 0, 0, 60)]
+        XCTAssertEqual(TextLayout.groupLines(items).map { $0.map(\.text) }, [["A", "标题"], ["说明"], ["时间"]])
+        // 小号的 $ 和 /月 左右错开，跟着大号价格算一行
+        func g(_ text: String, _ x0: Double, _ x1: Double, _ y0: Double, _ y1: Double) -> TextFragment { TextFragment(text: text, minX: x0, minY: y0, maxX: x1, maxY: y1) }
+        XCTAssertEqual(TextLayout.groupLines([g("$", 0, 8, 0, 14), g("29", 10, 50, 0, 40), g("/月", 54, 90, 24, 38), g("每人", 0, 60, 48, 62)]).map { $0.map(\.text) }, [["$", "29", "/月"], ["每人"]])
+        // 高矮相差不大的仍在同一行；完全相同的片段各算各的
+        XCTAssertEqual(TextLayout.groupLines([f("大", 0, 0, 30), f("小", 200, 10, 26), f("低", 400, 14, 32)]).map(\.count), [3])
+        XCTAssertEqual(TextLayout.groupIndices([f("同", 0, 0, 20), f("同", 0, 0, 20), f("下", 0, 30, 50)]), [[0, 1], [2]])
+    }
 }

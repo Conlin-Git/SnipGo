@@ -30,6 +30,7 @@ final class CaptureCanvas {
 
     func markWindow(_ target: CapturableWindow, scale: CGFloat) {
         guard mode == .screenshot, AppSettings.windowStyle != .plain, let selection else { return }
+        window?.mask.cancel()
         window = (target.rect, selection, Task { await WindowShape.capture(target.id, scale: scale) })
     }
 
@@ -114,9 +115,17 @@ final class CaptureCanvas {
         return visible
     }
 
+    /// 各标注可以点中的范围
+    var hitBounds: [CGRect] { preparedPaths.map(\.boundingBoxOfPath) }
+    private var preparedPaths: [CGPath] {
+        if let hitPaths { return hitPaths }
+        let paths = annotations.map(\.hitPath)
+        hitPaths = paths
+        return paths
+    }
+
     func annotationIndex(at point: CGPoint) -> Int? {
-        if hitPaths == nil { hitPaths = annotations.map(\.hitPath) }
-        return hitPaths?.lastIndex { $0.boundingBoxOfPath.contains(point) && $0.contains(point) }
+        preparedPaths.lastIndex { $0.boundingBoxOfPath.contains(point) && $0.contains(point) }
     }
 
     func changeAnnotations(_ change: (inout [Annotation]) -> Void) {
@@ -130,8 +139,8 @@ final class CaptureCanvas {
         selectedIndex.flatMap { annotations.indices.contains($0) ? annotations[$0] : nil }
     }
 
-    /// 上一次连续调整（如拖动取色盘）结束时的 revision 和标注；期间没有其他改动、改的又是同一个标注，才并入同一步撤销
-    private var continuous: (revision: Int, index: Int)?
+    /// 上一次连续调整（如拖动取色盘）结束时的 revision 和标注；期间没有其他改动、改的又是同样几个标注，才并入同一步撤销
+    private var continuous: (revision: Int, indices: [Int])?
 
     /// 修改选中的全部标注并保持选中
     func restyleSelected(continuous merges: Bool = false, _ change: (inout Annotation) -> Void) {
@@ -141,9 +150,9 @@ final class CaptureCanvas {
         for i in chosen { change(&next[i]) }
         guard zip(next, annotations).contains(where: { $0.size != $1.size || $0.color != $1.color || $0.variant != $1.variant || $0.text != $1.text || $0.picture != $1.picture
             || $0.textStyle != $1.textStyle || $0.alignment != $1.alignment }) else { return }
-        if merges, let continuous, continuous == (revision, index) { annotations = next }
+        if merges, let continuous, continuous == (revision, chosen) { annotations = next }
         else { changeAnnotations { $0 = next } }
-        continuous = merges ? (revision, index) : nil
+        continuous = merges ? (revision, chosen) : nil
         select(chosen, primary: index)
     }
 
@@ -301,6 +310,7 @@ final class CaptureCanvas {
 
     func detachViews() {
         picker.stop()
+        messageTask?.cancel()
         views.removeAll()
     }
 

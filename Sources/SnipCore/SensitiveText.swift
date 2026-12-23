@@ -52,7 +52,10 @@ public enum SensitiveText {
         }
     }
 
-    private static let secretName = #"(?:密码|口令|密钥|验证码|password|passwd|\bpwd|secret(?:[ _-]?key)?|token|api[ _-]?key|access[ _-]?key)"#
+    private static let secretName = #"(?:密码|口令|密钥|验证码|password|passwd|\bpwd|secret(?:[ _-]?key)?|\#(countedToken)token|api[ _-]?key|access[ _-]?key)"#
+    /// max_token: 4096 这类是数量。要整个词相符、值又是纯数字才算，ADMIN_TOKEN、INPUT_TOKEN=abc 照样遮
+    private static let countedToken = #"(?!(?<=(?:^|[^a-z])(?:max|min|total|input|output|prompt|completion)[ _-]?)token\s*[:：=][¦\s]*[0-9]+(?![^\s,;)}\]¦]))"#
+    private static let empties: Set<String> = ["null", "none", "true", "false", "undefined"]
     private static let placeholders: Set<String> = ["null", "none", "true", "false", "undefined", "string", "number", "boolean", "required", "optional", "password", "token", "secret"]
 
     /// 按顺序匹配，先命中的优先（身份证号也满足银行卡的位数）
@@ -61,9 +64,10 @@ public enum SensitiveText {
         Rule(.idCard, #"(?<![0-9])[1-9][0-9]{5}\s?(?:18|19|20)[0-9]{2}(?:0[1-9]|1[0-2])(?:0[1-9]|[12][0-9]|3[01])\s?[0-9]{3}[0-9X](?![0-9])"#),
         Rule(.idCard, #"(?<![0-9-])[0-9]{3}-[0-9]{2}-[0-9]{4}(?![0-9-])"#),   // 美国社会安全号
         // 常见平台的密钥前缀
-        Rule(.secret, #"\b(?:sk|pk|rk)[-_][A-Z0-9_-]{16,}|\bgh[pousr]_[A-Z0-9]{20,}|\bgithub_pat_[A-Z0-9_]{20,}|\bglpat-[A-Z0-9_-]{16,}|\bxox[abeprs]-[A-Z0-9-]{10,}|\bAKIA[0-9A-Z]{16}\b|\bAIza[A-Z0-9_-]{30,}|\beyJ[A-Z0-9_-]{10,}\.[A-Z0-9_-]{5,}(?:\.[A-Z0-9_-]+)?"#),
+        Rule(.secret, #"\b(?:sk|pk|rk)[-_][A-Z0-9_-]{16,}"#, accepts: isCredential),
+        Rule(.secret, #"\bgh[pousr]_[A-Z0-9]{20,}|\bgithub_pat_[A-Z0-9_]{20,}|\bglpat-[A-Z0-9_-]{16,}|\bxox[abeprs]-[A-Z0-9-]{10,}|\bAKIA[0-9A-Z]{16}\b|\bAIza[A-Z0-9_-]{30,}|\beyJ[A-Z0-9_-]{10,}\.[A-Z0-9_-]{5,}(?:\.[A-Z0-9_-]+)?"#),
         // 「密码：xxx」只打值；值里有汉字多半是说明文字
-        Rule(.secret, secretName + #"\s*[:：=]\s*[¦\s]*["']?([^\s¦"'\u3000-\u303F\u4E00-\u9FFF\uFF00-\uFFEF]{4,})"#, group: 1),
+        Rule(.secret, secretName + #"\s*[:：=]\s*[¦\s]*["']?([^\s¦"'\u3000-\u303F\u4E00-\u9FFF\uFF00-\uFFEF]{4,})"#, group: 1, accepts: { !empties.contains($0.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: ",;)}]"))) }),
         // JSON 等带引号的键，值也要带引号；null、数字和占位的类型名不算
         Rule(.secret, secretName + #"["'“”‘’]\s*[:：=]\s*[¦\s]*["'“”‘’]([^\s¦"'“”‘’\u3000-\u303F\u4E00-\u9FFF\uFF00-\uFFEF]{4,})(?=["'“”‘’]|\s*$)"#, group: 1, accepts: { !placeholders.contains($0.lowercased()) }),
         Rule(.secret, #"\bauthorization["'“”‘’]?\s*[:：=]\s*["'“”‘’]?(?:bearer|basic|token)[¦\s]+([A-Z0-9._~+/=-]{8,})"#, group: 1, accepts: isCredential),
@@ -71,7 +75,7 @@ public enum SensitiveText {
         // 中国大陆手机、座机，带国家码的号码，北美写法
         Rule(.phone, #"(?<![0-9.])(?:\+?86[\s-]?)?1[3-9][0-9][\s-]?[0-9]{4}[\s-]?[0-9]{4}(?![0-9])"#),
         Rule(.phone, #"(?<![0-9-])0[0-9]{2,3}[-\s][0-9]{7,8}(?![0-9])"#),
-        Rule(.phone, #"\+[0-9]{1,3}[\s-]?\(?[0-9]{1,4}\)?(?:[\s-]?[0-9]{2,4}){2,4}(?![0-9])"#),
+        Rule(.phone, #"(?<![0-9])\+[0-9]{1,3}[\s-]?\(?[0-9]{1,4}\)?(?:[\s-]?[0-9]{2,4}){2,4}(?![0-9])"#),
         Rule(.phone, #"(?<![0-9-])(?:\([0-9]{3}\)\s?|[0-9]{3}-)[0-9]{3}-[0-9]{4}(?![0-9-])"#),
         Rule(.bankCard, #"(?<![0-9])[0-9]{4}(?:[\s-]?[0-9]{4}){2,3}(?:[\s-]?[0-9]{1,3})?(?![0-9])"#, accepts: isBankCard),
     ]
@@ -92,7 +96,8 @@ public enum SensitiveText {
     /// 把识别片段按行拼起来再查找，返回命中的片段和字符范围
     public static func hits(in fragments: [TextFragment]) -> [Hit] {
         var result: [Hit] = []
-        for line in TextLayout.groupLines(fragments) {
+        for order in TextLayout.groupIndices(fragments) {
+            let line = order.map { fragments[$0] }
             var text = "", owners: [(fragment: Int, character: Int)?] = []
             for (i, fragment) in line.enumerated() {
                 if i > 0 {
@@ -101,10 +106,9 @@ public enum SensitiveText {
                     text.append(near ? " " : gapMark)
                     owners.append(nil)
                 }
-                guard let index = fragments.firstIndex(of: fragment) else { continue }
                 for (n, character) in fragment.text.enumerated() {
                     text.append(character)
-                    owners.append((index, n))
+                    owners.append((order[i], n))
                 }
             }
             // 拼接可能让组合字符合并，长度对不上时宁可跳过，也不要打错位置
@@ -126,7 +130,7 @@ public enum SensitiveText {
         return result
     }
 
-    /// 请求头里的凭据总带数字或大小写混排，普通单词和 YOUR_TOKEN 这类占位不算
+    /// 凭据总带数字或大小写混排，普通单词、pk_user_subscription_id 这类字段名和 YOUR_TOKEN 这类占位不算
     static func isCredential(_ text: String) -> Bool {
         text.count >= 32 || text.contains(where: \.isNumber) || text.contains(where: \.isLowercase) && text.dropFirst().contains(where: \.isUppercase)
     }
@@ -134,13 +138,13 @@ public enum SensitiveText {
     /// 连写的号码要通过 Luhn 校验；按四位分组书写的，识别错一位也照样打码
     static func isBankCard(_ text: String) -> Bool {
         let digits = text.compactMap(\.wholeNumberValue)
-        guard (13...19).contains(digits.count) else { return false }
+        guard (13...19).contains(digits.count), Set(digits).count > 1 else { return false }
         if digits.count >= 16, text.contains(where: { !$0.isNumber }) { return true }
         var sum = 0
         for (i, digit) in digits.reversed().enumerated() {
             let value = i % 2 == 1 ? digit * 2 : digit
             sum += value > 9 ? value - 9 : value
         }
-        return sum % 10 == 0 && Set(digits).count > 1
+        return sum % 10 == 0
     }
 }

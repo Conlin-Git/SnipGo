@@ -34,6 +34,9 @@ final class Updater: ObservableObject {
     private var downloadTask: URLSessionDownloadTask?
     private var progressObservation: NSKeyValueObservation?
 
+    /// 更新提示正开着。这时菜单栏仍点得到「检查更新」，不拦住会叠出第二个提示
+    private(set) var prompting = false
+
     var isBusy: Bool {
         switch state {
         case .checking, .downloading, .installing: return true
@@ -55,8 +58,9 @@ final class Updater: ObservableObject {
 
     func check(manual: Bool = true) {
         guard !UpdateSchedule.hosted else { return }
-        guard !isBusy, !activeCapture, manual || NSApp.modalWindow == nil else {
+        guard !isBusy, !prompting, !activeCapture, manual || NSApp.modalWindow == nil else {
             if !manual { schedule.reschedule(minimum: 60) }
+            else if prompting { NSApp.activate(ignoringOtherApps: true) }
             else if !isBusy { state = .failed("请先完成截图或录屏，并关闭屏幕标尺。") }
             return
         }
@@ -122,7 +126,8 @@ final class Updater: ObservableObject {
               let dmg = asset(file), asset(file + ".sig") != nil else {
             throw Self.error("正式版缺少有效的安装包或签名。")
         }
-        return Release(version: version, notes: p.body ?? "", dmgURL: dmg.browser_download_url, pageURL: p.html_url)
+        let ours = p.html_url.absoluteString.hasPrefix("https://github.com/Conlin-Git/SnipGo/releases/")
+        return Release(version: version, notes: p.body ?? "", dmgURL: dmg.browser_download_url, pageURL: ours ? p.html_url : releasesPage)
     }
 
     /// 按数字段比较版本号（1.10.0 > 1.9.2）
@@ -149,10 +154,13 @@ final class Updater: ObservableObject {
         alert.addButton(withTitle: "跳过此版本")
         alert.addButton(withTitle: "查看发布页")
         NSApp.activate(ignoringOtherApps: true)
-        switch alert.runModal() {
+        prompting = true
+        let choice = alert.runModal()
+        prompting = false
+        switch choice {
         case .alertFirstButtonReturn: download(release)
         case .alertThirdButtonReturn: schedule.skip(release.version); state = .idle
-        case NSApplication.ModalResponse(rawValue: 1003): NSWorkspace.shared.open(Self.releasesPage)
+        case NSApplication.ModalResponse(rawValue: 1003): NSWorkspace.shared.open(release.pageURL)
         default: break
         }
     }
@@ -261,37 +269,39 @@ final class Updater: ObservableObject {
         return staged
     }
 
-    /// 启动替换脚本：等旧版本退出后替换应用并重新打开；替换失败时还原旧版本
-    private static func launchReplacer(staged: URL, target: URL) throws {
-        let parent = target.deletingLastPathComponent()
-        guard FileManager.default.isWritableFile(atPath: parent.path) else {
-            throw error("没有写入 \(parent.path) 的权限，请到发布页下载安装包手动更新")
-        }
-        let script = """
+    /// 参数：旧版本的进程号、新应用、要替换的应用。退出时可能还在保存录屏，最多等两分钟，这里多留一点。
+    /// 换不成时放回旧版本并重新打开；不管走到哪一步，下载的安装包都清掉。
+    static let replacer = """
         #!/bin/sh
-        PID="$1"; SRC="$2"; DST="$3"
-        trap 'rm -f "$0"' EXIT
+        PID="$1"; SRC="$2"; DST="$3"; WORK=$(dirname "$SRC")
+        trap 'rm -f "$0"; case "$WORK" in */SnipGoUpdate-*) rm -rf "$WORK";; esac' EXIT
         attempts=0
         while kill -0 "$PID" 2>/dev/null; do
           attempts=$((attempts + 1))
-          [ "$attempts" -lt 150 ] || exit 1
+          [ "$attempts" -lt 650 ] || exit 1
           sleep 0.2
         done
         TMP="$DST.updating"; OLD="$DST.old"
         rm -rf "$TMP" "$OLD"
         if ! /usr/bin/ditto "$SRC" "$TMP"; then rm -rf "$TMP"; open "$DST"; exit 1; fi
-        if mv "$DST" "$OLD" && mv "$TMP" "$DST"; then
-          rm -rf "$OLD"
-        else
+        if ! mv "$DST" "$OLD" || ! mv "$TMP" "$DST"; then
           [ -d "$DST" ] || mv "$OLD" "$DST"
           rm -rf "$TMP"
+          open "$DST"
+          exit 1
         fi
+        rm -rf "$OLD"
         /usr/bin/xattr -dr com.apple.quarantine "$DST" 2>/dev/null
-        rm -rf "$(dirname "$SRC")"
         open "$DST"
         """
+
+    private static func launchReplacer(staged: URL, target: URL) throws {
+        let parent = target.deletingLastPathComponent()
+        guard FileManager.default.isWritableFile(atPath: parent.path) else {
+            throw error("没有写入 \(parent.path) 的权限，请到发布页下载安装包手动更新")
+        }
         let scriptURL = FileManager.default.temporaryDirectory.appendingPathComponent("snipgo-update-\(UUID().uuidString).sh")
-        try script.write(to: scriptURL, atomically: true, encoding: .utf8)
+        try replacer.write(to: scriptURL, atomically: true, encoding: .utf8)
         let p = Process()
         p.executableURL = URL(fileURLWithPath: "/bin/sh")
         p.arguments = [scriptURL.path, String(ProcessInfo.processInfo.processIdentifier), staged.path, target.path]

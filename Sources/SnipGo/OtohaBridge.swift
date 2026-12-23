@@ -77,7 +77,10 @@ final class OtohaBridge: NSObject {
         case "recording": setRecording(message["on"] as? Bool == true)
         case "shortcut":
             setRecording(false)
-            handlers.shortcut(id, Self.event(message))
+            // 不带按键才是清除；带了却看不懂的不处理，不能把用户的快捷键清掉
+            let event = Self.event(message)
+            guard event != nil || ["keyCode", "modifiers", "characters"].allSatisfy({ message[$0] == nil }) else { break }
+            handlers.shortcut(id, event)
         default: return
         }
         publish()

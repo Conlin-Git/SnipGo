@@ -1,5 +1,6 @@
 import AppKit
 import AVFoundation
+import os
 
 enum Microphone {
     /// 可用的麦克风；第一项通常是系统默认
@@ -22,6 +23,17 @@ final class MicrophoneMeter: NSView {
         let session = AVCaptureSession()
         let output = AVCaptureAudioDataOutput()
         let queue = DispatchQueue(label: "snipgo.mic-meter")
+        private let latest = OSAllocatedUnfairLock(initialState: Float(-160))
+        /// 上次读到的音量（分贝）
+        var loudest: Float { latest.withLock { $0 } }
+
+        /// 换设备时会在 queue 上重新接线，读音量也放在同一个队列，不会读到接了一半的
+        func measure() {
+            queue.async { [self] in
+                let value = output.connections.flatMap(\.audioChannels).map(\.averagePowerLevel).max() ?? -160
+                latest.withLock { $0 = value }
+            }
+        }
 
         func start(_ device: AVCaptureDevice?) {
             queue.async { [self] in
@@ -34,13 +46,19 @@ final class MicrophoneMeter: NSView {
             }
         }
 
-        func stop() { queue.async { [self] in if session.isRunning { session.stopRunning() } } }
+        func stop() {
+            queue.async { [self] in
+                if session.isRunning { session.stopRunning() }
+                latest.withLock { $0 = -160 }
+            }
+        }
     }
 
     private let source = Source()
     private var timer: Timer?
     private var level: CGFloat = 0
     private var device: String?
+    private var hiding: Task<Void, Never>?
 
     override init(frame: NSRect) {
         super.init(frame: frame)
@@ -56,8 +74,8 @@ final class MicrophoneMeter: NSView {
 
     /// 开着麦克风且已授权时才采集
     func refresh() {
-        let on = AppSettings.recordMicrophone && AVCaptureDevice.authorizationStatus(for: .audio) == .authorized && window != nil
         isHidden = !AppSettings.recordMicrophone
+        let on = AppSettings.recordMicrophone && AVCaptureDevice.authorizationStatus(for: .audio) == .authorized && window != nil && !isHiddenOrHasHiddenAncestor
         guard on, let mic = Microphone.selected else { stop(); return }
         if device != mic.uniqueID { device = mic.uniqueID; source.start(mic) }
         guard timer == nil else { return }
@@ -76,8 +94,8 @@ final class MicrophoneMeter: NSView {
     }
 
     private func tick() {
-        let loudest = source.output.connections.flatMap(\.audioChannels).map(\.averagePowerLevel).max() ?? -160
-        level = max(Microphone.level(loudest), level * 0.82)   // 回落慢一点，看得清
+        source.measure()
+        level = max(Microphone.level(source.loudest), level * 0.82)   // 回落慢一点，看得清
         setAccessibilityValue(Int(level * 100))
         needsDisplay = true
     }
@@ -85,6 +103,28 @@ final class MicrophoneMeter: NSView {
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
         if window == nil { stop() }
+    }
+
+    /// 控制条收起后（比如选区移到了另一块屏幕）不再占用麦克风。拖选区时也会收起，松手一秒后还收着才停，免得反复开关
+    override func viewDidHide() {
+        super.viewDidHide()
+        hiding?.cancel()
+        hiding = Task { [weak self] in
+            repeat { try? await Task.sleep(for: .seconds(1)) } while NSEvent.pressedMouseButtons != 0 && !Task.isCancelled
+            if !Task.isCancelled, let self, isHiddenOrHasHiddenAncestor { stop() }
+        }
+    }
+
+    override func viewDidUnhide() {
+        super.viewDidUnhide()
+        hiding?.cancel()
+        if timer == nil { refresh() }
+    }
+
+    deinit {
+        timer?.invalidate()
+        hiding?.cancel()
+        source.stop()
     }
 
     override func draw(_ dirtyRect: NSRect) {

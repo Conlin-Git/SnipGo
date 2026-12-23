@@ -163,22 +163,31 @@ public enum TextLayout {
     }
 
     /// 纵向重叠超过较矮者高度一半的片段视为同一行；行内按 x 排序，行按 y 排序
-    static func groupLines(_ items: [TextFragment]) -> [[TextFragment]] {
-        var lines: [[TextFragment]] = []
-        for f in items.sorted(by: { $0.midY < $1.midY }) {
-            if let i = lines.firstIndex(where: { line in
-                let top = line.map(\.minY).min()!, bottom = line.map(\.maxY).max()!
-                let overlap = min(bottom, f.maxY) - max(top, f.minY)
-                return overlap > 0.5 * min(bottom - top, f.height)
+    static func groupLines(_ items: [TextFragment]) -> [[TextFragment]] { groupIndices(items).map { $0.map { items[$0] } } }
+
+    /// 同 groupLines，给出的是在 items 里的下标
+    static func groupIndices(_ items: [TextFragment]) -> [[Int]] {
+        // core 为正常字高的范围，full 还包括高出一倍多的大图标、大字
+        typealias Span = (top: Double, bottom: Double)
+        func meets(_ s: Span, _ f: TextFragment) -> Bool { min(s.bottom, f.maxY) - max(s.top, f.minY) > 0.5 * min(s.bottom - s.top, f.height) }
+        func extend(_ s: Span, _ f: TextFragment) -> Span { (min(s.top, f.minY), max(s.bottom, f.maxY)) }
+        var lines: [(core: Span, full: Span, items: [Int])] = []
+        for i in items.indices.sorted(by: { (items[$0].midY, $0) < (items[$1].midY, $1) }) {
+            let f = items[i]
+            // 只和大字挨着的，要左右错开才算同一行（价格里的 $、/月）；左右重叠的是图标旁边的下一行，不能吞进来
+            if let n = lines.firstIndex(where: { line in
+                meets(line.core, f) || meets(line.full, f) && !line.items.contains { min(items[$0].maxX, f.maxX) > max(items[$0].minX, f.minX) }
             }) {
-                lines[i].append(f)
+                let isTall = f.height > 2 * (lines[n].core.bottom - lines[n].core.top)
+                if !isTall, meets(lines[n].core, f) { lines[n].core = extend(lines[n].core, f) }
+                lines[n].full = extend(lines[n].full, f)
+                lines[n].items.append(i)
             } else {
-                lines.append([f])
+                lines.append(((f.minY, f.maxY), (f.minY, f.maxY), [i]))
             }
         }
-        return lines
-            .map { $0.sorted { $0.minX < $1.minX } }
-            .sorted { $0.map(\.midY).min()! < $1.map(\.midY).min()! }
+        // 各行按加入的先后就是从上到下
+        return lines.map { $0.items.sorted { (items[$0].minX, $0) < (items[$1].minX, $1) } }
     }
 
     static func joinLine(_ line: [TextFragment]) -> String {

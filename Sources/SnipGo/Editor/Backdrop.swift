@@ -52,9 +52,9 @@ struct Backdrop: Codable, Equatable, Sendable {
         return (canvas, CGRect(origin: origin, size: size))
     }
 
-    /// 铺满图片、底色或渐变
-    func fill(_ ctx: CGContext, size: CGSize) {
-        if let image = picture.flatMap(BackdropPicture.image) {
+    /// 铺满图片、底色或渐变。isDraft：卡片里的小预览，用缩小过的图片
+    func fill(_ ctx: CGContext, size: CGSize, isDraft: Bool = false) {
+        if let image = picture.flatMap(isDraft ? BackdropPicture.draft : BackdropPicture.image) {
             // 等比放大到铺满，多出的部分裁掉
             let k = max(size.width / CGFloat(image.width), size.height / CGFloat(image.height)), w = CGFloat(image.width) * k, h = CGFloat(image.height) * k
             ctx.saveGState()
@@ -74,7 +74,7 @@ struct Backdrop: Codable, Equatable, Sendable {
     }
 
     /// shaped：图片自带透明轮廓（单击选中的窗口），不再另外裁圆角
-    func render(_ image: CGImage, size: CGSize, shaped: Bool = false) -> (image: CGImage, size: NSSize)? {
+    func render(_ image: CGImage, size: CGSize, shaped: Bool = false, isDraft: Bool = false) -> (image: CGImage, size: NSSize)? {
         guard size.width > 0, size.height > 0 else { return nil }
         let scale = CGFloat(image.width) / size.width
         let (canvas, content) = layout(for: size)
@@ -83,7 +83,7 @@ struct Backdrop: Codable, Equatable, Sendable {
                                   bitsPerComponent: 8, bytesPerRow: 0, space: space,
                                   bitmapInfo: CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue) else { return nil }
         ctx.scaleBy(x: scale, y: scale)
-        fill(ctx, size: canvas)
+        fill(ctx, size: canvas, isDraft: isDraft)
         if shadow {
             // 阴影不受坐标变换影响，按像素给出；留白小时收窄，免得被画布边缘切断
             let blur = min(30, max(6, padding * 0.7))
@@ -123,7 +123,7 @@ final class BackdropModel: ObservableObject {
     }
 
     private func refresh() {
-        guard let source, let result = value.render(source.image, size: source.size, shaped: source.shaped) else { return }
+        guard let source, let result = value.render(source.image, size: source.size, shaped: source.shaped, isDraft: true) else { return }
         preview = NSImage(cgImage: result.image, size: result.size)
     }
 }

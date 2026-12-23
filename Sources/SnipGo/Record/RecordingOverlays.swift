@@ -115,8 +115,12 @@ final class CameraOverlay {
         view.layer?.borderWidth = 2
         panel.contentView = view
         panel.orderFrontRegardless()
-        if let recorder { feed.onFrame = { recorder.append($0, at: $1) } }
         feed.start()
+    }
+
+    /// 倒计时里只预览，开始采集屏幕前才写文件；要比屏幕早一点，录像开头才不会缺摄像头画面
+    func startRecording() {
+        if let recorder { feed.onFrame = { recorder.append($0, at: $1) } }
     }
 
     /// 现在的位置和大小换算成剪辑方案

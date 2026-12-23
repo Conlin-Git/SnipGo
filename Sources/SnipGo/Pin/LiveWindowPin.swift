@@ -10,7 +10,13 @@ final class LiveWindowPin: NSObject {
 
     /// region 为要显示的范围（全局 Cocoa 坐标），应落在窗口内
     static func open(_ window: CapturableWindow, region: CGRect) {
-        let pin = LiveWindowPin(window: window, region: region.intersection(window.rect))
+        let region = region.intersection(window.rect)   // 不相交时宽高为 0，后面按比例缩放会算出无穷大
+        guard region.width >= 1, region.height >= 1,
+              let screen = NSScreen.screens.first(where: { $0.frame.intersects(region) }) ?? NSScreen.main ?? NSScreen.screens.first else {
+            CopyToast.show("这里没有可以贴出的窗口", success: false, near: NSEvent.mouseLocation)
+            return
+        }
+        let pin = LiveWindowPin(window: window, region: region, on: screen)
         pins.append(pin)
         Task {
             do { try await pin.start() } catch {
@@ -71,11 +77,10 @@ final class LiveWindowPin: NSObject {
         func stream(_ stream: SCStream, didStopWithError error: Error) { onStop?() }
     }
 
-    private init(window: CapturableWindow, region: CGRect) {
+    private init(window: CapturableWindow, region: CGRect, on screen: NSScreen) {
         self.window = window
         self.region = region
         output = Output()
-        let screen = NSScreen.screens.first { $0.frame.intersects(region) } ?? NSScreen.main ?? NSScreen.screens[0]
         panel = LivePinPanel(frame: Self.initialFrame(for: region.size, on: screen.visibleFrame), layer: output.layer)
         super.init()
         panel.owner = self
@@ -128,13 +133,15 @@ final class LiveWindowPin: NSObject {
         closed = true
         let stream = stream
         self.stream = nil
+        output.paused = true   // 采集停下之前还会来几帧，不再显示
+        output.layer.sampleBufferRenderer.flush()
         Task { try? await stream?.stopCapture() }
         panel.close()
         Self.pins.removeAll { $0 === self }
     }
 }
 
-private final class LivePinPanel: NSPanel {
+final class LivePinPanel: NSPanel {
     weak var owner: LiveWindowPin?
     private let ratio: CGFloat
 
@@ -170,9 +177,15 @@ private final class LivePinPanel: NSPanel {
         if event.keyCode == 53 { owner?.close() } else { super.keyDown(with: event) }
     }
 
+    /// 宽和高都不超过屏幕，竖长的窗口也一样；一般不小于 120 pt
+    static func width(_ wanted: CGFloat, ratio: CGFloat, on screen: CGSize) -> CGFloat {
+        let limit = min(screen.width, screen.height * ratio)
+        return min(max(wanted, min(120, limit)), limit)
+    }
+
     func zoom(by factor: CGFloat, at point: CGPoint) {
-        let limit = screen?.frame.width ?? 4000
-        let width = min(max(frame.width * factor, 120), limit), height = width / ratio
+        let area = screen?.frame.size ?? CGSize(width: 4000, height: 4000)
+        let width = Self.width(frame.width * factor, ratio: ratio, on: area), height = width / ratio
         let x = (point.x - frame.minX) / frame.width, y = (point.y - frame.minY) / frame.height
         setFrame(CGRect(x: point.x - width * x, y: point.y - height * y, width: width, height: height), display: true)
     }
@@ -193,7 +206,7 @@ private final class LivePinView: NSView {
         if dy != 0 { panel?.zoom(by: exp(dy * (event.hasPreciseScrollingDeltas ? 0.01 : 0.08)), at: NSEvent.mouseLocation) }
     }
 
-    override func magnify(with event: NSEvent) { panel?.zoom(by: 1 + event.magnification, at: NSEvent.mouseLocation) }
+    override func magnify(with event: NSEvent) { panel?.zoom(by: max(0.1, 1 + event.magnification), at: NSEvent.mouseLocation) }
 
     override func menu(for event: NSEvent) -> NSMenu? {
         let menu = NSMenu()

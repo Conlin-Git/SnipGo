@@ -53,7 +53,8 @@ enum RecentRecordings {
     static func remove(_ url: URL) { store(load().filter { $0.url?.standardizedFileURL != url.standardizedFileURL }) }
     static func clear() { store([]) }
 
-    static func describe(_ url: URL) async -> (duration: Double, width: Int, height: Int)? {
+    /// 不在主线程上做：GIF 要逐帧读出停留时间
+    nonisolated static func describe(_ url: URL) async -> (duration: Double, width: Int, height: Int)? {
         if url.pathExtension.lowercased() == "gif" {
             guard let source = CGImageSourceCreateWithURL(url as CFURL, nil), let first = CGImageSourceCreateImageAtIndex(source, 0, nil) else { return nil }
             let duration = (0..<CGImageSourceGetCount(source)).reduce(0.0) { total, i in
@@ -68,7 +69,7 @@ enum RecentRecordings {
         return (duration, Int(size.width), Int(size.height))
     }
 
-    static func thumbnail(_ url: URL) async -> CGImage? {
+    nonisolated static func thumbnail(_ url: URL) async -> CGImage? {
         if url.pathExtension.lowercased() == "gif" {
             guard let source = CGImageSourceCreateWithURL(url as CFURL, nil) else { return nil }
             return CGImageSourceCreateThumbnailAtIndex(source, 0, [kCGImageSourceCreateThumbnailFromImageAlways: true, kCGImageSourceThumbnailMaxPixelSize: 200] as CFDictionary)

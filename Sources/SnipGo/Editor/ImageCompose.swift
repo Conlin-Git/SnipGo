@@ -3,6 +3,8 @@ import Vision
 
 /// 抠出主体、拼接多张图
 enum ImageCompose {
+    private static let context = CIContext()
+
     /// 去掉背景，只留画面里的主体，并裁到主体大小；没有识别到主体时返回 nil
     static func cutout(_ image: CGImage) async throws -> CGImage? {
         try await Task.detached(priority: .userInitiated) {
@@ -12,20 +14,22 @@ enum ImageCompose {
             guard let result = request.results?.first, !result.allInstances.isEmpty else { return nil }
             let buffer = try result.generateMaskedImage(ofInstances: result.allInstances, from: handler, croppedToInstancesExtent: true)
             let ci = CIImage(cvPixelBuffer: buffer)
-            return CIContext().createCGImage(ci, from: ci.extent, format: .RGBA8, colorSpace: AnnotationRenderer.textureColorSpace(image))
+            return context.createCGImage(ci, from: ci.extent, format: .RGBA8, colorSpace: AnnotationRenderer.textureColorSpace(image))
         }.value
     }
 
     /// 用四周的颜色把区域填平：纯色背景看不出痕迹，渐变也能接上。area 为像素坐标，左上角为原点。
-    static func fill(_ image: CGImage, area: CGRect) -> CGImage? {
+    /// reduce 大于 1 时每隔几个像素算一点，结果小几倍，供拖动时预览
+    static func fill(_ image: CGImage, area: CGRect, reduce: Int = 1) -> CGImage? {
         let full = CGRect(x: 0, y: 0, width: image.width, height: image.height)
         let inner = area.integral.intersection(full)
         guard inner.width >= 1, inner.height >= 1 else { return nil }
         let outer = inner.insetBy(dx: -2, dy: -2).intersection(full)
         let space = AnnotationRenderer.textureColorSpace(image), info = CGImageAlphaInfo.premultipliedLast.rawValue
+        let step = max(1, reduce), columns = (Int(inner.width) + step - 1) / step, rows = (Int(inner.height) + step - 1) / step
         guard let part = image.cropping(to: outer),
               let source = CGContext(data: nil, width: part.width, height: part.height, bitsPerComponent: 8, bytesPerRow: part.width * 4, space: space, bitmapInfo: info),
-              let output = CGContext(data: nil, width: Int(inner.width), height: Int(inner.height), bitsPerComponent: 8, bytesPerRow: Int(inner.width) * 4, space: space, bitmapInfo: info)
+              let output = CGContext(data: nil, width: columns, height: rows, bitsPerComponent: 8, bytesPerRow: columns * 4, space: space, bitmapInfo: info)
         else { return nil }
         source.draw(part, in: CGRect(x: 0, y: 0, width: part.width, height: part.height))
         guard let from = source.data?.assumingMemoryBound(to: UInt8.self), let to = output.data?.assumingMemoryBound(to: UInt8.self) else { return nil }
@@ -58,9 +62,10 @@ enum ImageCompose {
         } }
         defer { sides.forEach { $0?.deallocate() } }
         let (t, b, l, r) = (sides[0], sides[1], sides[2], sides[3])
-        DispatchQueue.concurrentPerform(iterations: h) { y in
-            let v = (Float(y) + 1) / Float(h + 1)
-            for x in 0..<w {
+        DispatchQueue.concurrentPerform(iterations: rows) { row in
+            let y = min(row * step + step / 2, h - 1), v = (Float(y) + 1) / Float(h + 1)
+            for column in 0..<columns {
+                let x = min(column * step + step / 2, w - 1)
                 let u = (Float(x) + 1) / Float(w + 1)
                 // 离哪条边近就更像哪条边
                 var sum = Color.zero, weight: Float = 0
@@ -74,7 +79,7 @@ enum ImageCompose {
                 add(b, x, (1 - v) * Float(h))
                 add(l, y, u * Float(w))
                 add(r, y, (1 - u) * Float(w))
-                let c = sum / weight, i = (y * w + x) * 4
+                let c = sum / weight, i = (row * columns + column) * 4
                 for n in 0..<4 { to[i + n] = UInt8(min(255, max(0, c[n].rounded()))) }
             }
         }

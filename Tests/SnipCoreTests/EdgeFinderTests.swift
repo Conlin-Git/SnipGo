@@ -47,4 +47,22 @@ extension EdgeFinderTests {
         XCTAssertNil(finder.edge(near: 40, vertical: true, span: 38..<163, reach: 8), "太远的不吸")
         XCTAssertNil(finder.edge(near: 60, vertical: true, span: 50..<60, reach: 8), "太短的选区不判断")
     }
+
+    /// 选区伸出画面、只有一行一列的图、不合理的范围都只是找不到，不能崩溃
+    func testEdgesOutsideTheImage() throws {
+        func image(_ w: Int, _ h: Int) throws -> CGImage {
+            let ctx = try XCTUnwrap(CGContext(data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: 0, space: CGColorSpace(name: CGColorSpace.sRGB)!, bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue))
+            ctx.setFillColor(CGColor(gray: 1, alpha: 1))
+            ctx.fill(CGRect(x: 0, y: 0, width: w / 2, height: h))
+            return try XCTUnwrap(ctx.makeImage())
+        }
+        let finder = try XCTUnwrap(EdgeFinder(image(100, 60)))
+        XCTAssertEqual(finder.edge(near: 52, vertical: true, span: 0..<60, reach: 4), 50)
+        for near in [-500, -9, 109, 500] { XCTAssertNil(finder.edge(near: near, vertical: true, span: 0..<60, reach: 8), "\(near)") }
+        XCTAssertNil(finder.edge(near: 52, vertical: true, span: 0..<60, reach: -1))
+        XCTAssertEqual(finder.edge(near: 50, vertical: true, span: 0..<60, reach: -1), 50)
+        XCTAssertNil(finder.edge(near: 52, vertical: true, span: 200..<300, reach: 8))
+        XCTAssertNil(try XCTUnwrap(EdgeFinder(image(1, 60))).edge(near: 0, vertical: true, span: 0..<60, reach: 8))
+        XCTAssertNil(try XCTUnwrap(EdgeFinder(image(60, 1))).edge(near: 0, vertical: false, span: 0..<60, reach: 8))
+    }
 }

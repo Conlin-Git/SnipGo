@@ -43,10 +43,12 @@ public final class EdgeFinder: @unchecked Sendable {
     /// 大部分长度上颜色都有变化才算边界，文字笔画这类零碎的不算。
     public func edge(near: Int, vertical: Bool, span: Range<Int>, reach: Int, tolerance: Int = 8) -> Int? {
         let limit = vertical ? width : height, across = span.clamped(to: 0..<(vertical ? height : width))
-        guard across.count >= 24 else { return nil }
+        // 选区可能伸出画面，要找的范围整个落在外面时没有边界
+        let low = max(1, near - max(reach, 0)), high = min(limit - 1, near + max(reach, 0))
+        guard across.count >= 24, low <= high else { return nil }
         let step = max(1, across.count / 160)
         var best: (position: Int, score: Double)?
-        for position in max(1, near - reach)...max(1, min(limit - 1, near + reach)) {
+        for position in low...high {
             var changed = 0, total = 0
             for i in stride(from: across.lowerBound, to: across.upperBound, by: step) {
                 let a = vertical ? pixels[i * width + position - 1] : pixels[(position - 1) * width + i], b = vertical ? pixels[i * width + position] : pixels[position * width + i]
@@ -56,7 +58,7 @@ public final class EdgeFinder: @unchecked Sendable {
             let share = Double(changed) / Double(total)
             guard share >= 0.6 else { continue }
             // 同样明显时取近的
-            let score = share - Double(abs(position - near)) / Double(reach + 1) * 0.3
+            let score = share - Double(abs(position - near)) / Double(max(reach, 0) + 1) * 0.3
             if score > best?.score ?? -1 { best = (position, score) }
         }
         return best?.position

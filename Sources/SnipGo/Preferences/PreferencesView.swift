@@ -44,10 +44,7 @@ struct PreferencesView: View {
     static func conflictNote(_ list: String) -> String { "快捷键重复，没有生效：" + list }
 
     private var previewName: String {
-        let f = DateFormatter()
-        f.locale = Locale(identifier: "en_US_POSIX")
-        f.dateFormat = "yyyy-MM-dd_HH-mm-ss"
-        return "\(filePrefix.replacingOccurrences(of: "{app}", with: "Safari"))\(f.string(from: Date())).\(imageFormat)"
+        "\(filePrefix.replacingOccurrences(of: "{app}", with: "Safari"))\(ImageOutput.stamp()).\(imageFormat)"
     }
 
     var body: some View {
@@ -57,8 +54,8 @@ struct PreferencesView: View {
             if !OtohaBridge.hosted {
                 row("启动:") {
                     VStack(alignment: .leading, spacing: 4) {
-                        Toggle("开机自动运行 SnipGo", isOn: $launchAtLogin)
-                            .onChange(of: launchAtLogin) { _, on in setLaunchAtLogin(on) }
+                        // 只有用户点了才去登记，跟着系统状态更新时不算
+                        Toggle("开机自动运行 SnipGo", isOn: Binding { launchAtLogin } set: { launchAtLogin = $0; setLaunchAtLogin($0) })
                         if let launchError {
                             Text(launchError).font(.caption).foregroundStyle(.red)
                         }
@@ -96,7 +93,8 @@ struct PreferencesView: View {
                     HStack {
                         Text("画质")
                         Slider(value: $imageQuality, in: 0.3...1).frame(width: 180)
-                        Text("\(Int((imageQuality * 100).rounded()))%").monospacedDigit().foregroundStyle(.secondary)
+                        // 存的值可能损坏，不是数字时不能直接转成整数
+                        Text("\(Int((AppSettings.validQuality(imageQuality) * 100).rounded()))%").monospacedDigit().foregroundStyle(.secondary)
                     }
                     .disabled(ImageFormat(rawValue: imageFormat)?.isLossy != true)
                     .help("只影响 jpg、heic 和 avif；png 始终无损")
@@ -237,6 +235,10 @@ struct PreferencesView: View {
         .padding(.top, 36)
         .padding(.bottom, 40)
         .frame(width: 640, alignment: .topLeading)
+        // 窗口关掉再打开用的是同一个界面，登录项可能已经在系统设置里改过
+        .onReceive(NotificationCenter.default.publisher(for: NSWindow.didBecomeKeyNotification)) { note in
+            if !OtohaBridge.hosted, note.object as? NSWindow === PreferencesWindowController.shared.window { launchAtLogin = SMAppService.mainApp.status == .enabled }
+        }
         }.frame(width: 650, height: min(680, (NSScreen.main?.visibleFrame.height ?? 820) - 135))
     }
 
@@ -339,7 +341,11 @@ enum CommandLineHelp {
 
     /// 路径里可能有空格，加上引号
     static func copyUsage() { copy("\"\(path)\" help") }
-    static func copyMCP() { copy("{\n  \"mcpServers\": {\n    \"snipgo\": { \"command\": \"\(path)\", \"args\": [\"mcp\"] }\n  }\n}") }
+    static func copyMCP() { copy(mcpConfig(path)) }
+    static func mcpConfig(_ path: String) -> String {
+        let config = ["mcpServers": ["snipgo": ["command": path, "args": ["mcp"]] as [String: Any]]]
+        return (try? JSONSerialization.data(withJSONObject: config, options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes])).map { String(decoding: $0, as: UTF8.self) } ?? ""
+    }
 
     private static func copy(_ text: String) {
         NSPasteboard.general.clearContents()

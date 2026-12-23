@@ -104,6 +104,7 @@ final class DailyUseTests: XCTestCase {
         XCTAssertEqual(find("900x200").count, 3)
         XCTAssertEqual(find("不存在").count, 0)
         history.clear()
+        ImageOutput.finishCleanup()
         XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: root.path), [], "索引随截图一起删除")
     }
 
@@ -130,6 +131,7 @@ final class DailyUseTests: XCTestCase {
         history.add(try await ImageOutput.prepare(image, pointSize: NSSize(width: 20, height: 10)))
         history.remove(file!)
         file = nil
+        ImageOutput.finishCleanup()
         XCTAssertEqual(history.entries.count, 1)
         XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: root.path).count, 1)
     }

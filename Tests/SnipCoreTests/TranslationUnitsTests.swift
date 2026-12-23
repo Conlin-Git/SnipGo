@@ -114,4 +114,16 @@ final class TranslationUnitsTests: XCTestCase {
     func testKoreanKeepsSpacesBetweenLines() {
         XCTAssertEqual(TextLayout.reflow("서버에 연결할 수\n없습니다. 나중에"), "서버에 연결할 수 없습니다. 나중에")
     }
+
+    /// 改了两栏的第一行，右栏剩下的部分从下一行算起，前面是换行而不是空格
+    func testEditingAcrossColumnsKeepsLineBreaks() {
+        let r = analyze([("Left heading here", 40, 40, 300, 66), ("This update fixes a memory leak that could", 700, 40, 1240, 66),
+                         ("Other label", 40, 80, 200, 106), ("occur when the window was resized", 700, 80, 1130, 106)])
+        let lines = r.text.components(separatedBy: "\n")
+        XCTAssertEqual(lines.count, 2)
+        let units = r.units(for: ["Edited first line", lines[1]].joined(separator: "\n"))
+        XCTAssertEqual(units.first?.text, "Edited first line")
+        XCTAssertTrue(units.dropFirst().first?.lead.contains("\n") == true, "\(units)")
+        XCTAssertTrue(units.contains { $0.text.contains("resized") })
+    }
 }

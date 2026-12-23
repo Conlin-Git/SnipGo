@@ -1,5 +1,6 @@
 import AppKit
 import AVFoundation
+import os
 
 /// 摄像头画面的来源：一个用来预览的图层，加上逐帧回调。测试时可以换成生成的画面。
 protocol CameraFeed: AnyObject {
@@ -12,7 +13,12 @@ protocol CameraFeed: AnyObject {
 
 final class DeviceCameraFeed: NSObject, CameraFeed, AVCaptureVideoDataOutputSampleBufferDelegate, @unchecked Sendable {
     let layer: CALayer
-    var onFrame: ((CVPixelBuffer, CMTime) -> Void)?
+    /// 主线程设置，采集队列读取，要加锁
+    private let handler = OSAllocatedUnfairLock<((CVPixelBuffer, CMTime) -> Void)?>(uncheckedState: nil)
+    var onFrame: ((CVPixelBuffer, CMTime) -> Void)? {
+        get { handler.withLockUnchecked { $0 } }
+        set { handler.withLockUnchecked { $0 = newValue } }
+    }
     private let session = AVCaptureSession()
     private let queue = DispatchQueue(label: "snipgo.camera")
 
@@ -58,19 +64,21 @@ final class CameraRecorder: @unchecked Sendable {
     private var last: CMTime?
     private var pauseStart: CMTime?
     private var skipped = CMTime.zero
+    private var resumeTime: CMTime?
     private var closing = false
 
     init(url: URL) { self.url = url }
 
     func pause(_ paused: Bool, at time: CMTime) {
         queue.async { [self] in
-            if paused { pauseStart = time } else if let start = pauseStart { skipped = skipped + (time - start); pauseStart = nil }
+            if paused { pauseStart = time } else if let start = pauseStart { skipped = skipped + (time - start); pauseStart = nil; resumeTime = time }
         }
     }
 
     func append(_ buffer: CVPixelBuffer, at time: CMTime) {
         queue.async { [self] in
-            guard !closing, pauseStart == nil else { return }
+            // 暂停快结束时的画面，送到时已经继续了，扣掉暂停后会落到暂停之前
+            guard !closing, pauseStart == nil, resumeTime.map({ time >= $0 }) ?? true else { return }
             let time = time - skipped
             guard last.map({ time > $0 }) ?? true else { return }
             if writer == nil { open(buffer, at: time) }

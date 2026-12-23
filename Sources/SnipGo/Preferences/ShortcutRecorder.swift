@@ -58,8 +58,9 @@ final class ShortcutRecorderControl: NSView {
     }
 
     override func mouseDown(with event: NSEvent) {
+        // 拿不到键盘焦点（比如别处的输入框不肯交出）就不能录制，否则全局快捷键白白停用
+        guard window?.makeFirstResponder(self) == true else { return }
         recording = true
-        window?.makeFirstResponder(self)
         NotificationCenter.default.post(name: .shortcutRecordingBegan, object: nil)
     }
 
@@ -114,13 +115,15 @@ final class ShortcutRecorderControl: NSView {
     private func endRecording(changed: Bool = false) {
         recording = false
         window?.makeFirstResponder(nil)
-        NotificationCenter.default.post(name: .shortcutRecordingEnded, object: nil)
+        // 先说改了，再说录完了：录制中不注册快捷键，录完时只注册一次
         if changed { NotificationCenter.default.post(name: .shortcutsChanged, object: nil) }
+        NotificationCenter.default.post(name: .shortcutRecordingEnded, object: nil)
         needsDisplay = true
     }
 
     @objc private func clear() {
         action.shortcut = nil
+        if recording { endRecording(changed: true); return }   // 只清除不退出的话，下一次按键会当成截图快捷键
         NotificationCenter.default.post(name: .shortcutsChanged, object: nil)
         needsDisplay = true
     }

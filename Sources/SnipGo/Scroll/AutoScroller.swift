@@ -28,7 +28,9 @@ final class AutoScroller {
     var missedFrames = 0
     var reachedLimit = false
     /// 内容是横向滚动的；竖向一点也滚不动时也会自动改试横向
-    var horizontal = false
+    var horizontal = false { didSet { guessing = false } }
+    /// 自己改试横向，还没见到新内容
+    private var guessing = false
     var onStop: ((Stop) -> Void)?
     private var task: Task<Void, Never>?
     private let environment: Environment
@@ -56,6 +58,7 @@ final class AutoScroller {
         isRunning = false
         task?.cancel()
         task = nil
+        if guessing { horizontal = false }   // 横向也滚不动，下次仍从竖向开始
         onStop?(reason)
     }
 
@@ -84,7 +87,9 @@ final class AutoScroller {
             }
             guard isRunning else { return }
             if reachedLimit { finish(.limit); return }
-            if totalHeight > before {
+            // 改成横向拼接后总长从选区宽度算起，可能比原来的高度小，变了就是有进展
+            if totalHeight != before {
+                guessing = false
                 idle = 0
                 missedFrames = 0
                 await environment.sleep(.milliseconds(40))
@@ -95,6 +100,7 @@ final class AutoScroller {
             if idle >= 2, !triedSideways, totalHeight == initial {
                 triedSideways = true
                 horizontal = true
+                guessing = true
                 idle = 0
                 continue
             }

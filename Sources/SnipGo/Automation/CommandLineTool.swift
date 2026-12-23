@@ -102,20 +102,31 @@ enum CommandLineTool {
         return CGRect(x: x, y: y, width: w, height: h)
     }
 
-    /// 把结果存到用户指定的位置。由命令行自己写文件，用的是调用者的权限；不覆盖已有文件夹
+    /// 把结果存到用户指定的位置。由命令行自己写文件，用的是调用者的权限；不覆盖已有文件夹。
+    /// 先复制成同目录的临时文件再改名：录屏可能有好几 GB，同一磁盘上复制不占空间也不用等；中途失败时原来的文件和录屏都还在。
     static func deliver(_ reply: ControlReply, to output: String?, command: ControlRequest) throws -> URL {
         guard let path = reply.path else { throw ControlError("SnipGo 没有返回文件。") }
         let source = URL(fileURLWithPath: path), files = FileManager.default
         var target = URL(fileURLWithPath: ((output ?? ".") as NSString).expandingTildeInPath)
         var isFolder: ObjCBool = false
-        if files.fileExists(atPath: target.path, isDirectory: &isFolder), isFolder.boolValue {
-            let format = DateFormatter()
-            format.locale = Locale(identifier: "en_US_POSIX")
-            format.dateFormat = "yyyy-MM-dd_HH-mm-ss"
-            target.appendPathComponent("SnipGo_\(format.string(from: Date())).\(source.pathExtension)")
+        let folder = files.fileExists(atPath: target.path, isDirectory: &isFolder) && isFolder.boolValue ? target : target.deletingLastPathComponent()
+        let staging = folder.appendingPathComponent(".SnipGo-\(UUID().uuidString).tmp")
+        defer { try? files.removeItem(at: staging) }
+        try files.copyItem(at: source, to: staging)
+        if isFolder.boolValue {
+            // 一秒内连着截几张时依次加上序号
+            let base = "SnipGo_\(ImageOutput.stamp())"
+            var number = 0
+            while true {
+                target = folder.appendingPathComponent(base + (number == 0 ? "" : "_\(number)") + ".\(source.pathExtension)")
+                do { try files.moveItem(at: staging, to: target); break } catch let error as CocoaError where error.code == .fileWriteFileExists { number += 1 }
+            }
+        } else {
+            // 覆盖时沿用原文件的权限；是符号链接就换掉链接本身，不动它指向的文件
+            let old = try? files.attributesOfItem(atPath: target.path)
+            if old?[.type] as? FileAttributeType == .typeRegular, let mode = old?[.posixPermissions] { try? files.setAttributes([.posixPermissions: mode], ofItemAtPath: staging.path) }
+            guard rename(staging.path, target.path) == 0 else { throw ControlError("无法写入 \(target.path)：\(String(cString: strerror(errno)))") }
         }
-        let data = try Data(contentsOf: source, options: .mappedIfSafe)
-        try data.write(to: target, options: .atomic)
         if command.command == .record { try? files.removeItem(at: source) }   // 录屏是临时文件；截图留在历史里
         return target
     }

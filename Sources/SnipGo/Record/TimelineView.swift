@@ -5,7 +5,7 @@ import Combine
 final class TimelineView: NSView {
     static let height: CGFloat = 178
     private let model: RecordingEditorModel
-    private var changes: AnyCancellable?
+    private var changes: Set<AnyCancellable> = []
     private static let inset: CGFloat = 14
     private enum Row { static let ruler: CGFloat = 20, clips: CGFloat = 54, item: CGFloat = 24, gap: CGFloat = 6 }
 
@@ -24,11 +24,26 @@ final class TimelineView: NSView {
     }
     private var drag = Drag.none
     private var dropIndex: Int?
+    private let playhead = Playhead(frame: .zero)
+
+    /// 播放头单独一层：播放时每秒挪动 30 次，不必连缩略图和字幕一起重画
+    private final class Playhead: NSView {
+        override var isFlipped: Bool { true }
+        override func hitTest(_ point: NSPoint) -> NSView? { nil }
+        override func draw(_ dirtyRect: NSRect) {
+            NSColor.white.setFill()
+            NSRect(x: bounds.midX - 0.75, y: 4, width: 1.5, height: bounds.height - 8).fill()
+            NSBezierPath(ovalIn: NSRect(x: bounds.midX - 5, y: 2, width: 10, height: 10)).fill()
+        }
+    }
 
     init(model: RecordingEditorModel) {
         self.model = model
         super.init(frame: NSRect(x: 0, y: 0, width: 800, height: Self.height))
-        changes = model.objectWillChange.receive(on: RunLoop.main).sink { [weak self] in self?.needsDisplay = true }
+        addSubview(playhead)
+        model.$project.map { _ in }.merge(with: model.$selection.map { _ in }, model.$thumbnails.map { _ in })
+            .receive(on: RunLoop.main).sink { [weak self] in self?.needsDisplay = true }.store(in: &changes)
+        model.$playhead.receive(on: RunLoop.main).sink { [weak self] _ in self?.placePlayhead() }.store(in: &changes)
         setAccessibilityElement(true)
         setAccessibilityRole(.group)
         setAccessibilityLabel("剪辑时间线")
@@ -66,6 +81,17 @@ final class TimelineView: NSView {
 
     // MARK: 绘制
 
+    /// 放大、滚动和改变大小也会挪动播放头，都会引起重画，在这里一并摆好
+    override func viewWillDraw() {
+        super.viewWillDraw()
+        placePlayhead()
+    }
+
+    private func placePlayhead() {
+        let frame = NSRect(x: x(at: model.playhead) - 6, y: 0, width: 12, height: bounds.height)
+        if playhead.frame != frame { playhead.frame = frame }
+    }
+
     override func draw(_ dirtyRect: NSRect) {
         NSColor(white: 0.11, alpha: 1).setFill()
         bounds.fill()
@@ -88,10 +114,6 @@ final class TimelineView: NSView {
             NSColor.controlAccentColor.setFill()
             NSRect(x: x(at: at) - 1.5, y: clipsY - 3, width: 3, height: Row.clips + 6).fill()
         }
-        let px = x(at: model.playhead)
-        NSColor.white.setFill()
-        NSRect(x: px - 0.75, y: 4, width: 1.5, height: bounds.height - 8).fill()
-        NSBezierPath(ovalIn: NSRect(x: px - 5, y: 2, width: 10, height: 10)).fill()
     }
 
     private func drawRuler() {

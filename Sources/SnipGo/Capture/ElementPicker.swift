@@ -15,6 +15,8 @@ final class ElementPicker {
     private let queue = DispatchQueue(label: "snipgo.elements", qos: .userInteractive)
     private var pending: (point: CGPoint, window: CapturableWindow)?
     private var busy = false
+    /// 每次停止加一，停止前发出的查询据此丢弃
+    private var generation = 0
 
     /// 查询可能要等目标应用响应，放在后台；鼠标移动很快时只查最后停下的位置
     func look(at point: CGPoint, in window: CapturableWindow) {
@@ -27,19 +29,20 @@ final class ElementPicker {
     func stop() {
         pending = nil
         onChange = nil
+        generation += 1
     }
 
     private func next() {
         guard let (point, window) = pending else { busy = false; return }
         pending = nil
-        let top = NSScreen.screens.first?.frame.height ?? 0
+        let top = NSScreen.screens.first?.frame.height ?? 0, generation = generation
         queue.async {
             let rects = Self.chain(pid: window.pid, at: CGPoint(x: point.x, y: top - point.y)).map {
                 CGRect(x: $0.minX, y: top - $0.maxY, width: $0.width, height: $0.height)
             }
             DispatchQueue.main.async { [weak self] in
                 guard let self else { return }
-                self.onChange?(Self.levels(rects, window: window.rect))
+                if generation == self.generation { self.onChange?(Self.levels(rects, window: window.rect)) }
                 self.next()
             }
         }

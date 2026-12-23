@@ -1,5 +1,6 @@
 import AppKit
 import Carbon.HIToolbox
+import os
 
 enum SettingsKey {
     static let playSound = "playSound"
@@ -81,9 +82,10 @@ enum AppSettings {
 
     static var playSound: Bool { defaults.bool(forKey: SettingsKey.playSound) }
     static var imageQuality: Double {
-        let v = defaults.double(forKey: SettingsKey.imageQuality)
-        return v == 0 ? 0.92 : min(max(v, 0.3), 1)
+        validQuality(defaults.double(forKey: SettingsKey.imageQuality))
     }
+    /// 没存过或不是数字时用默认值，其余限制在 0.3–1
+    static func validQuality(_ v: Double) -> Double { v == 0 || !v.isFinite ? 0.92 : min(max(v, 0.3), 1) }
     static var imageFormat: ImageFormat { ImageFormat(rawValue: defaults.string(forKey: SettingsKey.imageFormat) ?? "") ?? .png }
     static var saveAt1x: Bool { defaults.bool(forKey: SettingsKey.saveAt1x) }
     static var recognizeCopies: Bool { defaults.bool(forKey: SettingsKey.recognizeCopies) }
@@ -156,8 +158,12 @@ enum AppSettings {
         let raw = defaults.string(forKey: SettingsKey.filePrefix) ?? "SnipGo_"
         return safePrefix(raw.replacingOccurrences(of: "{app}", with: captureApp ?? "SnipGo"))
     }
-    /// 开始截图或录屏时最前面的应用，只在主线程写入
-    nonisolated(unsafe) static var captureApp: String?
+    /// 开始截图或录屏时最前面的应用。主线程写入，起文件名时可能在后台读
+    static var captureApp: String? {
+        get { frontApp.withLock { $0 } }
+        set { frontApp.withLock { $0 = newValue } }
+    }
+    private static let frontApp = OSAllocatedUnfairLock<String?>(initialState: nil)
     /// 实际写入的文件夹：保存位置下按日期建的子文件夹
     static var outputDirectory: URL {
         let kind = DateFolders(rawValue: defaults.string(forKey: SettingsKey.dateFolders) ?? "") ?? .none
@@ -178,7 +184,7 @@ enum AppSettings {
     }
     static let captureDelays = [3, 5, 10]
     static var captureDelay: Int {
-        get { captureDelays.contains(defaults.integer(forKey: SettingsKey.captureDelay)) ? defaults.integer(forKey: SettingsKey.captureDelay) : 5 }
+        get { let v = defaults.integer(forKey: SettingsKey.captureDelay); return captureDelays.contains(v) ? v : 5 }
         set { defaults.set(newValue, forKey: SettingsKey.captureDelay) }
     }
     static var lastSelection: CGRect? {

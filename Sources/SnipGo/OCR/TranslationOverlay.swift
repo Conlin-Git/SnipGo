@@ -112,21 +112,19 @@ enum TranslationOverlay {
 
     /// 原文的颜色：取与底色差得最远的那部分像素
     private static func ink(of lines: [Box], background: SIMD3<Int>, in p: Pixels) -> SIMD3<Int> {
-        var samples: [(SIMD3<Int>, Int)] = []
-        for b in lines.prefix(3) {
-            for y in b.y0..<b.y1 { for x in b.x0..<b.x1 {
-                let c = p[x, y]
-                samples.append((c, distance(c, background)))
-            } }
+        // 大字一行就有几十万像素，看两遍，不把每个像素都存下来
+        func each(_ body: (SIMD3<Int>, Int) -> Void) {
+            for b in lines.prefix(3) { for y in b.y0..<b.y1 { for x in b.x0..<b.x1 { let c = p[x, y]; body(c, distance(c, background)) } } }
         }
-        let far = samples.map(\.1).max() ?? 0
+        var far = 0
+        each { far = max(far, $1) }
         guard far > 30 else {
             let light = background.x * 3 + background.y * 6 + background.z > 1280
             return light ? SIMD3(repeating: 20) : SIMD3(repeating: 240)
         }
-        let picked = samples.filter { $0.1 * 10 >= far * 8 }.map(\.0)
-        let sum = picked.reduce(SIMD3<Int>(repeating: 0)) { $0 &+ $1 }
-        return SIMD3(sum.x / picked.count, sum.y / picked.count, sum.z / picked.count)
+        var sum = SIMD3<Int>(repeating: 0), count = 0
+        each { if $1 * 10 >= far * 8 { sum = sum &+ $0; count += 1 } }
+        return SIMD3(sum.x / count, sum.y / count, sum.z / count)
     }
 
     // MARK: - 擦除与排字

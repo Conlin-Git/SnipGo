@@ -11,7 +11,7 @@ final class RecordingDraft {
     }
 
     private let url: URL
-    private let lock: Int32
+    private var lock: Int32
 
     /// 文件已经建好后调用。文件锁随进程结束自动放开，同时运行的另一个 SnipGo 看到锁还在，就知道这一段还在录。
     init(_ url: URL) {
@@ -24,8 +24,11 @@ final class RecordingDraft {
     /// 录制结束。文件已经改名或删掉时不用再记；没能放到保存位置、还留在原处时，下次启动再试
     func close() {
         if lock >= 0 { Darwin.close(lock) }
+        lock = -1   // 编号会给别的文件用，不能再关一次
         if !FileManager.default.fileExists(atPath: url.path) { Self.paths.removeAll { $0 == url.path } }
     }
+
+    deinit { if lock >= 0 { Darwin.close(lock) } }
 
     /// 没有收尾或写到一半失败的录像，能不能当成正常视频用
     nonisolated static func isPlayable(_ url: URL) async -> Bool {

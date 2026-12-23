@@ -62,6 +62,7 @@ final class ScrollFrameProcessor: NSObject, SCStreamOutput, SCStreamDelegate, @u
         switch result {
         case .appended, .limitReached:
             sideways = nil
+        case .unchanged where stitcher.isStill && !other.isEmpty: break   // 画面没动，横向也不会有新内容
         default:
             let across = other.process(TransposedFrame(frame, colorSpace: frameSpace))
             // 至少横移几个像素才算数，免得被页面里的小动画误判
@@ -77,11 +78,6 @@ final class ScrollFrameProcessor: NSObject, SCStreamOutput, SCStreamDelegate, @u
 
     private var frameSpace: CGColorSpace?
 
-    private func compose(scale: CGFloat = 1) -> CGImage? {
-        let image = stitcher?.compose(scale: scale)
-        return horizontal ? image?.transposed() : image
-    }
-
     func stream(_ stream: SCStream, didOutputSampleBuffer sampleBuffer: CMSampleBuffer, of type: SCStreamOutputType) {
         guard type == .screen, stitcher != nil, !reachedLimit, sampleBuffer.isValid,
               let attachments = CMSampleBufferGetSampleAttachmentsArray(sampleBuffer, createIfNecessary: false)
@@ -90,12 +86,11 @@ final class ScrollFrameProcessor: NSObject, SCStreamOutput, SCStreamDelegate, @u
               SCFrameStatus(rawValue: raw) == .complete,
               let pb = sampleBuffer.imageBuffer else { return }
 
-        guard CVPixelBufferGetPixelFormatType(pb) == kCVPixelFormatType_32BGRA else { return }
         frameSpace = CVImageBufferGetColorSpace(pb)?.takeUnretainedValue()
-        let frame = PixelBufferFrame(buffer: pb) { buffer in
+        guard let frame = PixelBufferFrame(buffer: pb, makeImage: { buffer in
             let rect = CGRect(x: 0, y: 0, width: CVPixelBufferGetWidth(buffer), height: CVPixelBufferGetHeight(buffer))
             return CIContext().createCGImage(CIImage(cvPixelBuffer: buffer), from: rect)
-        }
+        }) else { return }
         process(frame)
     }
 
@@ -126,7 +121,7 @@ final class ScrollFrameProcessor: NSObject, SCStreamOutput, SCStreamDelegate, @u
         guard let stitcher else { return }
         let total = stitcher.totalHeight
         guard total > 0, total != publishedHeight,
-              let image = compose(scale: min(horizontal ? sidewaysScale : previewScale, previewMaxHeight / CGFloat(total))) else { return }
+              let image = stitcher.preview(scale: horizontal ? sidewaysScale : previewScale, maxHeight: previewMaxHeight, transposed: horizontal) else { return }
         lastPreview = Date()
         publishedHeight = total
         let footer = stitcher.fixedBottom
@@ -143,7 +138,7 @@ final class ScrollFrameProcessor: NSObject, SCStreamOutput, SCStreamDelegate, @u
     /// 停止接收并合成（在处理队列上执行，保证在途帧已处理完）
     func stopAndCompose(_ compose: Bool, completion: @escaping (CGImage?) -> Void) {
         queue.async { [self] in
-            let img = compose ? autoreleasepool { self.compose() } : nil
+            let img = compose ? autoreleasepool { stitcher?.compose(transposed: horizontal) } : nil
             stitcher = nil
             sideways = nil
             DispatchQueue.main.async { completion(img) }
@@ -196,6 +191,7 @@ final class ScrollCaptureSession {
         processor.sidewaysScale = min(1, 140 / selection.height)
         processor.onHorizontal = { [weak self] in
             self?.horizontal = true
+            self?.displayedHeight = 0   // 总长改从选区宽度算起，和之前的高度没有可比性
             self?.autoScroller.horizontal = true
             self?.showHint("正在横向拼接，继续左右滚动即可")
         }
@@ -204,6 +200,7 @@ final class ScrollCaptureSession {
         processor.onPreview = { [weak self] total, footer, image in self?.updatePreview(total: total, footer: footer, preview: image) }
         processor.onError = { [weak self] error in
             guard let self, !self.finished, !self.reachedLimit else { return }
+            self.autoScroller.stop()   // 对话框开着时不能还在滚别人的窗口
             let alert = NSAlert()
             alert.messageText = "长截图中断，如何处理已截取的内容？"
             alert.informativeText = error.localizedDescription
@@ -216,6 +213,7 @@ final class ScrollCaptureSession {
                 try await startStream()
             } catch {
                 guard !self.finished, !self.reachedLimit else { return }
+                self.autoScroller.stop()
                 self.finished = true
                 self.closePanels()
                 CaptureCoordinator.showError("无法开始长截图", error)
@@ -421,7 +419,7 @@ final class ScrollCaptureSession {
     }
 
     private func layoutPreview(imageSize: NSSize) {
-        guard let panel = previewPanel, imageSize.width > 0 else { return }
+        guard let panel = previewPanel, imageSize.width > 0, imageSize.height > 0 else { return }
         let g = globalSelection
         let screen = snapshot.screen.frame
         if horizontal {
@@ -435,7 +433,7 @@ final class ScrollCaptureSession {
             return
         }
         let maxW: CGFloat = 220
-        let maxH = g.maxY - (screen.minY + 20)
+        let maxH = max(40, g.maxY - (screen.minY + 20))
         var w = min(maxW, g.width * 0.45)
         var h = w * imageSize.height / imageSize.width
         if h > maxH { h = maxH; w = h * imageSize.width / imageSize.height }

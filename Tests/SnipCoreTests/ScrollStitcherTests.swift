@@ -12,7 +12,7 @@ final class ScrollStitcherTests: XCTestCase {
         let bytes = try XCTUnwrap(CVPixelBufferGetBaseAddress(buffer))
         for y in 0..<16 { memset(bytes + y * CVPixelBufferGetBytesPerRow(buffer), Int32(y), 32 * 4) }
         CVPixelBufferUnlockBaseAddress(buffer, [])
-        let frame = PixelBufferFrame(buffer: buffer) { _ in XCTFail("unexpected full frame conversion"); return nil }
+        let frame = try XCTUnwrap(PixelBufferFrame(buffer: buffer) { _ in XCTFail("unexpected full frame conversion"); return nil })
         let strip = try XCTUnwrap(frame.makeCGImage(in: CGRect(x: 3, y: 5, width: 10, height: 2)))
         CVPixelBufferLockBaseAddress(buffer, [])
         memset(bytes, 0, CVPixelBufferGetDataSize(buffer))
@@ -309,5 +309,101 @@ final class ScrollStitcherTests: XCTestCase {
         XCTAssertEqual(CGImageFrame(out).withBGRA { data, stride in
             (0..<out.height).filter { row in (0..<Table.width).contains { x in data[row * stride + x * 4] != UInt8(truncatingIfNeeded: table.pixels[(96 + row) * Table.width + x]) } }.count
         }, 0, "没有重复或缺失的行")
+    }
+
+    // MARK: 滚到一半才出现的固定栏
+
+    /// 每步滚动后取一帧；cover 决定那一帧顶部和底部盖着什么
+    private func stitch(_ content: [UInt8], frame height: Int, steps: [Int], cover: (Int) -> (top: [UInt8], bottom: [UInt8])) -> (ScrollStitcher, Int) {
+        let stitcher = ScrollStitcher()
+        var offset = 0
+        for (n, step) in ([0] + steps).enumerated() {
+            offset += step
+            let (top, bottom) = cover(n), row = W * 4
+            var px = rows(content, offset, height)
+            px.replaceSubrange(0..<top.count, with: top)
+            px.replaceSubrange((height * row - bottom.count)..<(height * row), with: bottom)
+            _ = stitcher.process(CGImageFrame(image(px, height: height)))
+            _ = stitcher.preview(scale: 0.3, maxHeight: 900)
+        }
+        return (stitcher, offset)
+    }
+
+    /// 吸底栏中途出现：正文一行不少，底栏只在最后出现一次；预览和成图一致
+    func testFooterThatAppearsLaterIsKeptOnce() throws {
+        let height = 400, content = makeContent(height: 6000, seed: 21)
+        for (size, seed) in [(36, 1), (60, 2), (80, 6)] {
+            var rng = LCG(s: UInt64(seed)), steps: [Int] = []
+            for _ in 0..<40 { steps.append(20 + rng.next() % 100) }
+            let footer = bar(height: size, tone: 90)
+            for start in [1, 2, 9, 30] {   // 30：合并过一次条带之后
+                let (stitcher, offset) = stitch(content, frame: height, steps: steps) { ($0 == 0 ? [] : [], $0 >= start ? footer : []) }
+                let out = try XCTUnwrap(stitcher.compose())
+                XCTAssertEqual(out.height, offset + height, "底栏 \(size)，第 \(start) 帧出现")
+                XCTAssertTrue(pixels(out) == rows(content, 0, offset + height - size) + footer, "底栏 \(size)，第 \(start) 帧出现")
+                XCTAssertGreaterThanOrEqual(stitcher.fixedBottom, size)   // 底栏上方正好是空白时会多算几行，不影响成图
+                let preview = try XCTUnwrap(stitcher.preview(scale: 0.3, maxHeight: 900)), whole = try XCTUnwrap(stitcher.compose(scale: 900 / CGFloat(stitcher.totalHeight)))
+                XCTAssertEqual(preview.height, 900)
+                XCTAssertEqual(preview.width, whole.width)
+                let a = pixels(preview), b = pixels(whole)
+                XCTAssertLessThan(zip(a, b).reduce(0) { $0 + abs(Int($1.0) - Int($1.1)) } / a.count, 14, "预览内容没有错位")
+            }
+        }
+    }
+
+    /// 吸顶栏中途出现，底栏中途消失，都不影响正文
+    func testHeadersAndFootersMayComeAndGo() throws {
+        let height = 400, content = makeContent(height: 6000, seed: 33), header = bar(height: 48, tone: 70), footer = bar(height: 44, tone: 130)
+        var rng = LCG(s: 8), steps: [Int] = []
+        for _ in 0..<36 { steps.append(15 + rng.next() % 95) }
+        let (stitcher, offset) = stitch(content, frame: height, steps: steps) { ($0 >= 6 ? header : [], $0 >= 10 && $0 < 24 ? footer : []) }
+        let out = try XCTUnwrap(stitcher.compose())
+        XCTAssertEqual(out.height, offset + height)
+        XCTAssertTrue(pixels(out) == rows(content, 0, offset + height), "吸顶栏不进正文，消失的底栏不留痕迹")
+    }
+
+    /// 页面停着，中间三分之一在动：不能把上下两块静止的背景当成固定栏
+    func testMovingMiddleDoesNotLockTheRest() throws {
+        let height = 480, content = makeContent(height: 5000, seed: 51), film = makeContent(height: 3000, seed: 52)
+        let stitcher = ScrollStitcher()
+        for y in [0, 60, 120, 180] { _ = stitcher.process(CGImageFrame(image(rows(content, y, height), height: height))) }
+        XCTAssertEqual(stitcher.totalHeight, 180 + height)
+        for k in 1...8 {
+            var px = rows(content, 180, height)
+            px.replaceSubrange((160 * W * 4)..<(230 * W * 4), with: rows(film, k * 13, 70))
+            _ = stitcher.process(CGImageFrame(image(px, height: height)))
+        }
+        XCTAssertLessThan(stitcher.fixedTop + stitcher.fixedBottom, height / 3)
+        for y in [230, 290, 350] { _ = stitcher.process(CGImageFrame(image(rows(content, y, height), height: height))) }
+        XCTAssertTrue(pixels(try XCTUnwrap(stitcher.compose())) == rows(content, 0, 350 + height))
+    }
+
+    /// 横向长图直接翻转着画，和先拼好再翻转逐像素相同；只取列的特征与真翻转后相同
+    func testSidewaysComposeMatchesTransposing() throws {
+        let content = makeContent(height: 1500, seed: 61), stitcher = ScrollStitcher()
+        for y in stride(from: 0, through: 1000, by: 77) { _ = stitcher.process(CGImageFrame(image(rows(content, y, 400), height: 400))) }
+        let direct = try XCTUnwrap(stitcher.compose(transposed: true)), after = try XCTUnwrap(stitcher.compose()?.transposed())
+        XCTAssertEqual([direct.width, direct.height], [stitcher.totalHeight, W])
+        XCTAssertTrue(pixels(direct) == pixels(after))
+        let frame = CGImageFrame(image(rows(content, 0, 333), height: 333)), turned = CGImageFrame(try XCTUnwrap(frame.image.transposed()))
+        let a = ScrollStitcher.extract(TransposedFrame(frame), detailThreshold: 1.2), b = ScrollStitcher.extract(turned, detailThreshold: 1.2)
+        XCTAssertEqual(a.values, b.values)
+        XCTAssertEqual(a.detail, b.detail)
+        XCTAssertTrue(pixels(try XCTUnwrap(TransposedFrame(frame).makeCGImage(in: CGRect(x: 20, y: 31, width: 300, height: 90)))) == pixels(try XCTUnwrap(turned.image.cropping(to: CGRect(x: 20, y: 31, width: 300, height: 90)))))
+        XCTAssertTrue(TransposedFrame(frame).withBGRA { x, xs in turned.withBGRA { y, ys in (0..<W).allSatisfy { memcmp(x + $0 * xs, y + $0 * ys, 333 * 4) == 0 } } })
+    }
+
+    /// 画面没动才算停住；整行内容只要有一处在横着滚就不算
+    func testStillness() {
+        let stitcher = ScrollStitcher()
+        var px = [UInt8](repeating: 255, count: W * 600 * 4)
+        px.replaceSubrange((300 * W * 4)..<(311 * W * 4), with: rows(makeContent(height: 60, seed: 3), 10, 11))
+        stitcher.process(CGImageFrame(image(px, height: 600)))
+        XCTAssertFalse(stitcher.isStill)
+        XCTAssertEqual(stitcher.process(CGImageFrame(image(px, height: 600))), .unchanged)
+        XCTAssertTrue(stitcher.isStill)
+        for y in 300..<311 { let row = y * W * 4; let line = Array(px[row..<(row + W * 4)]); px.replaceSubrange(row..<(row + W * 4), with: line[160...] + line[..<160]) }
+        _ = stitcher.process(CGImageFrame(image(px, height: 600)))
+        XCTAssertFalse(stitcher.isStill, "一行字在横着滚，还要交给横向拼接判断")
     }
 }

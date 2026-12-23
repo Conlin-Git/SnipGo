@@ -70,6 +70,11 @@ final class RecentCaptures: NSObject, NSTableViewDataSource, NSTableViewDelegate
     private var thumbnails: [URL: NSImage] = [:]
     private let kind = NSSegmentedControl(labels: ["全部", "截图", "录屏"], trackingMode: .selectOne, target: nil, action: nil)
     private var texts: [URL: String] = [:]
+    /// 打开列表时读到的录屏和它们的字幕，搜索时逐字筛选不再读盘
+    private var recordings: [(item: RecentRecording, url: URL)] = []
+    private var captions: [URL: String] = [:]
+    private var captionsAreCurrent = false
+    private var captionsTask: Task<Void, Never>?
     private var indexing: Task<Void, Never>?
     private let search = NSSearchField()
 
@@ -87,13 +92,29 @@ final class RecentCaptures: NSObject, NSTableViewDataSource, NSTableViewDelegate
 
     /// 截图和录屏按时间排在一起；录屏按文件名和字幕搜索
     static func rows(captures: [RecentCaptureHistory.Entry], recordings: [(item: RecentRecording, url: URL)], kind: Int, query: String,
-                     text: (CaptureFile) -> String) -> [Row] {
+                     captions: (URL) -> String = { captions(of: $0) }, text: (CaptureFile) -> String) -> [Row] {
         let shots = kind == 2 ? [] : filter(captures, query: query, text: text).map(Row.capture)
         let videos = kind == 1 ? [] : recordings.filter { recording in
-            let captions = query.isEmpty ? "" : RecordingStore.package(for: recording.url)?.project.captions.map(\.text).joined(separator: "\n") ?? ""
+            let captions = query.isEmpty ? "" : captions(recording.url)
             return matches(query, recording.url.lastPathComponent + "\n" + captions, recording.item.time, recording.item.width, recording.item.height)
         }.map { Row.recording($0.item, $0.url) }
         return videos.isEmpty ? shots : (shots + videos).sorted { $0.time > $1.time }
+    }
+
+    private nonisolated static func captions(of video: URL) -> String {
+        RecordingStore.package(for: video)?.project.captions.map(\.text).joined(separator: "\n") ?? ""
+    }
+
+    /// 字幕存在各自的剪辑工程里，开始搜索时在后台读好；读好之前先用上次的
+    private func loadCaptions() {
+        guard captionsTask == nil, !captionsAreCurrent else { return }
+        captionsAreCurrent = true
+        let urls = recordings.map { $0.url }
+        captionsTask = Task {
+            captions = await Task.detached(priority: .userInitiated) { Dictionary(urls.map { ($0, Self.captions(of: $0)) }, uniquingKeysWith: { a, _ in a }) }.value
+            captionsTask = nil
+            refresh(reload: false)
+        }
     }
 
     func recordingsChanged() {
@@ -111,6 +132,7 @@ final class RecentCaptures: NSObject, NSTableViewDataSource, NSTableViewDelegate
                 try? await Task.sleep(for: .seconds(wait))   // 让给手动识别，过一会儿再来
                 wait = min(wait * 2, 30)
             }
+            guard !Task.isCancelled else { return }   // 清空历史时取消，之后可能已经有新的在跑
             let alive = Set(history.entries.map(\.file.url))
             texts = texts.filter { alive.contains($0.key) }
             indexing = nil
@@ -119,12 +141,43 @@ final class RecentCaptures: NSObject, NSTableViewDataSource, NSTableViewDelegate
     /// 识别下一张；全部识别过时返回 nil，中途让给了手动识别时返回 false
     private func indexNext() async -> Bool? {
         guard let file = history.entries.first(where: { texts[$0.file.url] == nil })?.file else { return nil }
-        guard let text = await ImageOutput.indexText(of: file) else { return false }
+        let text = await ImageOutput.indexText(of: file)
+        guard !Task.isCancelled else { return nil }
+        guard let text else { return false }
         texts[file.url] = text
-        if panel?.isVisible == true { refresh() }
+        if panel?.isVisible == true { refresh(reload: false) }
         return true
     }
+
+    /// 正在往外拖的文件
     private var draggedFiles: [CaptureFile] = []
+    /// 刚松手的文件。对方可能过一会儿才读，这时被新截图挤出历史也先不删；用户自己清空或删除时不留
+    private var droppedFiles: [UUID: [CaptureFile]] = [:]
+    var dropGrace = Duration.seconds(30)
+
+    func beginDrag(_ files: [CaptureFile]) { draggedFiles = files }
+
+    func endDrag() {
+        guard !draggedFiles.isEmpty else { return }
+        let id = UUID()
+        droppedFiles[id] = draggedFiles
+        draggedFiles.removeAll()
+        Task { [weak self, dropGrace] in
+            try? await Task.sleep(for: dropGrace)
+            self?.droppedFiles[id] = nil
+        }
+    }
+
+    /// 退出前：按偏好设置清空，并等移出历史的文件真正删完，下次启动不会又冒出来
+    func finishBeforeExit() {
+        autoreleasepool {
+            if !AppSettings.keepRecent { clear() }
+            draggedFiles.removeAll()
+            droppedFiles.removeAll()
+        }
+        ImageOutput.finishCleanup()
+    }
+
     private let table = NSTableView()
     private var panel: NSPanel?
     private var thumbnail: RecentThumbnailPanel?
@@ -162,7 +215,8 @@ final class RecentCaptures: NSObject, NSTableViewDataSource, NSTableViewDelegate
         dismissThumbnail()
         guard showsThumbnail, let screen = NSScreen.screens.first(where: { $0.frame.contains(NSEvent.mouseLocation) }) ?? NSScreen.main else { return }
         let thumbnail = RecentThumbnailPanel(image: previewImage(file), screen: screen,
-            export: { file.url as NSURL },
+            export: { [weak self] in self?.beginDrag([file]); return file.url as NSURL },
+            dropped: { [weak self] in self?.endDrag() },
             actions: [
                 .edit: { CaptureCoordinator.shared.edit(file) },
                 .copy: { [weak self] in self?.quick("已复制") { try await ImageOutput.copy(file) } },
@@ -185,25 +239,24 @@ final class RecentCaptures: NSObject, NSTableViewDataSource, NSTableViewDelegate
         }
     }
 
-    private static func image(_ file: CaptureFile) -> (image: CGImage, size: NSSize)? {
-        guard let source = CGImageSourceCreateWithURL(file.url as CFURL, nil), let image = CGImageSourceCreateImageAtIndex(source, 0, nil) else { return nil }
-        return (image, NSImage(contentsOf: file.url)?.size ?? NSSize(width: image.width, height: image.height))
-    }
-
     private static func save(_ file: CaptureFile) async throws {
         SaveLocationGuide.runIfNeeded()
-        guard let (image, size) = image(file) else { throw CocoaError(.fileReadCorruptFile) }
+        let (image, size) = try await ImageOutput.load(file)
         SavedCopy.apply(try await ImageOutput.save(image, pointSize: size, prepared: file))
     }
 
-    private static func pin(_ file: CaptureFile) {
-        guard let (image, size) = image(file) else { return }
-        PinManager.pin(image, frame: NSRect(origin: NSEvent.mouseLocation, size: size), pointSize: size, lossless: true, remember: false)
+    private static func pin(_ file: CaptureFile, remember: Bool = false) {
+        let point = NSEvent.mouseLocation
+        Task {
+            guard let (image, size) = try? await ImageOutput.load(file) else { return }
+            PinManager.pin(image, frame: NSRect(origin: point, size: size), pointSize: size, lossless: true, remember: remember)
+        }
     }
 
     private func remove(_ file: CaptureFile) {
         dismissThumbnail()
         history.remove(file)
+        for id in droppedFiles.keys { droppedFiles[id]?.removeAll { $0 === file } }
         refresh()
     }
 
@@ -273,10 +326,15 @@ final class RecentCaptures: NSObject, NSTableViewDataSource, NSTableViewDelegate
         panel = window
     }
 
-    private func refresh() {
+    /// reload 为 false 时沿用已经读到的录屏，只去掉文件已经不在的
+    private func refresh(reload: Bool = true) {
         guard panel != nil else { return }
-        let recordings = RecentRecordings.all()
-        rows = Self.rows(captures: history.entries, recordings: recordings, kind: kind.selectedSegment, query: search.stringValue) { texts[$0.url] ?? "" }
+        if reload {
+            recordings = RecentRecordings.all()
+            captionsAreCurrent = false
+        } else { recordings.removeAll { !FileManager.default.fileExists(atPath: $0.url.path) } }
+        if !search.stringValue.isEmpty { loadCaptions() }
+        rows = Self.rows(captures: history.entries, recordings: recordings, kind: kind.selectedSegment, query: search.stringValue, captions: { captions[$0] ?? "" }) { texts[$0.url] ?? "" }
         table.reloadData()
         let empty = history.entries.isEmpty && recordings.isEmpty
         status.stringValue = empty ? "完成截图或录屏后会显示在这里" : rows.isEmpty ? "没有找到相符的内容" : "双击继续编辑，拖到附件区或 Finder，按住 ⌘ 可多选"
@@ -316,10 +374,18 @@ final class RecentCaptures: NSObject, NSTableViewDataSource, NSTableViewDelegate
         }
     }
 
-    @objc private func searchChanged() { refresh() }
+    @objc private func searchChanged() {
+        captionsAreCurrent = false   // 剪辑窗口可能刚改过字幕，在后台再读一遍
+        refresh(reload: search.stringValue.isEmpty)
+    }
 
     @objc func clear() {
         dismissThumbnail()
+        indexing?.cancel()
+        indexing = nil
+        texts.removeAll()
+        thumbnails.removeAll()
+        droppedFiles.removeAll()
         history.clear()
         RecentRecordings.clear()   // 只清列表，录屏文件还在原处
         refresh()
@@ -346,31 +412,28 @@ final class RecentCaptures: NSObject, NSTableViewDataSource, NSTableViewDelegate
             save.allowedContentTypes = [.png]
             save.begin { result in
                 guard result == .OK, let url = save.url else { return }
-                do { try Data(contentsOf: file.url, options: .mappedIfSafe).write(to: url, options: .atomic) }
-                catch { CaptureCoordinator.showError("无法另存截图", error) }
+                Task { do { try await ImageOutput.export(file, to: url) } catch { CaptureCoordinator.showError("无法另存截图", error) } }
             }
             return
         }
-        guard let source = CGImageSourceCreateWithURL(file.url as CFURL, nil),
-              let image = CGImageSourceCreateImageAtIndex(source, 0, nil) else { return }
-        if sender.tag == 2 { ImageTextWindow.show(image); return }
-        let size = NSImage(contentsOf: file.url)?.size ?? NSSize(width: image.width, height: image.height)
-        PinManager.pin(image, frame: NSRect(origin: NSEvent.mouseLocation, size: size), pointSize: size, lossless: true)
+        if sender.tag == 0 { Self.pin(file, remember: true); return }
+        Task { if let (image, _) = try? await ImageOutput.load(file) { ImageTextWindow.show(image) } }
     }
 
     @objc private func compressCapture(_ sender: NSMenuItem) {
-        guard rows.indices.contains(table.clickedRow), let file = rows[table.clickedRow].file, let (image, _) = Self.image(file) else { return }
+        guard rows.indices.contains(table.clickedRow), let file = rows[table.clickedRow].file else { return }
         let limit = ImageCompressor.limits[sender.tag].bytes
         status.stringValue = "正在压缩…"
         Task {
-            guard let result = await Task.detached(priority: .userInitiated, operation: { ImageCompressor.fit(image, within: limit) }).value else {
+            guard let (image, size) = try? await ImageOutput.load(file) else { status.stringValue = "无法读取这张截图"; return }
+            guard let result = await Task.detached(priority: .userInitiated, operation: { ImageCompressor.fit(image, within: limit, width: size.width) }).value else {
                 status.stringValue = "压不到这么小，请选大一档"
                 return
             }
             SaveLocationGuide.runIfNeeded()
             let url = ImageOutput.uniqueURL(ext: "jpg")
             do {
-                try result.data.write(to: url, options: .withoutOverwriting)
+                try await Task.detached(priority: .userInitiated) { try result.data.write(to: url, options: .withoutOverwriting) }.value
                 let copied = SavedCopy.apply(url)
                 status.stringValue = "已保存 \(ByteCountFormatter.string(fromByteCount: Int64(result.data.count), countStyle: .file))，\(result.width) × \(result.height)" + (copied == nil ? "" : "，并复制\(AppSettings.savedCopy.title)")
                 NSWorkspace.shared.activateFileViewerSelecting([url])
@@ -399,8 +462,8 @@ final class RecentCaptures: NSObject, NSTableViewDataSource, NSTableViewDelegate
         Task {
             var images: [(CGImage, CGFloat)] = []
             for file in files {
-                guard let image = NSImage(contentsOf: file.url), let cg = image.cgImage(forProposedRect: nil, context: nil, hints: nil) else { continue }
-                images.append((cg, CGFloat(cg.width) / max(image.size.width, 1)))
+                guard let (image, size) = try? await ImageOutput.load(file) else { continue }
+                images.append((image, CGFloat(image.width) / max(size.width, 1)))
             }
             let sources = images.map(\.0), density = images.map(\.1).max() ?? 1
             guard let result = await Task.detached(priority: .userInitiated, operation: { ImageCompose.join(sources, vertical: vertical) }).value else {
@@ -489,11 +552,11 @@ final class RecentCaptures: NSObject, NSTableViewDataSource, NSTableViewDelegate
     func tableView(_ tableView: NSTableView, draggingSession session: NSDraggingSession,
                    willBeginAt screenPoint: NSPoint, forRowIndexes rowIndexes: IndexSet) {
         // 清空历史或加入新截图时，已开始的拖拽仍持有这些文件。
-        draggedFiles = rowIndexes.compactMap { rows.indices.contains($0) ? rows[$0].file : nil }
+        beginDrag(rowIndexes.compactMap { rows.indices.contains($0) ? rows[$0].file : nil })
     }
 
     func tableView(_ tableView: NSTableView, draggingSession session: NSDraggingSession,
                    endedAt screenPoint: NSPoint, operation: NSDragOperation) {
-        draggedFiles.removeAll()
+        endDrag()
     }
 }

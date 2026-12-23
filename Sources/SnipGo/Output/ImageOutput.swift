@@ -42,24 +42,28 @@ final class CaptureFile: Sendable {
 
     deinit {
         ImageOutput.encoded.removeObject(forKey: url as NSURL)
-        for file in [url, editBase, editRecord, textIndex] { try? FileManager.default.removeItem(at: file) }
+        // 清空历史时一次要删几百个文件，不在主线程上等；退出前由 finishCleanup 等它删完
+        let files = [url, editBase, editRecord, textIndex]
+        ImageOutput.cleanup.async { for file in files { try? FileManager.default.removeItem(at: file) } }
     }
 }
 
 enum ImageOutput {
     static let soundPath = "/System/Library/Components/CoreAudio.component/Contents/SharedSupport/SystemSounds/system/Screen Capture.aif"
     private static let queue = DispatchQueue(label: "snipgo.image-output", qos: .userInitiated)
+    fileprivate static let cleanup = DispatchQueue(label: "snipgo.capture-cleanup", qos: .utility)
+    /// 等移出历史的截图真正从磁盘上删掉
+    static func finishCleanup() { cleanup.sync {} }
     private static let pngType = UTType.png.identifier as CFString
     private static let jpegType = UTType.jpeg.identifier as CFString
     private static let heicType = UTType.heic.identifier as CFString
 
     private static let sound = NSSound(contentsOfFile: soundPath, byReference: true) ?? NSSound(named: "Pop")
-    private static let stamp: DateFormatter = {
-        let f = DateFormatter()
-        f.locale = Locale(identifier: "en_US_POSIX")
-        f.dateFormat = "yyyy-MM-dd_HH-mm-ss"
-        return f
-    }()
+    /// 文件名里的时间；主线程和后台都会用
+    static func stamp(_ date: Date = Date()) -> String {
+        let c = Calendar(identifier: .gregorian).dateComponents([.year, .month, .day, .hour, .minute, .second], from: date)
+        return String(format: "%04d-%02d-%02d_%02d-%02d-%02d", c.year ?? 0, c.month ?? 0, c.day ?? 0, c.hour ?? 0, c.minute ?? 0, c.second ?? 0)
+    }
     fileprivate static let encoded: NSCache<NSURL, NSData> = {
         let cache = NSCache<NSURL, NSData>()
         cache.totalCostLimit = 48 * 1024 * 1024
@@ -123,22 +127,32 @@ enum ImageOutput {
             let text = TextLayout.compose(try await TextRecognizer.recognize(image, priority: .background))
             try? text.write(to: file.textIndex, atomically: true, encoding: .utf8)
             return text
-        } catch { return error is TextRecognizer.Interrupted ? nil : "" }
+        } catch { return error is TextRecognizer.Interrupted || error is CancellationError ? nil : "" }
+    }
+
+    /// 读出已解码的图片，以及按 DPI 换算的 pt 尺寸
+    private static func image(_ url: URL) throws -> (image: CGImage, size: CGSize) {
+        guard let source = CGImageSourceCreateWithURL(url as CFURL, nil),
+              let image = CGImageSourceCreateImageAtIndex(source, 0, [kCGImageSourceShouldCacheImmediately: true] as CFDictionary)
+        else { throw CocoaError(.fileReadCorruptFile) }
+        let info = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any]
+        let dpi = (info?[kCGImagePropertyDPIWidth] as? Double).flatMap { $0 > 0 ? $0 : nil } ?? 72
+        return (image, CGSize(width: Double(image.width) * 72 / dpi, height: Double(image.height) * 72 / dpi))
+    }
+
+    /// 在后台读出历史里的一张
+    static func load(_ file: CaptureFile) async throws -> (image: CGImage, size: CGSize) { try await run { try image(file.url) } }
+
+    /// 原样另存到用户选的位置，覆盖已有文件
+    static func export(_ file: CaptureFile, to url: URL) async throws {
+        try await run { try Data(contentsOf: file.url, options: .mappedIfSafe).write(to: url, options: .atomic) }
     }
 
     /// 读回可以继续编辑的底图和标注；没有记录时直接编辑成图
     static func editable(_ file: CaptureFile) async -> EditSource? {
         try? await run {
-            func image(_ url: URL) throws -> (CGImage, CGSize) {
-                guard let source = CGImageSourceCreateWithURL(url as CFURL, nil),
-                      let image = CGImageSourceCreateImageAtIndex(source, 0, [kCGImageSourceShouldCacheImmediately: true] as CFDictionary)
-                else { throw CocoaError(.fileReadCorruptFile) }
-                let info = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any]
-                let dpi = (info?[kCGImagePropertyDPIWidth] as? Double).flatMap { $0 > 0 ? $0 : nil } ?? 72
-                return (image, CGSize(width: Double(image.width) * 72 / dpi, height: Double(image.height) * 72 / dpi))
-            }
             if let data = try? Data(contentsOf: file.editRecord), let record = try? JSONDecoder().decode(EditRecord.self, from: data),
-               let base = try? image(file.editBase) { return EditSource(base: base.0, record: record) }
+               let base = try? image(file.editBase) { return EditSource(base: base.image, record: record) }
             let (flat, size) = try image(file.url)
             return EditSource(base: flat, record: EditRecord(size: size, annotations: [], backdrop: nil))
         }
@@ -158,7 +172,7 @@ enum ImageOutput {
     }
 
     private static func uniqueURL(ext: String, directory: URL, prefix: String) -> URL {
-        let base = prefix + stamp.string(from: Date())
+        let base = prefix + stamp()
         var url = directory.appendingPathComponent("\(base).\(ext)")
         var number = 1
         while FileManager.default.fileExists(atPath: url.path) {
@@ -259,7 +273,8 @@ enum ImageOutput {
     }
 
     private static func write(_ image: CGImage, pointSize: NSSize, format: ImageFormat, to url: URL) throws {
-        guard let destination = CGImageDestinationCreateWithURL(url as CFURL, [.png: pngType, .jpg: jpegType, .heic: heicType, .avif: "public.avif" as CFString][format]!, 1, nil)
+        let type = switch format { case .png: pngType; case .jpg: jpegType; case .heic: heicType; case .avif: "public.avif" as CFString }
+        guard let destination = CGImageDestinationCreateWithURL(url as CFURL, type, 1, nil)
         else { throw CocoaError(.fileWriteUnknown, userInfo: [NSURLErrorKey: url]) }
         try encode(image, pointSize: pointSize, format: format, destination: destination)
     }
@@ -298,9 +313,11 @@ enum ImageOutput {
     /// JPG 不支持透明：铺白底。
     static func flattened(_ image: CGImage) -> CGImage? {
         let space = image.colorSpace.flatMap { $0.model == .rgb ? $0 : nil } ?? CGColorSpace(name: CGColorSpace.sRGB)!
-        guard let context = CGContext(data: nil, width: image.width, height: image.height, bitsPerComponent: 8,
-                                      bytesPerRow: 0, space: space,
-                                      bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue) else { return nil }
+        func canvas(_ space: CGColorSpace) -> CGContext? {
+            CGContext(data: nil, width: image.width, height: image.height, bitsPerComponent: 8, bytesPerRow: 0, space: space, bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue)
+        }
+        // 扩展范围（HDR）的色彩空间建不了 8 位画布，换成相近的普通色域
+        guard let context = canvas(space) ?? CGColorSpace(name: space.isWideGamutRGB ? CGColorSpace.displayP3 : CGColorSpace.sRGB).flatMap(canvas) else { return nil }
         let bounds = CGRect(x: 0, y: 0, width: image.width, height: image.height)
         context.setFillColor(CGColor(gray: 1, alpha: 1))
         context.fill(bounds)

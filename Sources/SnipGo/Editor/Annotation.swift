@@ -477,16 +477,16 @@ enum AnnotationRenderer {
         var overlay: (rect: CGRect, image: CGImage)?
         let texture: (AnnotationTool) -> CGImage?
         /// 用周围颜色填平某个区域后的画面
-        var patch: (CGRect) -> CGImage? = { _ in nil }
+        var patch: (CGRect) -> (image: CGImage, isDraft: Bool)? = { _ in nil }
     }
 
     /// 按先后顺序绘制全部标注
     static func draw(_ list: [Annotation], in ctx: CGContext, selection: CGRect, base: Base) {
         // 聚光灯合成一层压暗。放在最后一块马赛克之后，暗处的马赛克不会显得更亮
         let lights = list.filter { $0.tool == .spotlight }
-        let position = max(list.firstIndex { $0.tool == .spotlight } ?? -1, list.lastIndex { $0.tool.hides } ?? -1)
+        let position = max(list.firstIndex { $0.tool == .spotlight } ?? -1, list.lastIndex { $0.tool.hides } ?? -1), masks = list.filter { $0.tool.hides }
         for (i, a) in list.enumerated() {
-            if a.tool != .spotlight { draw(a, in: ctx, masks: list.filter { $0.tool.hides }, base: base) }
+            if a.tool != .spotlight { draw(a, in: ctx, masks: masks, base: base) }
             if i == position, !lights.isEmpty { drawSpotlights(lights, in: ctx, selection: selection) }
         }
     }
@@ -534,7 +534,7 @@ enum AnnotationRenderer {
             ctx.strokePath()
         case .mosaic where a.isErase:
             let area = rect(p0, p1)
-            if let patch = base.patch(area) { ctx.interpolationQuality = .none; ctx.draw(patch, in: area) }
+            if let patch = base.patch(area) { ctx.interpolationQuality = patch.isDraft ? .medium : .none; ctx.draw(patch.image, in: area) }
         case .mosaic, .blur:
             guard let texture = base.texture(a.tool) else { return }
             if a.isArea {

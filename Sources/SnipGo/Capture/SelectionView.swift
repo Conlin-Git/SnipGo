@@ -88,6 +88,8 @@ final class SelectionView: NSView {
     private var mosaicImage: CGImage?
     private var blurImage: CGImage?
     private var cache: (revision: Int, frame: CGRect, scale: CGFloat, image: CGImage)?
+    /// 上一次画已有标注时的版本和范围
+    private var drawn: (revision: Int, frame: CGRect)?
     private final class Lens: NSView {
         weak var owner: SelectionView?
         override func hitTest(_ point: NSPoint) -> NSView? { nil }
@@ -106,7 +108,7 @@ final class SelectionView: NSView {
         case creating(start: CGPoint)
         case moving(start: CGPoint, original: CGRect)
         case resizing(handle: Int, start: CGPoint, original: CGRect)
-        case movingAnnotations(index: Int, start: CGPoint, originals: [Int: Annotation], extent: CGRect)
+        case movingAnnotations(index: Int, start: CGPoint, originals: [Int: Annotation], extent: CGRect, others: [CGRect])
         case resizingAnnotation(index: Int, handle: Int, original: Annotation)
         case rotatingAnnotation(index: Int, handle: CGPoint, original: Annotation)
         case drawing
@@ -131,6 +133,7 @@ final class SelectionView: NSView {
     private var pinButton: PinCornerButton?
     private var stampPicker: StampPicker?
     private var edges: EdgeFinder?
+    private var edgeTask: Task<EdgeFinder?, Never>?
     /// 录屏模式：底部控制条
     private var recordBar: RecordControlBar?
     private var textEditor: AnnotationTextEditor?
@@ -232,27 +235,45 @@ final class SelectionView: NSView {
         return mosaicImage
     }
 
-    private var base: AnnotationRenderer.Base {
-        .init(image: snapshot.image, rect: imageRect, overlay: canvas.translation, texture: { [unowned self] in texture($0) },
-              patch: { [unowned self] in patch($0) })
+    /// 选中模糊工具时先在后台做好，画第一笔不用等
+    private func prepareBlur() {
+        guard blurImage == nil else { return }
+        let image = snapshot.image, radius = 9 * pixelScale * snapshot.zoom
+        Task { [weak self] in
+            let blur = await Task.detached(priority: .userInitiated) { AnnotationRenderer.makeBlur(from: image, radius: radius) }.value
+            if let self, blurImage == nil { blurImage = blur }
+        }
     }
 
-    private var patches: [String: CGImage] = [:]
+    private func base(exact: Bool) -> AnnotationRenderer.Base {
+        .init(image: snapshot.image, rect: imageRect, overlay: canvas.translation, texture: { [unowned self] in texture($0) },
+              patch: { [unowned self] in patch($0, exact: exact) })
+    }
 
-    /// 擦除区域的填充画面；拖动时每帧都要重画，按像素位置缓存
-    private func patch(_ area: CGRect) -> CGImage? {
+    private let patches: NSCache<NSString, CGImage> = {
+        let cache = NSCache<NSString, CGImage>()
+        cache.totalCostLimit = 256 * 1_024 * 1_024
+        return cache
+    }()
+
+    /// 擦除区域的填充画面，按像素位置缓存。正在拖的框每一帧大小都不同，先用缩小的画面，也不占缓存，松手后再按原尺寸算
+    private func patch(_ area: CGRect, exact: Bool) -> (image: CGImage, isDraft: Bool)? {
         let s = pixelScale
         let pixels = CGRect(x: (area.minX - imageRect.minX) * s, y: (imageRect.maxY - area.maxY) * s, width: area.width * s, height: area.height * s).integral
-        let key = "\(pixels)"
-        if let cached = patches[key] { return cached }
-        guard let image = ImageCompose.fill(snapshot.image, area: pixels) else { return nil }
-        if patches.count > 24 { patches.removeAll() }
-        patches[key] = image
-        return image
+        let key = "\(pixels)" as NSString
+        if let cached = patches.object(forKey: key) { return (cached, false) }
+        var reduce = 1
+        if case .none = drag {} else if !exact, !annotations.contains(where: { $0.isErase && AnnotationRenderer.rect($0.points.first ?? .zero, $0.points.last ?? .zero) == area }) {
+            reduce = max(1, Int((pixels.width * pixels.height / 500_000).squareRoot().rounded(.up)))
+        }
+        guard let image = ImageCompose.fill(snapshot.image, area: pixels, reduce: reduce) else { return nil }
+        if case .none = drag { patches.setObject(image, forKey: key, cost: image.bytesPerRow * image.height) }
+        return (image, reduce > 1)
     }
 
-    private func draw(_ list: [Annotation], in ctx: CGContext, selection: CGRect) {
-        AnnotationRenderer.draw(list, in: ctx, selection: selection, base: base)
+    /// exact：导出时始终按原尺寸，哪怕正拖到一半
+    private func draw(_ list: [Annotation], in ctx: CGContext, selection: CGRect, exact: Bool = false) {
+        AnnotationRenderer.draw(list, in: ctx, selection: selection, base: base(exact: exact))
     }
 
     // MARK: - 绘制
@@ -382,6 +403,12 @@ final class SelectionView: NSView {
             return
         }
         let scale = magnification == 1 ? pixelScale : max(pixelScale, snapshot.screen.backingScaleFactor * magnification)
+        // 放大后平移、移动选区时每一帧的范围都不同，存成图反而更慢；范围停下来、再画一次时才存
+        if drawn?.revision != canvas.revision || drawn?.frame != area {
+            (drawn, cache) = ((canvas.revision, area), nil)
+            draw(annotations, in: ctx, selection: selection)
+            return
+        }
         if cache?.revision != canvas.revision || cache?.frame != area || cache?.scale != scale {
             guard let bitmap = CGContext(data: nil, width: Int(ceil(area.width * scale)), height: Int(ceil(area.height * scale)),
                 bitsPerComponent: 8, bytesPerRow: 0, space: AnnotationRenderer.textureColorSpace(snapshot.image),
@@ -395,7 +422,8 @@ final class SelectionView: NSView {
             if let image = bitmap.makeImage() { cache = (canvas.revision, area, scale, image) }
         }
         if let cache, cache.revision == canvas.revision && cache.frame == area {
-            ctx.draw(cache.image, in: area)
+            // 位图的宽高向上取整过，按它实际对应的大小画，直接画和用位图画才不会错开
+            ctx.draw(cache.image, in: CGRect(origin: area.origin, size: CGSize(width: CGFloat(cache.image.width) / scale, height: CGFloat(cache.image.height) / scale)))
         } else {
             draw(annotations, in: ctx, selection: selection)
         }
@@ -488,8 +516,9 @@ final class SelectionView: NSView {
 
     @objc private func pickSize(_ item: NSMenuItem) {
         CaptureCanvas.ratio = nil
-        let size = SelectionShape.sizes[item.tag]
-        resizeSelection(to: CGSize(width: CGFloat(size.0) / pixelScale, height: CGFloat(size.1) / pixelScale))
+        // 跨屏时按最高的像素密度导出
+        let size = SelectionShape.sizes[item.tag], scale = selection.flatMap { canvas.views(intersecting: $0).map(\.pixelScale).max() } ?? pixelScale
+        resizeSelection(to: CGSize(width: CGFloat(size.0) / scale, height: CGFloat(size.1) / scale))
     }
 
     @objc private func typeSize() {
@@ -656,7 +685,7 @@ final class SelectionView: NSView {
             if subviews.contains(where: { !$0.isHidden && $0 !== liveText && $0.frame.contains(inView) }) { return }
             if canvas.recordAreaIsFixed { NSCursor.arrow.set(); return }
             if canvas.hasPendingText { return }
-            if canvas.labelOwner === self, sizeLabel(sel).box.contains(inView) {
+            if canvas.labelOwner === self, drawnLabel.contains(inView) {
                 NSCursor.pointingHand.set()
             } else if annotationHandle(at: p) != nil || isOnRotationHandle(p) {
                 NSCursor.crosshair.set()
@@ -683,6 +712,7 @@ final class SelectionView: NSView {
             canvas.picker.onChange = { [weak self] in self?.showElements($0) }
             canvas.picker.look(at: p, in: target)
         } else {
+            canvas.picker.stop()   // 还没返回的查询结果已经过时，不能再盖回来
             canvas.elements = []
             hoverRect = target?.rect.intersection(canvas.unionRect) ?? (canvas.recordPicksWindow ? nil : imageRect)
         }
@@ -725,6 +755,7 @@ final class SelectionView: NSView {
             return
         }
         AppSettings.picksElements.toggle()
+        canvas.picker.stop()
         canvas.elements = []
         hoverRect = canvas.cursor.flatMap { p in canvas.windows.first { $0.rect.contains(p) }?.rect.intersection(canvas.unionRect) }
         canvas.redraw()
@@ -735,6 +766,7 @@ final class SelectionView: NSView {
     }
 
     override func rightMouseDown(with event: NSEvent) {
+        guard !isScrolling, case .none = drag else { return }   // 左键还按着时误触右键，不能打断正在做的
         let point = location(event)
         if tool == .step, let index = stepIndex(at: point) {
             canvas.commitPendingText()
@@ -753,6 +785,8 @@ final class SelectionView: NSView {
         if canvas.hasPendingText || tool != nil || canvas.selectedIndex != nil {
             canvas.selectedIndex = nil
             setTool(nil)
+        } else if canvas.closeTextCard() {
+            return   // 正在剪掉一段，或开着卡片：先退出这一步
         } else if !annotations.isEmpty {
             canvas.flash("已保留标注，按 Esc 取消截图")
         } else { delegate?.selectionView(self, perform: .cancel) }
@@ -863,7 +897,9 @@ final class SelectionView: NSView {
             if mode == .screenshot, tool == nil, sel.contains(p), let index = canvas.annotationIndex(at: p) {
                 if !canvas.selectedIndices.contains(index) { canvas.selectedIndex = index }
                 let originals = Dictionary(uniqueKeysWithValues: canvas.selectedIndices.map { ($0, annotations[$0]) })
-                drag = .movingAnnotations(index: index, start: p, originals: originals, extent: CaptureCanvas.bounds(of: Array(originals.values)))
+                // 拖动途中其他标注不会变，可以吸附的边只算一次
+                let boxes = canvas.hitBounds, others = annotations.indices.filter { originals[$0] == nil && annotations[$0].tool != .spotlight }.map { boxes[$0].insetBy(dx: 4, dy: 4) }
+                drag = .movingAnnotations(index: index, start: p, originals: originals, extent: CaptureCanvas.bounds(of: Array(originals.values)), others: others)
                 NSCursor.closedHand.set()
                 return
             }
@@ -1000,7 +1036,7 @@ final class SelectionView: NSView {
             let fitted = r.intersection(lim)
             if let ratio = CaptureCanvas.ratio { selection = SelectionShape.locked(fitted, ratio: ratio, handle: h, in: lim) }
             else { selection = event.modifierFlags.contains(.command) ? fitted : self.fitted(fitted, moving: h) }
-        case .movingAnnotations(_, let start, let originals, let extent):
+        case .movingAnnotations(_, let start, let originals, let extent, let others):
             guard let sel = selection, didDrag || hypot(p.x - start.x, p.y - start.y) >= 3 else { return }
             if !didDrag { hideBars() }
             didDrag = true
@@ -1010,7 +1046,6 @@ final class SelectionView: NSView {
             // 靠近选区或其他标注的边缘、中线时吸附，按住 ⌘ 不吸附
             var shift = CGPoint(x: dx, y: dy)
             if event.modifierFlags.contains(.command) { canvas.guides = [] } else {
-                let others = annotations.indices.filter { originals[$0] == nil && annotations[$0].tool != .spotlight }.map { annotations[$0].hitPath.boundingBoxOfPath.insetBy(dx: 4, dy: 4) }
                 let snap = AlignmentGuide.snap(extent.insetBy(dx: 4, dy: 4).offsetBy(dx: dx, dy: dy), to: [sel] + others)
                 shift.x += snap.offset.x
                 shift.y += snap.offset.y
@@ -1112,7 +1147,7 @@ final class SelectionView: NSView {
                 canvas.changeAnnotations { $0.append(c) }
             }
             current = nil
-        case .movingAnnotations(let index, let start, let originals, _):
+        case .movingAnnotations(let index, let start, let originals, _, _):
             if !didDrag, originals.count == 1, originals[index]?.tool == .text, !event.modifierFlags.contains(.option) {
                 drag = .none
                 beginText(at: start, editing: index)
@@ -1182,13 +1217,18 @@ final class SelectionView: NSView {
 
     /// 整屏像素，拖选区时用来找边界；第一次按下鼠标前在后台准备好
     private func prepareEdges() {
-        guard edges == nil, AppSettings.snapsSelection else { return }
+        guard edges == nil, edgeTask == nil, AppSettings.snapsSelection else { return }
         let image = snapshot.image
+        // 每块 5K 屏要占近 60 MB，还没开始就关掉的不必再算
+        let work = Task.detached(priority: .userInitiated) { Task.isCancelled ? nil : EdgeFinder(image) }
+        edgeTask = work
         Task { [weak self] in
-            let finder = await Task.detached(priority: .userInitiated) { EdgeFinder(image) }.value
+            let finder = await work.value
             self?.edges = finder
         }
     }
+
+    deinit { edgeTask?.cancel() }
 
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
@@ -1238,8 +1278,8 @@ final class SelectionView: NSView {
             }
         }
         switch Int(event.keyCode) {
-        case 53: // Esc：有贴纸面板或结果卡片时先关闭它们
-            if canvas.isCutting { endCutting() } else if stampPicker != nil { closeStampPicker() } else if textCard != nil { closeTextCard() } else { delegate?.selectionView(self, perform: .cancel) }
+        case 53: // Esc：有贴纸面板、结果卡片或背景卡片时先关闭它们，不管开在哪块屏幕上
+            if !canvas.closeTextCard() { delegate?.selectionView(self, perform: .cancel) }
         case 36, 76: // Enter
             if selection != nil { delegate?.selectionView(self, perform: mode == .record ? .startRecord : .copy) }
         case 123, 124, 125, 126: // 方向键微调
@@ -1524,6 +1564,7 @@ final class SelectionView: NSView {
 
     func closeBackdropCard() {
         guard let card = backdropCard else { return }
+        card.model.onChange = nil   // 还在取的壁纸晚到时，不能把背景又加回来
         card.removeFromSuperview()
         backdropCard = nil
         canvas.backdrop = nil
@@ -1771,6 +1812,7 @@ final class SelectionView: NSView {
 
     private func setTool(_ t: AnnotationTool?) {
         if t == .highlighter { findTextLines() }
+        if t == .blur { canvas.views.forEach { $0.prepareBlur() } }
         canvas.commitPendingText()
         canvas.selectedIndex = nil
         tool = t
@@ -1971,7 +2013,7 @@ final class SelectionView: NSView {
             // 马赛克、放大镜的底图按屏取用，逐屏裁剪绘制
             ctx.saveGState()
             if parts.count > 1 { ctx.clip(to: v.bounds) }
-            v.draw(canvas.visibleAnnotations, in: ctx, selection: sel)
+            v.draw(canvas.visibleAnnotations, in: ctx, selection: sel, exact: true)
             ctx.restoreGState()
         }
         return ctx.makeImage()

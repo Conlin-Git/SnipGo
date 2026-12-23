@@ -10,12 +10,10 @@ enum TextRecognizer {
     /// 识别图片中的文字，返回排好版的文本（没有文字时返回空字符串）。
     /// 给截图建索引时传 .background，途中有手动识别就抛出 Interrupted，由调用方稍后重来。
     static func recognize(_ image: CGImage, priority: TaskPriority = .userInitiated) async throws -> [TextFragment] {
-        let quiet = priority == .background
-        return try await Task.detached(priority: priority) {
-            if !quiet { gate.enter() }
-            defer { if !quiet { gate.leave() } }
+        let job = Job(quiet: priority == .background)
+        return try await run(job, priority: priority) {
             let tiles = tiles(height: image.height)
-            guard tiles.count > 1 else { return try recognizeRow(image, quiet: quiet) }
+            guard tiles.count > 1 else { return try recognizeRow(image, job: job) }
             var result: [TextFragment] = []
             for (i, tile) in tiles.enumerated() {
                 try autoreleasepool {
@@ -24,11 +22,45 @@ enum TextRecognizer {
                     // 重叠区以中线为界，两边各取完整的文字，避免切口处的半行字
                     let top = i == 0 ? 0 : Double(tile.lowerBound + tiles[i - 1].upperBound) / 2
                     let bottom = i == tiles.count - 1 ? .infinity : Double(tiles[i + 1].lowerBound + tile.upperBound) / 2
-                    append(try recognizeRow(part, quiet: quiet), offset: Double(tile.lowerBound), keeping: top..<bottom, to: &result)
+                    append(try recognizeRow(part, job: job), offset: Double(tile.lowerBound), keeping: top..<bottom, to: &result)
                 }
             }
             return result
-        }.value
+        }
+    }
+
+    /// 在后台识别。调用方的任务取消时（比如关掉了卡片）停下正在跑的请求，剩下的分段也不再识别
+    private static func run<T: Sendable>(_ job: Job, priority: TaskPriority = .userInitiated, _ work: @escaping @Sendable () throws -> T) async throws -> T {
+        let task = Task.detached(priority: priority) {
+            if !job.quiet { gate.enter() }
+            defer { if !job.quiet { gate.leave() } }
+            return try work()
+        }
+        return try await withTaskCancellationHandler { try await task.value } onCancel: {
+            task.cancel()
+            job.cancel()
+        }
+    }
+
+    private final class Job: @unchecked Sendable {
+        let quiet: Bool
+        private let lock = NSLock()
+        private var current: VNRequest?
+
+        init(quiet: Bool) { self.quiet = quiet }
+
+        func perform(_ request: VNRequest, with handler: VNImageRequestHandler) throws {
+            try Task.checkCancellation()
+            lock.withLock { current = request }
+            defer { lock.withLock { current = nil } }
+            do { if quiet { try gate.perform(request, with: handler) } else { try handler.perform([request]) } } catch {
+                try Task.checkCancellation()   // 取消时系统报的是它自己的错误，统一成 CancellationError
+                throw error
+            }
+            try Task.checkCancellation()
+        }
+
+        func cancel() { lock.withLock { current }?.cancel() }
     }
 
     struct Interrupted: Error {}
@@ -37,23 +69,30 @@ enum TextRecognizer {
     private final class Gate: @unchecked Sendable {
         private let lock = NSLock()
         private var active = 0
-        private var quiet: VNRequest?
-        private var stopped = false
+        /// 正在跑的后台识别，以及有没有被要求让开。清空历史后重新建索引时，新旧两个会短暂同时在
+        private var quiet: [ObjectIdentifier: (request: VNRequest, stopped: Bool)] = [:]
 
         func enter() {
-            guard let request = lock.withLock({ active += 1; stopped = true; return quiet }) else { return }
-            request.cancel()
-            // 正好还没开始执行时取消不起作用，稍后再补几次
-            for delay in [0.05, 0.3, 1] { DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + delay) { request.cancel() } }
+            let running = lock.withLock {
+                active += 1
+                for id in quiet.keys { quiet[id]?.stopped = true }
+                return quiet.values.map { $0.request }
+            }
+            for request in running {
+                request.cancel()
+                // 正好还没开始执行时取消不起作用，稍后再补几次
+                for delay in [0.05, 0.3, 1] { DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + delay) { [weak request] in request?.cancel() } }
+            }
         }
 
         func leave() { lock.withLock { active -= 1 } }
 
         /// 后台识别；没有轮到或中途被取消时抛出 Interrupted
         func perform(_ request: VNRequest, with handler: VNImageRequestHandler) throws {
-            guard lock.withLock({ if active == 0 { quiet = request; stopped = false }; return active == 0 }) else { throw Interrupted() }
+            let id = ObjectIdentifier(request)
+            guard lock.withLock({ if active == 0 { quiet[id] = (request, false) }; return active == 0 }) else { throw Interrupted() }
             let result = Result { try handler.perform([request]) }
-            guard lock.withLock({ quiet = nil; return !stopped }) else { throw Interrupted() }
+            guard lock.withLock({ quiet.removeValue(forKey: id)?.stopped == false }) else { throw Interrupted() }
             try result.get()
         }
     }
@@ -86,15 +125,15 @@ enum TextRecognizer {
     }
 
     /// 识别一段；太宽时分栏，横跨交界的行按词归到两边，排版时再接成一行
-    private static func recognizeRow(_ image: CGImage, quiet: Bool) throws -> [TextFragment] {
+    private static func recognizeRow(_ image: CGImage, job: Job) throws -> [TextFragment] {
         let columns = columns(width: image.width)
-        guard columns.count > 1 else { return try recognizeSync(image, quiet: quiet).map(\.fragment) }
+        guard columns.count > 1 else { return try recognizeSync(image, job: job).map(\.fragment) }
         var result: [TextFragment] = []
         for (i, column) in columns.enumerated() {
             try autoreleasepool {
                 guard let part = image.cropping(to: CGRect(x: column.lowerBound, y: 0, width: column.count, height: image.height)) else { throw CocoaError(.fileReadUnknown) }
                 let start = Double(column.lowerBound), end = i == columns.count - 1 ? .infinity : Double(columns[i + 1].lowerBound + column.upperBound) / 2
-                let found = try recognizeSync(part, quiet: quiet)
+                let found = try recognizeSync(part, job: job)
                 result += found.compactMap { fragment, text in
                     // 系统偶尔把一行认出两次，后一次只是其中一截
                     guard !found.contains(where: { sameRow($0.fragment, fragment) && $0.fragment.minX <= fragment.minX && $0.fragment.maxX >= fragment.maxX && $0.fragment.maxX - $0.fragment.minX > fragment.maxX - fragment.minX }) else { return nil }
@@ -153,20 +192,18 @@ enum TextRecognizer {
             fragment.maxY += offset
             let middle = (fragment.minY + fragment.maxY) / 2
             guard middle >= range.lowerBound - slack, middle < range.upperBound + slack else { continue }
-            let duplicate = near.contains { other in
-                abs((other.minY + other.maxY) / 2 - middle) < 2 * slack
-                    && min(other.maxX, fragment.maxX) > max(other.minX, fragment.minX)
-            }
+            // 按行高判断是不是同一行：小字的相邻两行只隔十来个像素，用固定距离会误删
+            let duplicate = near.contains { sameRow($0, fragment) && min($0.maxX, fragment.maxX) > max($0.minX, fragment.minX) }
             if !duplicate { result.append(fragment) }
         }
     }
 
-    private static func recognizeSync(_ source: CGImage, quiet: Bool) throws -> [(fragment: TextFragment, text: VNRecognizedText)] {
+    private static func recognizeSync(_ source: CGImage, job: Job) throws -> [(fragment: TextFragment, text: VNRecognizedText)] {
         // 小字：先放大 2 倍再识别
         let image = source.height < 64 ? (upscaled(source, factor: 2) ?? source) : source
         let request = textRequest()
         let handler = VNImageRequestHandler(cgImage: image, options: [:])
-        if quiet { try gate.perform(request, with: handler) } else { try handler.perform([request]) }
+        try job.perform(request, with: handler)
 
         let w = Double(source.width), h = Double(source.height)   // 坐标按原图给出，不受放大影响
         return (request.results ?? []).compactMap { obs in
@@ -182,14 +219,13 @@ enum TextRecognizer {
 
     /// 需要打码的区域（像素，左上角为原点），以及命中的类别名称
     static func redactions(in image: CGImage, _ target: Redaction) async throws -> (rects: [CGRect], kinds: [String]) {
-        try await Task.detached(priority: .userInitiated) {
-            gate.enter()
-            defer { gate.leave() }
+        try await run(Job(quiet: false)) {
             var rects: [CGRect] = [], kinds: [String] = []
             let full = CGRect(x: 0, y: 0, width: image.width, height: image.height)
             let columns = target == .faces || target == .people ? [0..<image.width] : columns(width: image.width)
             for tile in tiles(height: image.height) { for column in columns {
                 try autoreleasepool {
+                    try Task.checkCancellation()
                     let area = CGRect(x: column.lowerBound, y: tile.lowerBound, width: column.count, height: tile.count)
                     guard let part = image.cropping(to: area) else { throw CocoaError(.fileReadUnknown) }
                     let found = target == .faces ? try faces(in: part) : target == .people ? try people(in: part) : try textRects(in: part, sensitiveOnly: target == .sensitive, kinds: &kinds)
@@ -204,7 +240,7 @@ enum TextRecognizer {
                 }
             } }
             return (rects, kinds)
-        }.value
+        }
     }
 
     private static func faces(in image: CGImage) throws -> [CGRect] {

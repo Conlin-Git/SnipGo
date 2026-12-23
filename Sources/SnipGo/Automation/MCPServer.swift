@@ -22,8 +22,11 @@ final class MCPServer {
 
     /// 通知不需要回答，返回 nil
     func respond(to data: Data) -> Data? {
-        guard let message = try? JSONSerialization.jsonObject(with: data) as? [String: Any], let method = message["method"] as? String else {
+        guard let json = try? JSONSerialization.jsonObject(with: data, options: .fragmentsAllowed) else {
             return encode(["jsonrpc": "2.0", "id": NSNull(), "error": ["code": -32700, "message": "无法解析"]])
+        }
+        guard let message = json as? [String: Any], let method = message["method"] as? String else {
+            return encode(["jsonrpc": "2.0", "id": (json as? [String: Any])?["id"] ?? NSNull(), "error": ["code": -32600, "message": "不是有效的请求"]])
         }
         guard let id = message["id"] else { return nil }
         let params = message["params"] as? [String: Any] ?? [:]
@@ -68,18 +71,28 @@ final class MCPServer {
                            "microphone": ["type": "boolean", "description": "是否录麦克风，默认不录"]]) { a, _ in a }, required: ["seconds", "save_to"], readOnly: false),
     ]
 
+    /// 填了的参数类型不对就报错。不能当作没填：那样会改截整个屏幕，把没打算给的内容也交出去。null 等于没填。
+    private static func value<T>(_ arguments: [String: Any], _ key: String, _ kind: String, _ convert: (Any) -> T?) throws -> T? {
+        guard let raw = arguments[key], !(raw is NSNull) else { return nil }
+        guard let value = convert(raw) else { throw ControlError("\(key) 要填\(kind)。") }
+        return value
+    }
+    /// JSON 的 true 和 1 都会变成 NSNumber，要分开
+    private static func isBool(_ value: Any) -> Bool { (value as? NSNumber).map { CFGetTypeID($0) == CFBooleanGetTypeID() } ?? false }
+    private static func number(_ value: Any) -> NSNumber? { isBool(value) ? nil : value as? NSNumber }
+
     private func target(_ arguments: [String: Any]) throws -> ControlRequest.Target {
         var found: [ControlRequest.Target] = []
-        if let screen = arguments["screen"] as? Int { found.append(.screen(screen)) }
-        if let region = arguments["region"] as? String { found.append(.region(try CommandLineTool.region(region))) }
-        if let id = arguments["window_id"] as? Int, let id = UInt32(exactly: id) { found.append(.window(id)) }
-        if let app = arguments["app"] as? String { found.append(.app(app)) }
+        if let screen = try Self.value(arguments, "screen", "整数", { Self.number($0) as? Int }) { found.append(.screen(screen)) }
+        if let region = try Self.value(arguments, "region", "文字", { $0 as? String }) { found.append(.region(try CommandLineTool.region(region))) }
+        if let id = try Self.value(arguments, "window_id", " list_windows 给出的整数编号", { (Self.number($0) as? Int).flatMap(UInt32.init(exactly:)) }) { found.append(.window(id)) }
+        if let app = try Self.value(arguments, "app", "文字", { $0 as? String }) { found.append(.app(app)) }
         guard found.count <= 1 else { throw ControlError("screen、region、window_id、app 只能填一个。") }
         return found.first ?? .screen(nil)
     }
 
     private func path(_ arguments: [String: Any]) throws -> String? {
-        guard let path = arguments["save_to"] as? String else { return nil }
+        guard let path = try Self.value(arguments, "save_to", "文字", { $0 as? String }) else { return nil }
         guard path.hasPrefix("/") || path.hasPrefix("~") else { throw ControlError("save_to 要写绝对路径。") }
         return path
     }
@@ -96,8 +109,9 @@ final class MCPServer {
             if let output { note += "，已保存到 \(try CommandLineTool.deliver(reply, to: output, command: request).path)" }
             return [["type": "image", "data": image.base64EncodedString(), "mimeType": "image/png"], text(note)]
         case "record_screen":
-            guard let seconds = (arguments["seconds"] as? NSNumber)?.doubleValue, let output = try path(arguments) else { throw ControlError("要填 seconds 和 save_to。") }
-            let request = ControlRequest(command: .record, target: try target(arguments), seconds: seconds, microphone: arguments["microphone"] as? Bool, gif: output.lowercased().hasSuffix(".gif"))
+            guard let seconds = try Self.value(arguments, "seconds", "数字", { Self.number($0)?.doubleValue }), let output = try path(arguments) else { throw ControlError("要填 seconds 和 save_to。") }
+            let microphone = try Self.value(arguments, "microphone", " true 或 false", { Self.isBool($0) ? $0 as? Bool : nil })
+            let request = ControlRequest(command: .record, target: try target(arguments), seconds: seconds, microphone: microphone, gif: output.lowercased().hasSuffix(".gif"))
             let reply = try send(request), file = try CommandLineTool.deliver(reply, to: output, command: request)
             return [text(String(format: "已保存到 %@，时长 %.1f 秒，%d×%d", file.path, reply.duration ?? 0, reply.width ?? 0, reply.height ?? 0))]
         default: throw ControlError("没有名为 \(name) 的工具。")

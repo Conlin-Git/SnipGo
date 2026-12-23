@@ -19,6 +19,12 @@ enum BackdropPicture {
 
     /// 选择格里的小图；拖滑杆时界面会反复刷新，不能每次都解码
     private static let thumbnails = NSCache<NSString, CGImage>()
+    /// 卡片预览用的中等大小；每拖一下都从 3840 像素缩下来会跟不上手
+    private static let drafts: NSCache<NSString, CGImage> = {
+        let cache = NSCache<NSString, CGImage>()
+        cache.countLimit = 4
+        return cache
+    }()
 
     private static func file(_ id: String) -> URL? {
         guard id.count == 32, id.allSatisfy(\.isHexDigit) else { return nil }
@@ -32,6 +38,8 @@ enum BackdropPicture {
         return files.filter { $0.pathExtension == "jpg" }.sorted { date($0) > date($1) }.map { $0.deletingPathExtension().lastPathComponent }
     }
 
+    static func exists(_ id: String) -> Bool { file(id).map { FileManager.default.fileExists(atPath: $0.path) } ?? false }
+
     static func image(_ id: String) -> CGImage? {
         if let cached = cache.object(forKey: id as NSString) { return cached }
         guard let url = file(id), let source = CGImageSourceCreateWithURL(url as CFURL, nil), let image = CGImageSourceCreateImageAtIndex(source, 0, nil) else { return nil }
@@ -39,11 +47,14 @@ enum BackdropPicture {
         return image
     }
 
-    static func thumbnail(_ id: String) -> CGImage? {
-        if let cached = thumbnails.object(forKey: id as NSString) { return cached }
+    static func thumbnail(_ id: String) -> CGImage? { small(id, 120, thumbnails) }
+    static func draft(_ id: String) -> CGImage? { small(id, 1280, drafts) }
+
+    private static func small(_ id: String, _ side: Int, _ cache: NSCache<NSString, CGImage>) -> CGImage? {
+        if let cached = cache.object(forKey: id as NSString) { return cached }
         guard let url = file(id), let source = CGImageSourceCreateWithURL(url as CFURL, nil) else { return nil }
-        let small = CGImageSourceCreateThumbnailAtIndex(source, 0, [kCGImageSourceCreateThumbnailFromImageAlways: true, kCGImageSourceThumbnailMaxPixelSize: 120] as CFDictionary)
-        if let small { thumbnails.setObject(small, forKey: id as NSString) }
+        let small = CGImageSourceCreateThumbnailAtIndex(source, 0, [kCGImageSourceCreateThumbnailFromImageAlways: true, kCGImageSourceThumbnailMaxPixelSize: side] as CFDictionary)
+        if let small { cache.setObject(small, forKey: id as NSString) }
         return small
     }
 
@@ -68,7 +79,7 @@ enum BackdropPicture {
     }
 
     static func remove(_ id: String) {
-        cache.removeObject(forKey: id as NSString)
+        for cache in [cache, thumbnails, drafts] { cache.removeObject(forKey: id as NSString) }
         if let url = file(id) { try? FileManager.default.removeItem(at: url) }
     }
 
@@ -97,7 +108,7 @@ enum BackdropPicture {
 /// 背景的选择格：预设颜色、当前壁纸、自己的图片
 struct BackdropSwatches: View {
     @Binding var value: Backdrop
-    @State private var pictures = BackdropPicture.all()
+    @State private var pictures: [String] = []
     @State private var problem: String?
 
     var body: some View {
@@ -119,6 +130,16 @@ struct BackdropSwatches: View {
             }
             if let problem { Text(problem).font(.caption).foregroundStyle(.orange) }
         }
+        .task { await reload() }
+    }
+
+    /// 列目录和做小图都在后台，做好了再显示
+    private func reload() async {
+        pictures = await Task.detached(priority: .userInitiated) {
+            let ids = BackdropPicture.all()
+            for id in ids { _ = BackdropPicture.thumbnail(id) }
+            return ids
+        }.value
     }
 
     private func icon(_ name: String) -> some View {
@@ -137,21 +158,18 @@ struct BackdropSwatches: View {
         .buttonStyle(.plain).help(title).accessibilityLabel(title)
     }
 
-    private func use(_ make: () throws -> String) {
-        do {
-            value.picture = try make()
-            problem = nil
-        } catch { problem = error.localizedDescription }
-        pictures = BackdropPicture.all()
-    }
 
     private func useWallpaper() {
+        let before = (value.preset, value.picture)
         Task { @MainActor in
             let mouse = NSEvent.mouseLocation
             guard let screen = NSScreen.screens.first(where: { $0.frame.contains(mouse) }) ?? NSScreen.main else { return }
             do {
                 let image = try await BackdropPicture.wallpaper(of: screen)
-                use { try BackdropPicture.add(image) }
+                let id = try await Task.detached(priority: .userInitiated) { try BackdropPicture.add(image) }.value
+                if before == (value.preset, value.picture) { value.picture = id }   // 等待时又选了别的，以后选的为准
+                problem = nil
+                await reload()
             } catch { problem = error.localizedDescription }
         }
     }
@@ -161,13 +179,20 @@ struct BackdropSwatches: View {
         panel.allowedContentTypes = [.image]
         panel.message = "选择用作背景的图片"
         if let level = window?.level { panel.level = NSWindow.Level(rawValue: level.rawValue + 1) }   // 盖在截图遮罩上面
-        if panel.runModal() == .OK, let url = panel.url { use { try BackdropPicture.add(url) } }
+        if panel.runModal() == .OK, let url = panel.url {
+            // 当场做完：晚一步生效的话，紧接着按复制会导出旧背景，关掉卡片后又会冒出来
+            do {
+                value.picture = try BackdropPicture.add(url)
+                problem = nil
+            } catch { problem = error.localizedDescription }
+            Task { await reload() }
+        }
         window?.makeKeyAndOrderFront(nil)
     }
 
     private func remove(_ id: String) {
         BackdropPicture.remove(id)
         if value.picture == id { value.picture = nil }
-        pictures = BackdropPicture.all()
+        pictures.removeAll { $0 == id }
     }
 }

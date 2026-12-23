@@ -45,6 +45,8 @@ final class RecordingDoodle {
     }
 
     var windows: [NSWindow] { [canvas, bar] }
+    /// 输出像素与屏幕 pt 之比
+    var scale: CGFloat { get { view.scale } set { view.scale = newValue } }
     var strokes: [Annotation] { view.strokes }
     /// 供测试直接送入鼠标事件
     var surface: NSView { view }
@@ -117,7 +119,7 @@ final class DoodleView: NSView {
     var colorIndex = 0
     var onChange: (() -> Void)?
     var onStyle: (() -> Void)?
-    private let scale: CGFloat
+    var scale: CGFloat
     private var published = Date.distantPast
     private static let blank = CGContext(data: nil, width: 1, height: 1, bitsPerComponent: 8, bytesPerRow: 0, space: CGColorSpace(name: CGColorSpace.sRGB)!, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!.makeImage()!
     private static let base = AnnotationRenderer.Base(image: blank, rect: .zero, texture: { _ in nil })
@@ -171,8 +173,8 @@ final class DoodleView: NSView {
     }
 
     func clear() {
+        guard current != nil || !strokes.isEmpty else { return }   // 正在画的第一笔也已经送进视频了
         current = nil
-        guard !strokes.isEmpty else { return }
         strokes.removeAll()
         changed(force: true)
     }

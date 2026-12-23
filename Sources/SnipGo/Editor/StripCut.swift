@@ -70,7 +70,13 @@ struct StripCut: Equatable {
                 let v = value(p), next = v >= high ? v - length : min(v, low)
                 return rows ? CGPoint(x: p.x, y: next) : CGPoint(x: next, y: p.y)
             }
-            return moved
+            // 露在外面的部分被压没了就不要了。涂抹、文字和贴纸只记了点，压到一起也还有内容
+            func thickness(_ a: Annotation) -> CGFloat { let box = AnnotationRenderer.rect(a.points.first ?? .zero, a.points.last ?? .zero); return min(box.width, box.height) }
+            switch item.tool {
+            case .rect, .ellipse, .spotlight, .magnifier, .mosaic where item.isArea, .blur where item.isArea: return thickness(moved) >= 1 || thickness(item) < 1 ? moved : nil   // 本来就画得很扁的不算
+            case .line, .arrow, .ruler: return moved.isMeaningful ? moved : nil
+            default: return moved
+            }
         }
     }
 }

@@ -27,6 +27,10 @@ enum TranslateLanguages {
 
     static func isChinese(_ id: String?) -> Bool { id?.hasPrefix("zh") == true }
 
+    /// 申请翻译会话后最多等多少秒；正常一两帧之内就到
+    static let sessionPatience = 15.0
+    struct NoSession: LocalizedError { var errorDescription: String? { "系统翻译没有响应，请稍后再试。" } }
+
     /// 默认目标语言：优先用上次手动选择的；原文是中文且上次选的也是中文时改用英文；没选过时 中文→英文、其他→简体中文
     static func defaultTarget(forSource source: String?) -> String {
         if let saved = AppSettings.defaults.string(forKey: SettingsKey.translateTarget), !saved.isEmpty {
@@ -70,11 +74,13 @@ final class TextPanelModel: ObservableObject {
         guard viewingTable, !didReadTable, let image else { return }
         didReadTable = true
         isReadingTable = true
-        Task {
-            if let cells = await TextRecognizer.documentTable(image) { table = cells }
+        tasks.append(Task { [weak self] in
+            let cells = await TextRecognizer.documentTable(image)
+            guard let self else { return }
+            if let cells { table = cells }
             self.image = nil
             isReadingTable = false
-        }
+        })
     }
 
     /// 识字完成后交出每段文字的位置
@@ -109,27 +115,68 @@ final class TextPanelModel: ObservableObject {
         var lastError: Error?
     }
     private var hintTask: Task<Void, Never>?
+    /// 识别、读表格这些后台任务，卡片关闭时一并取消。它们不持有卡片，关掉后大图和文字随即释放
+    private var tasks: [Task<Void, Never>] = []
+    /// 量过的单元格宽度。改一个字只需重新量那一格
+    private var measured: [String: CGFloat] = [:]
+    private static let cellFont = NSFont.systemFont(ofSize: 14)
+
+    /// 每列取最宽的一格，64–260 pt
+    var columnWidths: [CGFloat] {
+        var widths = [CGFloat](repeating: 64, count: table.map(\.count).max() ?? 0)
+        for row in table {
+            for (index, value) in row.enumerated() {
+                let width = measured[value] ?? (value as NSString).size(withAttributes: [.font: Self.cellFont]).width
+                measured[value] = width
+                widths[index] = max(widths[index], min(260, ceil(width) + 20))
+            }
+        }
+        return widths
+    }
+    private var sessionTask: Task<Void, Never>?
+    /// 多久拿不到翻译会话就算失败
+    var patience = Duration.seconds(TranslateLanguages.sessionPatience)
 
     init(image: CGImage, translate: Bool) {
         if #available(macOS 26, *) { self.image = image }
         mode = translate ? .translate : .recognize
         target = TranslateLanguages.defaultTarget(forSource: nil)
-        Task { await recognize(image) }
-        Task { codes = await TextRecognizer.codes(in: image) }
-        Task { await loadTargetOptions() }
+        tasks = [
+            Task { [weak self] in
+                let result: Result<([TextFragment], RecognizedText, [[String]]), Error>
+                do {
+                    let fragments = try await TextRecognizer.recognize(image), layout = await Self.layOut(fragments)
+                    result = .success((fragments, layout.text, layout.table))
+                } catch { result = .failure(error) }
+                if !Task.isCancelled { self?.show(result) }
+            },
+            Task { [weak self] in
+                let codes = await TextRecognizer.codes(in: image)
+                if !Task.isCancelled { self?.codes = codes }
+            },
+            Task { [weak self] in
+                let supported = await LanguageAvailability().supportedLanguages
+                if !Task.isCancelled { self?.showTargetOptions(supported) }
+            },
+        ]
+    }
+
+    deinit {
+        tasks.forEach { $0.cancel() }
+        sessionTask?.cancel()
+        hintTask?.cancel()
     }
 
     var hasText: Bool { !sourceText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
 
-    private func recognize(_ image: CGImage) async {
-        do {
-            let fragments = try await TextRecognizer.recognize(image), layout = await Self.layOut(fragments)
-            recognized = layout.text
+    private func show(_ result: Result<([TextFragment], RecognizedText, [[String]]), Error>) {
+        switch result {
+        case .success(let (fragments, text, cells)):
+            recognized = text
             onRecognized?(fragments)
-            table = layout.table
+            table = cells
             sourceText = recognized.text
-        } catch {
-            recognizeError = "识别失败：\(error.localizedDescription)"
+        case .failure(let error): recognizeError = "识别失败：\(error.localizedDescription)"
         }
         isRecognizing = false
         if mode == .translate { startTranslation() }
@@ -140,8 +187,7 @@ final class TextPanelModel: ObservableObject {
         await Task.detached(priority: .userInitiated) { (TextLayout.analyze(fragments), TextLayout.tableRows(fragments)) }.value
     }
 
-    private func loadTargetOptions() async {
-        let supported = await LanguageAvailability().supportedLanguages
+    private func showTargetOptions(_ supported: [Locale.Language]) {
         var ids = TranslateLanguages.common
         for id in supported.compactMap(TranslateLanguages.normalizedID) where !ids.contains(id) { ids.append(id) }
         let rest = ids.dropFirst(TranslateLanguages.common.count)
@@ -217,6 +263,17 @@ final class TextPanelModel: ObservableObject {
         next.target = Locale.Language(identifier: job.target)
         next.invalidate()
         config = next
+        // 等不到会话时不能一直转圈
+        sessionTask?.cancel()
+        sessionTask = Task { [weak self, patience, run = job.run] in
+            try? await Task.sleep(for: patience)
+            guard !Task.isCancelled, let self, self.job?.run == run else { return }
+            let rest = self.job?.groups.map { $0.source } ?? []
+            self.job?.skipped += rest
+            self.job?.groups.removeAll()
+            self.job?.lastError = TranslateLanguages.NoSession()
+            self.finishTranslation()
+        }
     }
 
     func translate(using session: TranslationSession) async {
@@ -224,6 +281,7 @@ final class TextPanelModel: ObservableObject {
         // 会话的语言和当前这一组对不上，说明是上一次请求留下的
         if let source = session.sourceLanguage.flatMap(TranslateLanguages.normalizedID), source != group.source { return }
         if let target = session.targetLanguage.flatMap(TranslateLanguages.normalizedID), target != current.target { return }
+        sessionTask?.cancel()   // 会话到了。接下来可能要下载语言包，不限时
         let requests = group.indices.map {
             TranslationSession.Request(sourceText: current.units[$0].text, clientIdentifier: String($0))
         }
@@ -382,13 +440,7 @@ struct TextCardView: View {
     }
 
     private var tablePreview: some View {
-        var widths: [Int: CGFloat] = [:]
-        for row in model.table {
-            for (index, value) in row.enumerated() {
-                let width = (value as NSString).size(withAttributes: [.font: NSFont.systemFont(ofSize: 14)]).width
-                widths[index] = max(widths[index] ?? 64, min(260, ceil(width) + 20))
-            }
-        }
+        let widths = model.columnWidths
         return ScrollView([.horizontal, .vertical]) {
             LazyVStack(alignment: .leading, spacing: 1) {
                 ForEach(model.table.indices, id: \.self) { row in
@@ -397,7 +449,7 @@ struct TextCardView: View {
                             TextField("", text: $model.table[row][column])
                                 .textFieldStyle(.plain)
                                 .padding(4)
-                                .frame(width: widths[column], alignment: .leading)
+                                .frame(width: widths.indices.contains(column) ? widths[column] : 64, alignment: .leading)
                                 .background(Color.secondary.opacity(0.09))
                                 .accessibilityLabel("第\(row + 1)行第\(column + 1)列")
                         }

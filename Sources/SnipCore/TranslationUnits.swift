@@ -64,7 +64,8 @@ public struct RecognizedText: Equatable, Sendable {
                 if now[piece.line] == lines[piece.line] { return cells[piece.line][piece.cell] }
                 return piece.cell == 0 ? now[piece.line] : nil   // 改过的行不再区分标签，整行归第一段
             }
-            guard let start = block.first?.line, !parts.isEmpty else { continue }
+            // 开头几段并进了别的行时，从真正留下的第一段算行号
+            guard let start = block.first(where: { now[$0.line] == lines[$0.line] || $0.cell == 0 })?.line, !parts.isEmpty else { continue }
             let text = TextLayout.reflow(parts.joined(separator: "\n"))
             guard !text.isEmpty else { continue }
             let places = block.compactMap { piece -> TextBounds? in
@@ -241,9 +242,8 @@ extension TextLayout {
         return !short || first.isLowercase
     }
 
-    static func startsWithBullet(_ text: String) -> Bool {
-        text.range(of: #"^([•·●○▪◦‣*–—-]\s*|\d{1,3}([.)](?!\d)|、)\s*|[a-zA-Z][.)]\s+|[（(]\d{1,3}[）)]\s*)\S"#, options: .regularExpression) != nil
-    }
+    static func startsWithBullet(_ text: String) -> Bool { bullet.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)) != nil }
+    private static let bullet = try! NSRegularExpression(pattern: #"^([•·●○▪◦‣*–—-]\s*|\d{1,3}([.)](?!\d)|、)\s*|[a-zA-Z][.)]\s+|[（(]\d{1,3}[）)]\s*)\S"#)
 
     /// 半角宽度：中日韩文字算 2，其他算 1
     public static func visualLength(_ text: String) -> Int { text.reduce(0) { $0 + (isCJK($1) ? 2 : 1) } }

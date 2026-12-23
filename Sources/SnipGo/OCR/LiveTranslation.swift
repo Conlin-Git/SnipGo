@@ -8,38 +8,61 @@ import Translation
 @MainActor
 final class UnitTranslator: ObservableObject {
     @Published var config: TranslationSession.Configuration?
-    private var pending: (source: String, target: String, texts: [String], done: CheckedContinuation<[String], Error>)?
+    /// 一次请求。拿到结果、出错、取消、等不到会话，哪个先发生就以哪个结束，只结束一次
+    private final class Job {
+        let source: String, target: String, texts: [String]
+        var started = false
+        var done: CheckedContinuation<[String], Error>?
+        init(source: String, target: String, texts: [String]) { (self.source, self.target, self.texts) = (source, target, texts) }
+    }
+    private var current: Job?
+    /// 多久拿不到会话就算失败。只算等会话的时间：拿到之后可能要下载语言包，由系统和用户决定多久
+    var patience = Duration.seconds(TranslateLanguages.sessionPatience)
 
     func translate(_ texts: [String], from source: String, to target: String) async throws -> [String] {
-        pending?.done.resume(throwing: CancellationError())
-        pending = nil
-        return try await withCheckedThrowingContinuation { done in
-            pending = (source, target, texts, done)
-            var next = config ?? TranslationSession.Configuration()
-            next.source = Locale.Language(identifier: source)
-            next.target = Locale.Language(identifier: target)
-            next.invalidate()
-            config = next
+        cancel()
+        let job = Job(source: source, target: target, texts: texts)
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { done in
+                job.done = done
+                current = job
+                var next = config ?? TranslationSession.Configuration()
+                next.source = Locale.Language(identifier: source)
+                next.target = Locale.Language(identifier: target)
+                next.invalidate()
+                config = next
+                Task { [weak self, patience] in
+                    try? await Task.sleep(for: patience)
+                    if !job.started { self?.finish(job, .failure(TranslateLanguages.NoSession())) }
+                }
+            }
+        } onCancel: {
+            Task { @MainActor in self.finish(job, .failure(CancellationError())) }
         }
     }
 
     func run(_ session: TranslationSession) async {
-        guard let job = pending else { return }
-        // 语言对不上，说明是上一次请求留下的会话
+        guard let job = current, !job.started else { return }
+        // 语言对不上，说明是上一次请求留下的会话；这次的会话随后就到
         if let source = session.sourceLanguage.flatMap(TranslateLanguages.normalizedID), source != job.source { return }
         if let target = session.targetLanguage.flatMap(TranslateLanguages.normalizedID), target != job.target { return }
-        pending = nil
+        job.started = true
         do {
             let replies = try await session.translations(from: job.texts.enumerated().map { TranslationSession.Request(sourceText: $1, clientIdentifier: String($0)) })
             var result = job.texts
             for reply in replies { if let i = reply.clientIdentifier.flatMap({ Int($0) }), result.indices.contains(i) { result[i] = reply.targetText } }
-            job.done.resume(returning: result)
-        } catch { job.done.resume(throwing: error) }
+            finish(job, .success(result))
+        } catch { finish(job, .failure(error)) }
     }
 
     func cancel() {
-        pending?.done.resume(throwing: CancellationError())
-        pending = nil
+        if let current { finish(current, .failure(CancellationError())) }
+    }
+
+    private func finish(_ job: Job, _ result: Result<[String], Error>) {
+        if current === job { current = nil }
+        job.done?.resume(with: result)
+        job.done = nil
     }
 }
 
@@ -55,7 +78,7 @@ final class LiveTranslationModel: ObservableObject {
     @Published var covers = AppSettings.defaults.bool(forKey: "liveTranslateCovers") {
         didSet { AppSettings.defaults.set(covers, forKey: "liveTranslateCovers"); redo() }
     }
-    static let intervals = [0.5, 1, 2, 5]
+    nonisolated static let intervals = [0.5, 1, 2, 5]
     @Published var interval: Double = { let v = AppSettings.defaults.double(forKey: "liveTranslateInterval"); return intervals.contains(v) ? v : 1 }() {
         didSet { AppSettings.defaults.set(interval, forKey: "liveTranslateInterval") }
     }
@@ -118,13 +141,18 @@ final class LiveTranslationModel: ObservableObject {
 
     func tick() async {
         do {
-            let image = try await capture(), now = Self.signature(image)
+            // 截图可能有上千万像素，缩小、排版和比较都放到后台，译文条才不会一卡一卡
+            let image = try await capture(), now = await Task.detached(priority: .userInitiated) { Self.signature(image) }.value
             guard Self.changed(signature, now) else {
                 // 画面没变就不再识别，只把上次没译成的段落再试一次
                 if let pending, pending.time <= Date() { await show(pending.text, on: image) }
                 return
             }
-            let fragments = try await TextRecognizer.recognize(image), recognized = TextLayout.analyze(fragments)
+            let fragments = try await TextRecognizer.recognize(image), started = revision, before = source
+            let (recognized, alike) = await Task.detached(priority: .userInitiated) { () -> (RecognizedText, Bool) in
+                let text = TextLayout.analyze(fragments)
+                return (text, Self.isSame(before, text.text))
+            }.value
             signature = now
             recognitions += 1
             guard !recognized.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
@@ -134,7 +162,7 @@ final class LiveTranslationModel: ObservableObject {
                 return
             }
             empties = 0
-            let same = Self.isSame(source, recognized.text)
+            let same = alike && started == revision   // 比较的时候换了语言，就要重新翻译
             if !same { pending = nil; delay = 0 }
             if same, !covers, (pending?.time ?? .distantFuture) > Date() { return }
             await show(recognized, on: image)
@@ -192,7 +220,7 @@ final class LiveTranslationModel: ObservableObject {
     private static func key(_ a: String, _ b: String, _ text: String) -> String { "\(a)>\(b)|\(text)" }
 
     /// 缩到很小的灰度图，用来判断画面有没有变
-    static func signature(_ image: CGImage) -> [UInt8] {
+    nonisolated static func signature(_ image: CGImage) -> [UInt8] {
         let w = 96, h = max(8, min(96, image.height * 96 / max(image.width, 1)))
         var data = [UInt8](repeating: 0, count: w * h)
         data.withUnsafeMutableBytes { raw in
@@ -206,7 +234,7 @@ final class LiveTranslationModel: ObservableObject {
     static func changed(_ a: [UInt8], _ b: [UInt8]) -> Bool { a.count != b.count || zip(a, b).contains { abs(Int($0) - Int($1)) > 6 } }
 
     /// 视频画面上的字幕每次识别会差一两个字符，差得很少就当没变
-    static func isSame(_ a: String, _ b: String) -> Bool {
+    nonisolated static func isSame(_ a: String, _ b: String) -> Bool {
         func clean(_ s: String) -> [Character] { s.lowercased().filter { $0.isLetter || $0.isNumber } }
         let x = clean(a), y = clean(b)
         guard !x.isEmpty, abs(x.count - y.count) <= max(1, x.count / 20) else { return false }
@@ -229,7 +257,8 @@ final class LiveTranslation {
 
     static func open(region: CGRect, on screen: NSScreen) {
         current?.close()
-        current = LiveTranslation(region: region, screen: screen) { try await grab(region, on: screen) }
+        let grabber = RegionGrabber(region: region, screen: screen)
+        current = LiveTranslation(region: region, screen: screen) { try await grabber.grab() }
     }
 
     init(region: CGRect, screen: NSScreen, capture: @escaping () async throws -> CGImage) {
@@ -295,12 +324,53 @@ final class LiveTranslation {
     }
 
     var windows: [NSWindow] { [frame, bar] }
+}
 
-    /// 截取区域，自己的窗口不算在内，否则会把译文又翻译一遍
-    static func grab(_ region: CGRect, on screen: NSScreen) async throws -> CGImage {
-        let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+/// 反复截取同一块区域，自己的窗口不算在内，否则会把译文又翻译一遍。
+/// 列出全系统的窗口很费事，排除规则建好后一直用，截取失败或屏幕有变化时再重建。
+@MainActor
+final class RegionGrabber {
+    private let region: CGRect
+    private let screen: NSScreen
+    private var filter: SCContentFilter?
+    private var changes = 0
+    private var observer: NSObjectProtocol?
+
+    init(region: CGRect, screen: NSScreen) {
+        self.region = region
+        self.screen = screen
+        observer = NotificationCenter.default.addObserver(forName: NSApplication.didChangeScreenParametersNotification, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated { self?.filter = nil; self?.changes += 1 }
+        }
+    }
+
+    deinit { if let observer { NotificationCenter.default.removeObserver(observer) } }
+
+    func grab() async throws -> CGImage {
+        let ready = try await prepared()
+        do { return try await capture(ready) } catch {
+            filter = nil
+            throw error
+        }
+    }
+
+    private func prepared() async throws -> SCContentFilter {
+        if let filter { return filter }
+        let started = changes
+        let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false), pid = ProcessInfo.processInfo.processIdentifier
         guard let display = content.displays.first(where: { $0.displayID == ScreenSnapshotter.displayID(of: screen) }) else { throw CaptionMaker.Failure("这块屏幕已经断开。") }
-        let filter = try await ScreenSnapshotter.filterExcludingSelf(display: display), config = SCStreamConfiguration(), scale = screen.backingScaleFactor
+        guard let me = content.applications.first(where: { $0.processID == pid }) else {
+            // 只能逐个窗口排除时，后开的窗口不在内，每次都要重新列
+            return SCContentFilter(display: display, excludingWindows: content.windows.filter { $0.owningApplication?.processID == pid })
+        }
+        // 按应用排除，之后新开的窗口也算在内
+        let made = SCContentFilter(display: display, excludingApplications: [me], exceptingWindows: [])
+        if started == changes { filter = made }   // 等待期间屏幕又变了就不存
+        return made
+    }
+
+    private func capture(_ filter: SCContentFilter) async throws -> CGImage {
+        let config = SCStreamConfiguration(), scale = screen.backingScaleFactor
         config.sourceRect = ScreenSnapshotter.sourceRect(forLocal: region.offsetBy(dx: -screen.frame.minX, dy: -screen.frame.minY), screenHeight: screen.frame.height)
         config.width = max(2, Int(region.width * scale))
         config.height = max(2, Int(region.height * scale))
