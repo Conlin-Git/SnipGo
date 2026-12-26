@@ -8,13 +8,18 @@ final class RecordingEditor: NSObject, NSWindowDelegate {
     private static var editors: [RecordingEditor] = []
     private static let projectLimit = 20
 
+    private static var opening: Set<URL> = []
+
+    static func canQuit() -> Bool { editors.allSatisfy { $0.canCloseProject() } }
+
     /// 打开录屏：剪过的接着上次的方案改，否则新建工程
     static func show(_ url: URL, info: RecordingInfo = RecordingInfo()) {
+        let key = url.standardizedFileURL
+        guard opening.insert(key).inserted else { return }
         Task {
+            defer { opening.remove(key) }
             do {
-                if let package = RecordingStore.package(for: url) { open(package, url: url); return }
-                let package = try await RecordingStore.create(from: url, info: info)
-                RecordingStore.link(url, to: package.id)
+                let package = try await RecordingStore.forEditing(url, info: info)
                 open(package, url: url)
             } catch {
                 CaptureCoordinator.showError("无法打开录屏", error)
@@ -29,7 +34,7 @@ final class RecordingEditor: NSObject, NSWindowDelegate {
         let editor = RecordingEditor(package: package, url: url)
         editors.append(editor)
         editor.window.makeKeyAndOrderFront(nil)
-        RecordingStore.cleanUp(keeping: projectLimit, except: Set(editors.map(\.model.package.id)))
+        if opening.count <= 1 { RecordingStore.cleanUp(keeping: projectLimit, except: Set(editors.map(\.model.package.id))) }
     }
 
     let model: RecordingEditorModel
@@ -57,9 +62,19 @@ final class RecordingEditor: NSObject, NSWindowDelegate {
         window.center()
     }
 
+    private func canCloseProject() -> Bool {
+        guard !model.writeNow() else { return true }
+        let alert = NSAlert()
+        alert.messageText = "剪辑方案未能保存"
+        alert.informativeText = "关闭后会丢失本次未写入的修改。请检查磁盘空间和写入权限后再试。"
+        alert.addButton(withTitle: "返回剪辑")
+        alert.addButton(withTitle: "放弃未写入的修改")
+        return alert.runModal() == .alertSecondButtonReturn
+    }
+
     func windowShouldClose(_ sender: NSWindow) -> Bool {
         if model.isBusy { NSSound.beep(); return false }
-        guard model.isDirty else { return true }
+        guard model.isDirty else { return canCloseProject() }
         model.player.pause()
         let alert = NSAlert()
         alert.messageText = "要把改动存进视频吗？"
@@ -70,7 +85,7 @@ final class RecordingEditor: NSObject, NSWindowDelegate {
         alert.beginSheetModal(for: window) { [weak self] choice in
             guard let self else { return }
             if choice == .alertFirstButtonReturn { model.save { [weak self] in self?.window.close() } }
-            else if choice == .alertThirdButtonReturn { window.close() }
+            else if choice == .alertThirdButtonReturn, canCloseProject() { window.close() }
         }
         return false
     }

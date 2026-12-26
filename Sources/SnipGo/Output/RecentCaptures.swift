@@ -31,7 +31,7 @@ struct RecentCaptureHistory {
         trim()
     }
 
-    private mutating func trim() {
+    mutating func trim() {
         while entries.count > Self.limit || entries.reduce(0, { $0 + $1.file.byteCount }) > byteLimit {
             entries.removeLast()
         }
@@ -102,7 +102,7 @@ final class RecentCaptures: NSObject, NSTableViewDataSource, NSTableViewDelegate
     }
 
     private nonisolated static func captions(of video: URL) -> String {
-        RecordingStore.package(for: video)?.project.captions.map(\.text).joined(separator: "\n") ?? ""
+        RecordingStore.captions(for: video)
     }
 
     /// 字幕存在各自的剪辑工程里，开始搜索时在后台读好；读好之前先用上次的
@@ -171,7 +171,7 @@ final class RecentCaptures: NSObject, NSTableViewDataSource, NSTableViewDelegate
     /// 退出前：按偏好设置清空，并等移出历史的文件真正删完，下次启动不会又冒出来
     func finishBeforeExit() {
         autoreleasepool {
-            if !AppSettings.keepRecent { clear() }
+            if !AppSettings.keepRecent { clearCaptures() }
             draggedFiles.removeAll()
             droppedFiles.removeAll()
         }
@@ -379,16 +379,26 @@ final class RecentCaptures: NSObject, NSTableViewDataSource, NSTableViewDelegate
         refresh(reload: search.stringValue.isEmpty)
     }
 
+    func applyLimit() {
+        history.trim()
+        refresh()
+    }
+
     @objc func clear() {
+        clearCaptures()
+        RecentRecordings.clear()   // 用户点清空时也清录屏列表，文件还在原处
+        refresh()
+    }
+
+    private func clearCaptures() {
         dismissThumbnail()
         indexing?.cancel()
         indexing = nil
         texts.removeAll()
         thumbnails.removeAll()
+        ImageOutput.discard(history.entries.map(\.file) + droppedFiles.values.flatMap { $0 } + draggedFiles)
         droppedFiles.removeAll()
         history.clear()
-        RecentRecordings.clear()   // 只清列表，录屏文件还在原处
-        refresh()
     }
 
     @objc private func useCapture(_ sender: NSMenuItem) {
@@ -460,22 +470,15 @@ final class RecentCaptures: NSObject, NSTableViewDataSource, NSTableViewDelegate
         let files = table.selectedRowIndexes.filter { rows.indices.contains($0) }.compactMap { rows[$0].file }.reversed()
         guard files.count > 1 else { status.stringValue = "按住 ⌘ 选中两张以上再拼接"; return }
         Task {
-            var images: [(CGImage, CGFloat)] = []
-            for file in files {
-                guard let (image, size) = try? await ImageOutput.load(file) else { continue }
-                images.append((image, CGFloat(image.width) / max(size.width, 1)))
-            }
-            let sources = images.map(\.0), density = images.map(\.1).max() ?? 1
-            guard let result = await Task.detached(priority: .userInitiated, operation: { ImageCompose.join(sources, vertical: vertical) }).value else {
-                status.stringValue = "拼接后的图片太大"
-                return
-            }
-            let size = NSSize(width: CGFloat(result.width) / density, height: CGFloat(result.height) / density)
             do {
+                guard let (result, size) = try await ImageOutput.join(Array(files), vertical: vertical) else {
+                    status.stringValue = "拼接后的图片太大或尺寸已改变"
+                    return
+                }
                 let file = try await ImageOutput.prepare(result, pointSize: size)
                 try await ImageOutput.copy(file)
                 add(file)
-                status.stringValue = "已拼接 \(sources.count) 张并复制"
+                status.stringValue = "已拼接 \(files.count) 张并复制"
             } catch { CaptureCoordinator.showError("拼接失败", error) }
         }
     }

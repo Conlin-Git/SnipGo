@@ -9,7 +9,17 @@ final class RecordingEditorModel: ObservableObject {
     let player = AVPlayer()
     @Published private(set) var package: RecordingPackage
     @Published private(set) var url: URL
-    @Published private(set) var project: RecordingProject
+    @Published private(set) var project: RecordingProject {
+        didSet {
+            // 拖动时只更新预览工程，松手才落盘。两种状态的坐标都必须及时更新。
+            if project.clips != oldValue.clips {
+                clipStarts = project.starts
+                timelineDuration = project.duration
+            }
+        }
+    }
+    private(set) var clipStarts: [Double]
+    private(set) var timelineDuration: Double
     @Published var selection: Selection?
     /// 成片中的播放位置（秒）
     @Published private(set) var playhead = 0.0
@@ -34,6 +44,7 @@ final class RecordingEditorModel: ObservableObject {
     private let cache = RenderingCache()
     private var media: Task<Void, Never>?
     private var saving: Task<Void, Never>?
+    private var needsWrite = false
     private var quitting: Any?
     private var job: Task<Void, Never>?
     private var continuous: (key: String, time: Date)?
@@ -42,6 +53,8 @@ final class RecordingEditorModel: ObservableObject {
         self.package = package
         self.url = url
         project = package.project
+        clipStarts = package.project.starts
+        timelineDuration = package.project.duration
         asset = AVURLAsset(url: package.source)
         camera = package.cameraAsset
         player.actionAtItemEnd = .pause
@@ -53,7 +66,7 @@ final class RecordingEditorModel: ObservableObject {
             }
         }
         quitting = NotificationCenter.default.addObserver(forName: NSApplication.willTerminateNotification, object: nil, queue: .main) { [weak self] _ in
-            MainActor.assumeIsolated { self?.writeNow() }
+            MainActor.assumeIsolated { _ = self?.writeNow() }
         }
         rebuild(timeline: true)
         media = Task { await loadMedia() }
@@ -176,6 +189,7 @@ final class RecordingEditorModel: ObservableObject {
 
     /// 拖滑杆时每秒改动上百次，隔一会儿写一次就够；关窗口、退出应用、开始导出前会立刻写完
     private func writeSoon() {
+        needsWrite = true
         guard saving == nil else { return }
         saving = Task {
             try? await Task.sleep(for: .milliseconds(300))
@@ -183,12 +197,23 @@ final class RecordingEditorModel: ObservableObject {
         }
     }
 
-    private func writeNow() {
-        guard let saving else { return }
-        saving.cancel()
-        self.saving = nil
-        try? RecordingStore.save(package)
+    @discardableResult
+    func writeNow() -> Bool {
+        guard needsWrite else { return true }
+        saving?.cancel()
+        saving = nil
+        do {
+            try RecordingStore.save(package)
+            needsWrite = false
+            if notice == Self.writeFailure { notice = nil }
+            return true
+        } catch {
+            notice = Self.writeFailure
+            return false
+        }
     }
+
+    private static let writeFailure = "剪辑方案未保存，请检查磁盘空间和写入权限"
 
     func split() { edit { $0.split(at: playhead) } }
 
@@ -344,9 +369,8 @@ final class RecordingEditorModel: ObservableObject {
     }
 
     func exportSRT() {
-        let target = url.deletingPathExtension().appendingPathExtension("srt")
         do {
-            try CaptionMaker.srt(project).write(to: target, atomically: true, encoding: .utf8)
+            let target = try CaptionMaker.exportSRT(project, nextTo: url)
             NSWorkspace.shared.activateFileViewerSelecting([target])
         } catch { CaptureCoordinator.showError("无法导出字幕", error) }
     }
@@ -362,9 +386,9 @@ final class RecordingEditorModel: ObservableObject {
             guard let self else { return }
             url = place
             self.package.rendered = project
-            try? RecordingStore.save(self.package)
+            needsWrite = true
             Task { await RecentRecordings.add(place) }
-            done?()
+            if writeNow() { done?() }
         }
     }
 
@@ -375,8 +399,7 @@ final class RecordingEditorModel: ObservableObject {
             silent.muted = true
             let draft = try await RecordingExporter.export(package, project: silent, nextTo: target, full: false) { report($0 * 0.5) }
             defer { try? FileManager.default.removeItem(at: draft) }
-            let gif = ImageOutput.uniqueURL(ext: "gif")
-            try await GIFExporter.export(draft, to: gif) { report(0.5 + $0 * 0.5) }
+            let gif = try await GIFExporter.export(draft, to: ImageOutput.uniqueURL(ext: "gif"), unique: true) { report(0.5 + $0 * 0.5) }
             await RecentRecordings.add(gif)
             NSWorkspace.shared.activateFileViewerSelecting([gif])
         }

@@ -36,8 +36,14 @@ struct Backdrop: Codable, Equatable, Sendable {
         Self.presets[Self.presets.indices.contains(preset) ? preset : 0].colors.compactMap(AnnotationPalette.color(hex:))
     }
 
+    static func validated(_ data: Data) -> Backdrop? {
+        guard let value = try? JSONDecoder().decode(Backdrop.self, from: data),
+              (0...160).contains(value.padding), (0...40).contains(value.radius) else { return nil }
+        return value
+    }
+
     static var saved: Backdrop {
-        get { AppSettings.defaults.data(forKey: SettingsKey.backdrop).flatMap { try? JSONDecoder().decode(Backdrop.self, from: $0) } ?? Backdrop() }
+        get { AppSettings.defaults.data(forKey: SettingsKey.backdrop).flatMap(validated) ?? Backdrop() }
         set { AppSettings.defaults.set(try? JSONEncoder().encode(newValue), forKey: SettingsKey.backdrop) }
     }
 
@@ -79,7 +85,9 @@ struct Backdrop: Codable, Equatable, Sendable {
         let scale = CGFloat(image.width) / size.width
         let (canvas, content) = layout(for: size)
         let space = AnnotationRenderer.textureColorSpace(image)
-        guard let ctx = CGContext(data: nil, width: Int((canvas.width * scale).rounded()), height: Int((canvas.height * scale).rounded()),
+        guard let width = Int(exactly: (canvas.width * scale).rounded()), let height = Int(exactly: (canvas.height * scale).rounded()),
+              width > 0, height > 0, width <= 400_000_000 / height,
+              let ctx = CGContext(data: nil, width: width, height: height,
                                   bitsPerComponent: 8, bytesPerRow: 0, space: space,
                                   bitmapInfo: CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue) else { return nil }
         ctx.scaleBy(x: scale, y: scale)

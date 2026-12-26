@@ -97,8 +97,9 @@ enum CommandLineTool {
     }
 
     static func region(_ text: String) throws -> CGRect {
-        let parts = text.split(separator: ",").map { Double($0.trimmingCharacters(in: .whitespaces)) }
-        guard parts.count == 4, let x = parts[0], let y = parts[1], let w = parts[2], let h = parts[3], w > 0, h > 0 else { throw ControlError("区域的写法是 x,y,宽,高，例如 100,80,640,360。") }
+        let parts = text.split(separator: ",", omittingEmptySubsequences: false).map { Double($0.trimmingCharacters(in: .whitespaces)) }
+        guard parts.count == 4, let x = parts[0], let y = parts[1], let w = parts[2], let h = parts[3],
+              x.isFinite, y.isFinite, w > 0, h > 0, (x + w).isFinite, (y + h).isFinite else { throw ControlError("区域的写法是 x,y,宽,高，例如 100,80,640,360。") }
         return CGRect(x: x, y: y, width: w, height: h)
     }
 

@@ -73,6 +73,7 @@ struct PreferencesView: View {
                     Toggle("禁用双击关闭钉图", isOn: $protectPins)
                     Toggle("拖选区时贴合界面边缘（按住 ⌘ 临时关闭）", isOn: $snapsSelection)
                     Stepper("最近截图最多保留 \(recentLimit) 张", value: $recentLimit, in: 1...RecentCaptureHistory.maximum)
+                        .onChange(of: recentLimit) { RecentCaptures.shared.applyLimit() }
                     Toggle("退出后保留最近截图", isOn: $keepRecent)
                     Picker("单击窗口截图", selection: $windowStyle) {
                         ForEach(WindowStyle.allCases, id: \.self) { Text($0.title).tag($0) }

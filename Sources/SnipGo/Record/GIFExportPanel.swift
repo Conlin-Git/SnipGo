@@ -46,8 +46,7 @@ final class GIFExportPanel: NSObject {
             var result = source
             do {
                 let target = ImageOutput.uniqueURL(ext: "gif")
-                try await GIFExporter.export(source, to: target) { value in Task { @MainActor [weak self] in self?.bar.doubleValue = value } }
-                result = target
+                result = try await GIFExporter.export(source, to: target, unique: true) { value in Task { @MainActor [weak self] in self?.bar.doubleValue = value } }
                 if removesSource { try? FileManager.default.removeItem(at: source) }
             } catch is CancellationError {
             } catch { CaptureCoordinator.showError("无法生成 GIF，已保留 MP4", error) }

@@ -220,6 +220,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        guard RecordingEditor.canQuit() else { return .terminateCancel }
         Permissions.prepareForSettingsRelaunch()
         return .terminateNow
     }

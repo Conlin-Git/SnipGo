@@ -40,10 +40,12 @@ final class CaptureFile: Sendable {
         return url.deletingLastPathComponent().appendingPathComponent("\(ImageOutput.editPrefix)\(id).\(type)")
     }
 
+    fileprivate var storedURLs: [URL] { [url, editBase, editRecord, textIndex] }
+
     deinit {
         ImageOutput.encoded.removeObject(forKey: url as NSURL)
         // 清空历史时一次要删几百个文件，不在主线程上等；退出前由 finishCleanup 等它删完
-        let files = [url, editBase, editRecord, textIndex]
+        let files = storedURLs
         ImageOutput.cleanup.async { for file in files { try? FileManager.default.removeItem(at: file) } }
     }
 }
@@ -54,6 +56,14 @@ enum ImageOutput {
     fileprivate static let cleanup = DispatchQueue(label: "snipgo.capture-cleanup", qos: .utility)
     /// 等移出历史的截图真正从磁盘上删掉
     static func finishCleanup() { cleanup.sync {} }
+    /// 主动清空不等拖放、识别等消费者释放引用。与写入串行，避免退出后留下底图。
+    static func discard(_ files: [CaptureFile]) {
+        let urls = files.flatMap(\.storedURLs)
+        guard !urls.isEmpty else { return }
+        cleanup.async {
+            queue.sync { for url in urls { try? FileManager.default.removeItem(at: url) } }
+        }
+    }
     private static let pngType = UTType.png.identifier as CFString
     private static let jpegType = UTType.jpeg.identifier as CFString
     private static let heicType = UTType.heic.identifier as CFString
@@ -113,6 +123,7 @@ enum ImageOutput {
     static func attach(_ edit: EditSource, to file: CaptureFile) async {
         do {
             try await run {
+                guard FileManager.default.fileExists(atPath: file.url.path) else { return }
                 try write(edit.base, pointSize: edit.record.size, format: .png, to: file.editBase)
                 try JSONEncoder().encode(edit.record).write(to: file.editRecord, options: .atomic)
             }
@@ -125,7 +136,10 @@ enum ImageOutput {
         guard let source = CGImageSourceCreateWithURL(file.url as CFURL, nil), let image = CGImageSourceCreateImageAtIndex(source, 0, nil) else { return "" }
         do {
             let text = TextLayout.compose(try await TextRecognizer.recognize(image, priority: .background))
-            try? text.write(to: file.textIndex, atomically: true, encoding: .utf8)
+            try? await run {
+                guard FileManager.default.fileExists(atPath: file.url.path) else { return }
+                try text.write(to: file.textIndex, atomically: true, encoding: .utf8)
+            }
             return text
         } catch { return error is TextRecognizer.Interrupted || error is CancellationError ? nil : "" }
     }
@@ -138,6 +152,20 @@ enum ImageOutput {
         let info = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any]
         let dpi = (info?[kCGImagePropertyDPIWidth] as? Double).flatMap { $0 > 0 ? $0 : nil } ?? 72
         return (image, CGSize(width: Double(image.width) * 72 / dpi, height: Double(image.height) * 72 / dpi))
+    }
+
+    /// 大图拼接期间仍可交付下一张截图。持有文件引用，解码和绘制均在独立任务中进行。
+    static func join(_ files: [CaptureFile], vertical: Bool) async throws -> (image: CGImage, size: CGSize)? {
+        try await Task.detached(priority: .userInitiated) { () throws -> (CGImage, CGSize)? in
+            var density: CGFloat = 0
+            let joined = try ImageCompose.join(sizes: files.map { ($0.width, $0.height) }, vertical: vertical) { i in
+                let (part, size) = try image(files[i].url)
+                density = max(density, CGFloat(part.width) / max(size.width, 1))
+                return part
+            }
+            guard let joined, density > 0 else { return nil }
+            return (joined, CGSize(width: CGFloat(joined.width) / density, height: CGFloat(joined.height) / density))
+        }.value
     }
 
     /// 在后台读出历史里的一张

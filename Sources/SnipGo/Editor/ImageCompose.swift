@@ -88,27 +88,40 @@ enum ImageCompose {
 
     /// 依次拼成一张。宽度（横向时为高度）不同时按最小的对齐，只缩小不放大。
     static func join(_ images: [CGImage], vertical: Bool) -> CGImage? {
-        guard images.count > 1, let side = images.map({ vertical ? $0.width : $0.height }).min(), side > 0 else { return nil }
-        let sizes = images.map { image -> (w: Int, h: Int) in
-            vertical ? (side, max(1, Int((Double(image.height) * Double(side) / Double(image.width)).rounded())))
-                : (max(1, Int((Double(image.width) * Double(side) / Double(image.height)).rounded())), side)
+        join(sizes: images.map { ($0.width, $0.height) }, vertical: vertical) { images[$0] }
+    }
+
+    /// 先按元数据计算输出尺寸，通过预算检查后再逐张解码。
+    static func join(sizes inputs: [(width: Int, height: Int)], vertical: Bool, load: (Int) throws -> CGImage) rethrows -> CGImage? {
+        guard inputs.count > 1, inputs.allSatisfy({ $0.width > 0 && $0.height > 0 }),
+              let side = inputs.map({ vertical ? $0.width : $0.height }).min(), side <= 60_000 else { return nil }
+        let sizes = inputs.map { image -> (w: Int, h: Int) in
+            let distance = vertical ? image.height : image.width, span = vertical ? image.width : image.height
+            // 文件尺寸也可能损坏，先在浮点范围内限到拒绝阈值再转整数。
+            let scaled = max(1, Int(min(60_001, (Double(distance) * Double(side) / Double(span)).rounded())))
+            return vertical ? (side, scaled) : (scaled, side)
         }
         let width = vertical ? side : sizes.map(\.w).reduce(0, +), height = vertical ? sizes.map(\.h).reduce(0, +) : side
-        guard width <= 60_000, height <= 60_000, width * height <= 400_000_000,
-              let ctx = CGContext(data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: 0,
-                                  space: AnnotationRenderer.textureColorSpace(images[0]), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)
-        else { return nil }
-        ctx.interpolationQuality = .high
+        guard width <= 60_000, height <= 60_000, width * height <= 400_000_000 else { return nil }
+        var context: CGContext?
         var x = 0, y = height
-        for (image, size) in zip(images, sizes) {
-            if vertical {
-                y -= size.h
-                ctx.draw(image, in: CGRect(x: 0, y: y, width: size.w, height: size.h))
-            } else {
-                ctx.draw(image, in: CGRect(x: x, y: 0, width: size.w, height: size.h))
-                x += size.w
+        for (i, size) in sizes.enumerated() {
+            let drawn = try autoreleasepool { () -> Bool in
+                let image = try load(i)
+                guard image.width == inputs[i].width, image.height == inputs[i].height else { return false }
+                if context == nil {
+                    context = CGContext(data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: 0,
+                                        space: AnnotationRenderer.textureColorSpace(image), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)
+                    context?.interpolationQuality = .high
+                }
+                guard let context else { return false }
+                if vertical { y -= size.h }
+                context.draw(image, in: CGRect(x: x, y: vertical ? y : 0, width: size.w, height: size.h))
+                if !vertical { x += size.w }
+                return true
             }
+            if !drawn { return nil }
         }
-        return ctx.makeImage()
+        return context?.makeImage()
     }
 }

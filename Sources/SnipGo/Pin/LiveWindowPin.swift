@@ -50,7 +50,12 @@ final class LiveWindowPin: NSObject {
 
     /// 采集回调在后台队列，直接把画面交给显示层
     private final class Output: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked Sendable {
-        let layer = AVSampleBufferDisplayLayer()
+        let renderer: AVSampleBufferVideoRenderer
+
+        @MainActor init(layer: AVSampleBufferDisplayLayer) {
+            renderer = layer.sampleBufferRenderer
+            super.init()
+        }
         let queue = DispatchQueue(label: "snipgo.live-pin", qos: .userInteractive)
         var onStop: (@Sendable () -> Void)?
         private let lock = NSLock()
@@ -68,7 +73,6 @@ final class LiveWindowPin: NSObject {
                 CFDictionarySetValue(entry, Unmanaged.passUnretained(kCMSampleAttachmentKey_DisplayImmediately).toOpaque(),
                                      Unmanaged.passUnretained(kCFBooleanTrue).toOpaque())
             }
-            let renderer = layer.sampleBufferRenderer
             if renderer.status == .failed { renderer.flush() }
             renderer.enqueue(sample)
             lock.withLock { count += 1 }
@@ -80,8 +84,9 @@ final class LiveWindowPin: NSObject {
     private init(window: CapturableWindow, region: CGRect, on screen: NSScreen) {
         self.window = window
         self.region = region
-        output = Output()
-        panel = LivePinPanel(frame: Self.initialFrame(for: region.size, on: screen.visibleFrame), layer: output.layer)
+        let layer = AVSampleBufferDisplayLayer()
+        output = Output(layer: layer)
+        panel = LivePinPanel(frame: Self.initialFrame(for: region.size, on: screen.visibleFrame), layer: layer)
         super.init()
         panel.owner = self
         output.onStop = { [weak self] in
@@ -134,7 +139,7 @@ final class LiveWindowPin: NSObject {
         let stream = stream
         self.stream = nil
         output.paused = true   // 采集停下之前还会来几帧，不再显示
-        output.layer.sampleBufferRenderer.flush()
+        output.renderer.flush()
         Task { try? await stream?.stopCapture() }
         panel.close()
         Self.pins.removeAll { $0 === self }

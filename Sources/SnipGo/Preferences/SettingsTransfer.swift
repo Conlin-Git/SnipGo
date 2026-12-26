@@ -58,7 +58,7 @@ enum SettingsTransfer {
             return whole == 0 || tool.variants.indices.contains(whole)
         }
         switch key {
-        case SettingsKey.backdrop: return (value as? Data).flatMap { try? JSONDecoder().decode(Backdrop.self, from: $0) } != nil
+        case SettingsKey.backdrop: return (value as? Data).flatMap(Backdrop.validated) != nil
         case SettingsKey.filePrefix: return text.map { AppSettings.safePrefix($0) == $0 } ?? false
         case SettingsKey.imageFormat: return text.flatMap(ImageFormat.init) != nil
         case SettingsKey.recordResolution: return text.flatMap(RecordingResolution.init) != nil

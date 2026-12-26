@@ -126,7 +126,7 @@ struct RecordingProject: Codable, Equatable, Sendable {
 
     /// 画面和声音都与原录像一致，可以直接复制文件
     var isUntouched: Bool {
-        clips.count == 1 && abs(clips[0].start) < 0.02 && abs(clips[0].end - length) < 0.02 && clips[0].speed == 1
+        clips.count == 1 && clips[0].start == 0 && clips[0].end == length && clips[0].speed == 1
             && zooms.isEmpty && (captions.isEmpty || !showsCaptions) && backdrop == nil && !muted
             && titles.isEmpty && volumes.allSatisfy { $0 == 1 }
     }
@@ -153,10 +153,13 @@ struct RecordingProject: Codable, Equatable, Sendable {
 
     /// 原录像的一段在成片中出现的位置；被剪掉的部分不出现，重复使用的片段会出现多次
     func places(from start: Double, to end: Double) -> [(clip: Int, start: Double, end: Double)] {
-        zip(clips.indices, starts).compactMap { i, offset in
-            let clip = clips[i], a = max(start, clip.start), b = min(end, clip.end)
-            return b > a ? (i, offset + (a - clip.start) / clip.speed, offset + (b - clip.start) / clip.speed) : nil
+        var offset = 0.0, result: [(clip: Int, start: Double, end: Double)] = []
+        for (i, clip) in clips.enumerated() {
+            let a = max(start, clip.start), b = min(end, clip.end)
+            if b > a { result.append((i, offset + (a - clip.start) / clip.speed, offset + (b - clip.start) / clip.speed)) }
+            offset += clip.duration
         }
+        return result
     }
 
     // MARK: 编辑

@@ -11,11 +11,14 @@ enum GIFExporter {
     }
 
     /// - Parameters:
+    ///   - unique: 自动命名时使用；遇到同名文件另取文件名，返回实际发布位置
     ///   - range: 只转换这一段；nil 为整段
     ///   - maxWidth: 输出宽度上限（像素），小于它的视频保持原尺寸
     ///   - framesPerSecond: 帧率上限。GIF 的帧间隔以 1/100 秒计，15 帧左右在体积和流畅之间较合适
-    static func export(_ source: URL, to target: URL, range: CMTimeRange? = nil, maxWidth: Int = 960, framesPerSecond: Int = AppSettings.gifFPS,
-                       progress: @escaping @Sendable (Double) -> Void = { _ in }) async throws {
+    @discardableResult
+    static func export(_ source: URL, to target: URL, unique: Bool = false, range: CMTimeRange? = nil, maxWidth: Int = 960, framesPerSecond: Int = AppSettings.gifFPS,
+                       progress: @escaping @Sendable (Double) -> Void = { _ in }) async throws -> URL {
+        let replace = !unique && FileManager.default.fileExists(atPath: target.path)
         let asset = AVURLAsset(url: source)
         guard let track = try await asset.loadTracks(withMediaType: .video).first else { throw Failure("视频里没有画面。") }
         let (natural, full) = try await track.load(.naturalSize, .timeRange)
@@ -36,8 +39,12 @@ enum GIFExporter {
                 }
             }
         } onCancel: { cancelled.set() }
-        if FileManager.default.fileExists(atPath: target.path) { try FileManager.default.removeItem(at: target) }
-        try FileManager.default.moveItem(at: draft, to: target)
+        try Task.checkCancellation()
+        if replace {
+            _ = try FileManager.default.replaceItemAt(target, withItemAt: draft)
+            return target
+        }
+        return try RecordingExporter.publish(draft, to: target)
     }
 
     private final class Flag: @unchecked Sendable {
@@ -151,14 +158,13 @@ final class GIFEncoder {
     /// frame 为紧凑排列的 BGRA，start / end 为秒
     func add(_ frame: [UInt8], from start: Double, to end: Double) throws {
         let until = max(Int((end * 100).rounded()), clock + 2)
-        let delay = min(until - clock, 65_535)
-        clock = until
+        // GIF 停留时间只有 16 位，超长静帧拆成多次相同绘制，避免最后只剩 1 个百分之一秒。
         // 只写和上一帧不同的矩形
         let box = previous.map { changed($0, frame) } ?? (0, 0, width, height)
         previous = frame
         let palette = Self.palette(of: frame, width: width, box: box)
         let indices = Self.map(frame, width: width, box: box, palette: palette)
-        var data = Data([0x21, 0xF9, 4, 1 << 2] + Self.word(delay) + [0, 0, 0x2C])
+        var data = Data([0x21, 0xF9, 4, 1 << 2, 0, 0, 0, 0, 0x2C])
         data.append(contentsOf: Self.word(box.0) + Self.word(box.1) + Self.word(box.2) + Self.word(box.3) + [0x80 | 7])
         for i in 0..<256 {
             let c = i < palette.count ? palette[i] : 0
@@ -167,7 +173,13 @@ final class GIFEncoder {
         data.append(8)
         data.append(Self.compress(indices))
         data.append(0)
-        try handle.write(contentsOf: data)
+        while clock < until {
+            let remaining = until - clock
+            let part = remaining == 65_536 ? 65_534 : min(remaining, 65_535)
+            data.replaceSubrange(4..<6, with: Self.word(part))
+            try handle.write(contentsOf: data)
+            clock += part
+        }
     }
 
     func finish() throws {

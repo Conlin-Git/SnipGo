@@ -187,7 +187,7 @@ final class RecordingExportTests: XCTestCase {
         let gif = folder.appending(path: "c.gif")
         let task = Task { try await GIFExporter.export(video, to: gif) }
         task.cancel()
-        do { try await task.value; XCTFail("应当取消") } catch { XCTAssertTrue(error is CancellationError, "\(error)") }
+        do { _ = try await task.value; XCTFail("应当取消") } catch { XCTAssertTrue(error is CancellationError, "\(error)") }
         XCTAssertFalse(FileManager.default.fileExists(atPath: gif.path))
         XCTAssertTrue(FileManager.default.fileExists(atPath: video.path), "原视频保留")
     }

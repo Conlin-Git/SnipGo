@@ -90,7 +90,11 @@ enum TextRecognizer {
         /// 后台识别；没有轮到或中途被取消时抛出 Interrupted
         func perform(_ request: VNRequest, with handler: VNImageRequestHandler) throws {
             let id = ObjectIdentifier(request)
-            guard lock.withLock({ if active == 0 { quiet[id] = (request, false) }; return active == 0 }) else { throw Interrupted() }
+            // Vision 内部会串行等待。只让一张后台图进入，重叠的索引沿用 Interrupted 重试。
+            try lock.withLock {
+                guard active == 0, quiet.isEmpty else { throw Interrupted() }
+                quiet[id] = (request, false)
+            }
             let result = Result { try handler.perform([request]) }
             guard lock.withLock({ quiet.removeValue(forKey: id)?.stopped == false }) else { throw Interrupted() }
             try result.get()

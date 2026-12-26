@@ -40,8 +40,19 @@ final class MCPServer {
         case "ping": return result([:])
         case "tools/list": return result(["tools": Self.tools])
         case "tools/call":
-            do { return result(["content": try call(params["name"] as? String ?? "", params["arguments"] as? [String: Any] ?? [:]), "isError": false]) }
-            catch { return result(["content": [["type": "text", "text": error.localizedDescription]], "isError": true]) }
+            do {
+                let name = params["name"] as? String ?? ""
+                guard params.keys.allSatisfy({ ["name", "arguments", "_meta", "task"].contains($0) }),
+                      let arguments = (params["arguments"] ?? [String: Any]()) as? [String: Any] else {
+                    throw ControlError("请把工具参数放进 arguments 对象。")
+                }
+                // 与 tools/list 共用字段表，拼错范围时绝不能退回到主屏。
+                if let schema = Self.tools.first(where: { $0["name"] as? String == name })?["inputSchema"] as? [String: Any],
+                   let fields = schema["properties"] as? [String: Any], let extra = arguments.keys.first(where: { fields[$0] == nil }) {
+                    throw ControlError("不支持参数 \(extra)。")
+                }
+                return result(["content": try call(name, arguments), "isError": false])
+            } catch { return result(["content": [["type": "text", "text": error.localizedDescription]], "isError": true]) }
         default: return encode(["jsonrpc": "2.0", "id": id, "error": ["code": -32601, "message": "不支持 \(method)"]])
         }
     }

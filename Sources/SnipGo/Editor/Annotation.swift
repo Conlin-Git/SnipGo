@@ -263,7 +263,8 @@ struct Annotation {
             let corners = [CGPoint(x: r.minX, y: r.minY), CGPoint(x: r.maxX, y: r.minY), CGPoint(x: r.maxX, y: r.maxY), CGPoint(x: r.minX, y: r.maxY)]
             return spin.map { t in corners.map { $0.applying(t) } } ?? corners
         case .line, .arrow: return [a, b, bend ?? CGPoint(x: (a.x + b.x) / 2, y: (a.y + b.y) / 2)]
-        case .spotlight, .magnifier, .mosaic where isArea, .blur where isArea:
+        case .spotlight, .magnifier,
+             .mosaic where isArea, .blur where isArea:
             let r = AnnotationRenderer.rect(a, b)
             return [CGPoint(x: r.minX, y: r.minY), CGPoint(x: r.maxX, y: r.minY),
                     CGPoint(x: r.maxX, y: r.maxY), CGPoint(x: r.minX, y: r.maxY)]
@@ -534,9 +535,12 @@ enum AnnotationRenderer {
             ctx.strokePath()
         case .mosaic where a.isErase:
             let area = rect(p0, p1)
-            if let patch = base.patch(area) { ctx.interpolationQuality = patch.isDraft ? .medium : .none; ctx.draw(patch.image, in: area) }
+            // 透明补丁也要替换底图像素。整图擦除取不到边缘时用实心遮挡兜底。
+            ctx.setBlendMode(.copy)
+            guard let patch = base.patch(area) else { ctx.setFillColor(CGColor(gray: 0, alpha: 1)); ctx.fill(area); return }
+            ctx.interpolationQuality = patch.isDraft ? .medium : .none
+            ctx.draw(patch.image, in: area)
         case .mosaic, .blur:
-            guard let texture = base.texture(a.tool) else { return }
             if a.isArea {
                 ctx.clip(to: rect(p0, p1))
             } else {
@@ -545,6 +549,8 @@ enum AnnotationRenderer {
                 ctx.replacePathWithStrokedPath()
                 ctx.clip()
             }
+            ctx.setBlendMode(.copy)
+            guard let texture = base.texture(a.tool) else { ctx.setFillColor(CGColor(gray: 0, alpha: 1)); ctx.fill(base.rect); return }
             ctx.interpolationQuality = a.tool == .blur ? .high : .none
             ctx.draw(texture, in: base.rect)
         case .step:

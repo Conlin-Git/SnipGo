@@ -503,8 +503,9 @@ final class StyleBarView: HUDBackgroundView {
         colorButtons.forEach { $0.isOn = $0.tag == color; $0.isHidden = !showColors; $0.needsDisplay = true }
         variantSeparator.isHidden = variants.isEmpty && stampButtons.isEmpty || !showSizes
         colorSeparator.isHidden = !showColors
-        layoutSubtreeIfNeeded()
+        // 先按新按钮的自然尺寸调整容器，再布局，避免沿用上一种工具的固定宽度。
         setFrameSize(stack.fittingSize)
+        layoutSubtreeIfNeeded()
         layer?.cornerRadius = frame.height / 2
     }
 

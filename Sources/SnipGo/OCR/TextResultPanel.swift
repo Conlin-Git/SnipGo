@@ -183,8 +183,9 @@ final class TextPanelModel: ObservableObject {
     }
 
     /// 长截图可能有上千行，排版放到后台。每张卡片只识别一次，不会有先后两次结果互相覆盖。
-    nonisolated static func layOut(_ fragments: [TextFragment]) async -> (text: RecognizedText, table: [[String]]) {
-        await Task.detached(priority: .userInitiated) { (TextLayout.analyze(fragments), TextLayout.tableRows(fragments)) }.value
+    nonisolated static func layOut(_ fragments: [TextFragment],
+                                   analyze: @escaping @Sendable ([TextFragment]) -> RecognizedText = { TextLayout.analyze($0) }) async -> (text: RecognizedText, table: [[String]]) {
+        await Task.detached(priority: .userInitiated) { (analyze(fragments), TextLayout.tableRows(fragments)) }.value
     }
 
     private func showTargetOptions(_ supported: [Locale.Language]) {

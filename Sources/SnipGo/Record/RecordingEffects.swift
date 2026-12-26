@@ -350,6 +350,7 @@ enum RecordingCompositor {
             let available = try await track.load(.timeRange)
             guard let copy = result.addMutableTrack(withMediaType: track.mediaType, preferredTrackID: kCMPersistentTrackID_Invalid)
             else { throw RecordingWriter.error("无法创建媒体轨道。") }
+            if track.mediaType == .video { copy.preferredTransform = try await track.load(.preferredTransform) }
             // 各片段的边界统一取整，前一段的终点就是后一段的起点；分别取整会差出 1/60000 秒的缝，缝里取不到画面
             let edges = (project.starts + [project.duration]).map(time)
             for (i, clip) in project.clips.enumerated() {
@@ -398,7 +399,8 @@ enum RecordingCompositor {
     /// 存成片时保住录制的帧率。预览、GIF 和没有记帧率的旧工程仍按平均帧率估计；静止画面会把它拉低，录的是 60 帧也可能只算出 20。
     static func output(for timeline: AVAsset, project: RecordingProject, info: RecordingInfo) async throws -> Output {
         guard let track = try await timeline.loadTracks(withMediaType: .video).first else { return Output(rate: 30) }
-        let (size, average) = try await track.load(.naturalSize, .nominalFrameRate)
+        let (natural, transform, average) = try await track.load(.naturalSize, .preferredTransform, .nominalFrameRate)
+        let size = CGRect(origin: .zero, size: natural).applying(transform).size
         return output(size: size, average: average, project: project, info: info)
     }
 
@@ -427,7 +429,9 @@ enum RecordingCompositor {
     static func effects(for timeline: AVAsset, project: RecordingProject, info: RecordingInfo, output: Output? = nil, cache: RenderingCache? = nil) async throws -> AVVideoComposition? {
         let videos = try await timeline.loadTracks(withMediaType: .video)
         guard let track = videos.first else { return nil }
-        let (size, rate) = try await track.load(.naturalSize, .nominalFrameRate)
+        let (natural, transform, rate) = try await track.load(.naturalSize, .preferredTransform, .nominalFrameRate)
+        // 系统的 CI 滤镜回调已应用轨道方向，画布也用显示尺寸。
+        let size = CGRect(origin: .zero, size: natural).applying(transform).size
         let renderer = RecordingRenderer(project: project, info: info, size: size, limit: output?.limit ?? limit, cache: cache)
         guard renderer.isNeeded || videos.count > 1 else { return nil }
         let composition: AVMutableVideoComposition

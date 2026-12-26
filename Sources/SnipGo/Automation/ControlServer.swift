@@ -230,7 +230,7 @@ enum ControlActions {
         if request.gif == true {
             result = video.deletingPathExtension().appendingPathExtension("gif")
             defer { try? FileManager.default.removeItem(at: video) }
-            try await GIFExporter.export(video, to: result)
+            result = try await GIFExporter.export(video, to: result, unique: true)
         }
         // 命令行会把文件搬走；没来取的话稍后清掉
         Task { try? await Task.sleep(for: .seconds(120)); try? FileManager.default.removeItem(at: result) }

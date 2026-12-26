@@ -195,6 +195,16 @@ enum CaptionMaker {
         return best
     }
 
+    static func exportSRT(_ project: RecordingProject, nextTo video: URL) throws -> URL {
+        let text = srt(project)
+        guard !text.isEmpty else { throw RecordingWriter.error("当前剪辑范围内没有可导出的字幕。") }
+        let target = video.deletingPathExtension().appendingPathExtension("srt")
+        let draft = target.deletingLastPathComponent().appendingPathComponent(".snipgo-\(UUID().uuidString).srt")
+        try Data(text.utf8).write(to: draft, options: .withoutOverwriting)
+        defer { try? FileManager.default.removeItem(at: draft) }
+        return try RecordingExporter.publish(draft, to: target)
+    }
+
     /// 按成片时间导出 SRT；被剪掉的字幕不会出现
     static func srt(_ project: RecordingProject) -> String {
         func stamp(_ t: Double) -> String {

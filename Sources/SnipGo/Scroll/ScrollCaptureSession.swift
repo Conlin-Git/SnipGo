@@ -66,7 +66,12 @@ final class ScrollFrameProcessor: NSObject, SCStreamOutput, SCStreamDelegate, @u
         default:
             let across = other.process(TransposedFrame(frame, colorSpace: frameSpace))
             // 至少横移几个像素才算数，免得被页面里的小动画误判
-            guard case .appended = across, other.totalHeight >= frame.width + 4 else { break }
+            guard other.totalHeight >= frame.width + 4 else { break }
+            switch across {
+            case .appended, .limitReached: break
+            default: return result
+            }
+            publishedHeight = 0   // 初始高度可能恰好等于横向拼接后的宽度
             self.stitcher = other
             sideways = nil
             horizontal = true

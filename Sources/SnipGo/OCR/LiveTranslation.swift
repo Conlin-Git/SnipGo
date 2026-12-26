@@ -235,6 +235,10 @@ final class LiveTranslationModel: ObservableObject {
 
     /// 视频画面上的字幕每次识别会差一两个字符，差得很少就当没变
     nonisolated static func isSame(_ a: String, _ b: String) -> Bool {
+        // 数量、符号和单位变化会改变语义，含数字的文本只忽略空白和大小写。
+        if a.contains(where: \.isNumber) || b.contains(where: \.isNumber) {
+            return a.lowercased().split(whereSeparator: \.isWhitespace) == b.lowercased().split(whereSeparator: \.isWhitespace)
+        }
         func clean(_ s: String) -> [Character] { s.lowercased().filter { $0.isLetter || $0.isNumber } }
         let x = clean(a), y = clean(b)
         guard !x.isEmpty, abs(x.count - y.count) <= max(1, x.count / 20) else { return false }

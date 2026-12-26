@@ -160,13 +160,11 @@ final class TextPanelTests: XCTestCase {
             fragments.append(TextFragment(text: "第 \(i) 行的一段正文内容，用来测试排版", minX: 60, minY: y, maxX: 700, maxY: y + 28))
             fragments.append(TextFragment(text: "status \(i)", minX: 900, minY: y, maxX: 1100, maxY: y + 28))
         }
-        var beats = 0
-        let timer = Timer(timeInterval: 0.01, repeats: true) { _ in MainActor.assumeIsolated { beats += 1 } }
-        RunLoop.main.add(timer, forMode: .common)
-        defer { timer.invalidate() }
-        let start = Date(), (recognized, table) = await TextPanelModel.layOut(fragments), used = Date().timeIntervalSince(start)
-        XCTAssertGreaterThan(used, 0.1, "素材太少，测不出来")
-        XCTAssertGreaterThan(beats, 3, "排版 \(used) 秒里主线程一次都没轮到")
+        // Release 有时在两个定时器回调之间就能排完，直接检查实际工作的线程。
+        let (recognized, table) = await TextPanelModel.layOut(fragments) { items in
+            XCTAssertFalse(Thread.isMainThread)
+            return TextLayout.analyze(items)
+        }
         XCTAssertEqual(recognized, TextLayout.analyze(fragments))
         XCTAssertEqual(table, TextLayout.tableRows(fragments))
     }

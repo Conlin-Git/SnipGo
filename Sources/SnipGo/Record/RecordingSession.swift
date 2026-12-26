@@ -55,7 +55,9 @@ final class RecordingSession: NSObject, SCStreamDelegate {
     private let editsCursor: Bool
     private let editsCamera: Bool
     /// 录完要不要保留多条音轨，供剪辑时分别调音量
-    private var opensEditor: Bool { plan == nil && AppSettings.recordOpensEditor && !AppSettings.recordsGIF }
+    private let opensEditor: Bool
+    private let recordsGIF: Bool
+    private let showClicks: Bool
     private let plan: Plan?
     private var cursor: CursorRecorder?
     private var package: RecordingPackage?
@@ -147,7 +149,11 @@ final class RecordingSession: NSObject, SCStreamDelegate {
     private init(snapshot: ScreenSnapshot, display: SCDisplay, rect: CGRect, window: CapturableWindow?, plan: Plan?) {
         self.window = window
         self.plan = plan
-        let layered = plan == nil && AppSettings.recordEditableCursor && AppSettings.recordOpensEditor && !AppSettings.recordsGIF
+        // 录制中调整偏好只影响下一段，分轨收尾必须和开始时的采集方式一致。
+        recordsGIF = plan == nil && AppSettings.recordsGIF
+        opensEditor = plan == nil && AppSettings.recordOpensEditor && !recordsGIF
+        showClicks = AppSettings.recordShowClicks
+        let layered = opensEditor && AppSettings.recordEditableCursor
         editsCursor = layered && AppSettings.recordShowCursor
         editsCamera = layered && AppSettings.recordCamera
         windowFrame = window?.rect
@@ -262,7 +268,7 @@ final class RecordingSession: NSObject, SCStreamDelegate {
         }
         cfg.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(fps))
         var pointer: RecordingPointer?
-        if AppSettings.recordShowClicks, !editsCursor {
+        if showClicks, !editsCursor {
             pointer = RecordingPointer(region: region)
         }
         let color: RecordingColor = snapshot.screen.colorSpace?.cgColorSpace?.isWideGamutRGB == true ? .displayP3 : .rec709
@@ -437,11 +443,18 @@ final class RecordingSession: NSObject, SCStreamDelegate {
             info.cursor = cursor?.track.starting(at: origin)
             info.sounds = recorder.sounds
             if let time = await face?.recorder?.finish() { info.camera = time.seconds - origin }
-            defer { try? FileManager.default.removeItem(at: cameraURL) }
+            defer {
+                // 工程创建失败时保留已经写完的独立摄像头文件，让下次启动也能恢复。
+                if info.camera != nil && package == nil {
+                    RecordingDraft(cameraURL).close()
+                } else {
+                    try? FileManager.default.removeItem(at: cameraURL)
+                }
+            }
             var video = rawURL, renderError: Error?
             if opensEditor, info.needsRendering || mixAudio {
                 // 混音前先留一份原始录像，音轨、鼠标和摄像头都还是分开的
-                let rings = AppSettings.recordShowClicks
+                let rings = showClicks
                 do {
                     package = try await RecordingStore.create(from: rawURL, camera: cameraURL, info: info) {
                         $0.cursor.showsClicks = rings
@@ -477,7 +490,10 @@ final class RecordingSession: NSObject, SCStreamDelegate {
                     } catch let error as CocoaError where error.code == .fileWriteFileExists { continue }
                 }
                 complete(saved: true)
-                if let error = renderError { CaptureCoordinator.showError("鼠标和摄像头没有合成进视频，可以在剪辑窗口里重新存储", error) }
+                if let error = renderError, package == nil {
+                    let detail = info.camera == nil ? "" : "，摄像头文件保留在 \(cameraURL.path)"
+                    CaptureCoordinator.showError("录屏已保存，无法创建剪辑工程\(detail)", error)
+                } else if let error = renderError { CaptureCoordinator.showError("鼠标和摄像头没有合成进视频，可以在剪辑窗口里重新存储", error) }
                 else if let error = mixError { CaptureCoordinator.showError("混音失败，已保存独立音轨", error) }
                 else if let error = stopError { CaptureCoordinator.showError("录制中断，已保存收到的画面", error) }
             } catch {
@@ -578,10 +594,10 @@ final class RecordingSession: NSObject, SCStreamDelegate {
             return
         }
         if saved, let outputURL {
-            if !AppSettings.recordsGIF { Task { await RecentRecordings.add(outputURL) } }
+            if !recordsGIF { Task { await RecentRecordings.add(outputURL) } }
             ImageOutput.playCaptureSound()
-            if AppSettings.recordsGIF { GIFExportPanel.run(outputURL, removesSource: true) }
-            else if AppSettings.recordOpensEditor { RecordingEditor.show(outputURL, info: info) }
+            if recordsGIF { GIFExportPanel.run(outputURL, removesSource: true) }
+            else if opensEditor { RecordingEditor.show(outputURL, info: info) }
             else { NSWorkspace.shared.activateFileViewerSelecting([outputURL]) }
         }
     }

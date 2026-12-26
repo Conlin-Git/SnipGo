@@ -59,17 +59,56 @@ enum RecordingStore {
         return FileManager.default.fileExists(atPath: package.source.path) ? package : nil
     }
 
-    /// 成片对应的工程；没有或已被清理时返回 nil
-    static func package(for video: URL) -> RecordingPackage? {
+    /// 拷贝文件时扩展属性也会被复制。书签只在本机工程内保存，用它区分改名与副本。
+    private static func linkedID(_ video: URL) -> UUID? {
         var buffer = [UInt8](repeating: 0, count: 64)
         let count = getxattr(video.path, attribute, &buffer, buffer.count, 0, 0)
         guard count > 0, let id = UUID(uuidString: String(decoding: buffer[..<count], as: UTF8.self)) else { return nil }
-        return load(id)
+        let owner = directory.appendingPathComponent(id.uuidString).appendingPathComponent("owner.bookmark")
+        if let data = try? Data(contentsOf: owner) {
+            var stale = false
+            if let original = try? URL(resolvingBookmarkData: data, options: [.withoutUI, .withoutMounting], bookmarkDataIsStale: &stale),
+               let identity = try? original.resourceValues(forKeys: [.fileResourceIdentifierKey]).fileResourceIdentifier,
+               let current = try? video.resourceValues(forKeys: [.fileResourceIdentifierKey]).fileResourceIdentifier,
+               !identity.isEqual(current) { return nil }
+        }
+        return id
+    }
+
+    static func package(for video: URL) -> RecordingPackage? { linkedID(video).flatMap(load) }
+
+    /// 搜索字幕不需要读取完整鼠标轨迹和上次渲染方案。
+    static func captions(for video: URL) -> String {
+        guard let id = linkedID(video) else { return "" }
+        let folder = directory.appendingPathComponent(id.uuidString)
+        guard FileManager.default.fileExists(atPath: folder.appendingPathComponent("source.mp4").path),
+              let data = try? Data(contentsOf: folder.appendingPathComponent("project.json")),
+              let project = try? JSONDecoder().decode(RecordingProject.self, from: data) else { return "" }
+        return project.captions.map(\.text).joined(separator: "\n")
+    }
+
+    /// 在非主线程读取工程，旧工程第一次打开时补上归属。副本只使用它实际包含的画面。
+    static func forEditing(_ video: URL, info: RecordingInfo) async throws -> RecordingPackage {
+        if let existing = package(for: video) {
+            let owner = existing.folder.appendingPathComponent("owner.bookmark")
+            if !FileManager.default.fileExists(atPath: owner.path) { rememberOwner(video, in: owner) }
+            return existing
+        }
+        let created = try await create(from: video, info: info)
+        link(video, to: created.id)
+        return created
+    }
+
+    private static func rememberOwner(_ video: URL, in file: URL) {
+        guard let data = try? video.bookmarkData() else { return }
+        try? data.write(to: file, options: .atomic)
     }
 
     static func link(_ video: URL, to id: UUID) {
         let value = Array(id.uuidString.utf8)
-        setxattr(video.path, attribute, value, value.count, 0, 0)
+        if setxattr(video.path, attribute, value, value.count, 0, 0) == 0 {
+            rememberOwner(video, in: directory.appendingPathComponent(id.uuidString).appendingPathComponent("owner.bookmark"))
+        }
     }
 
     /// 只留最近用过的若干个工程
@@ -124,6 +163,19 @@ enum RecordingExporter {
             try await write(nil)
         }
         return draft
+    }
+
+    /// 同目录下发布自动命名的成品。检查与改名是同一次操作，不会替换并发写入的文件。
+    static func publish(_ draft: URL, to target: URL) throws -> URL {
+        let base = target.deletingPathExtension()
+        var candidate = target, number = 2
+        while renamex_np(draft.path, candidate.path, UInt32(RENAME_EXCL)) != 0 {
+            let code = errno
+            guard code == EEXIST else { throw POSIXError(POSIXErrorCode(rawValue: code) ?? .EIO) }
+            candidate = base.deletingLastPathComponent().appendingPathComponent("\(base.lastPathComponent)_\(number).\(target.pathExtension)")
+            number += 1
+        }
+        return candidate
     }
 
     /// 用新导出的文件替换成片，之前的移到废纸篓；放不回原处时另存一份

@@ -58,7 +58,7 @@ final class TimelineView: NSView {
     // MARK: 坐标
 
     private var project: RecordingProject { model.project }
-    private var scale: CGFloat { frozenScale ?? (bounds.width - 2 * Self.inset) / CGFloat(max(project.duration, 0.1)) * zoomLevel }
+    private var scale: CGFloat { frozenScale ?? (bounds.width - 2 * Self.inset) / CGFloat(max(model.timelineDuration, 0.1)) * zoomLevel }
     func x(at time: Double) -> CGFloat { Self.inset + CGFloat(time) * scale - scroll }
     func time(at x: CGFloat) -> Double { Double((x + scroll - Self.inset) / scale) }
     private var clipsY: CGFloat { Row.ruler + Row.gap }
@@ -67,7 +67,8 @@ final class TimelineView: NSView {
     private var captionY: CGFloat { titleY + Row.item + 4 }
 
     func clipRect(_ index: Int) -> NSRect {
-        let a = x(at: project.starts[index]), b = x(at: project.starts[index] + project.clips[index].duration)
+        let start = model.clipStarts[index]
+        let a = x(at: start), b = x(at: start + project.clips[index].duration)
         return NSRect(x: a, y: clipsY, width: max(2, b - a - 1), height: Row.clips)
     }
 
@@ -110,7 +111,7 @@ final class TimelineView: NSView {
             for (_, r) in captionRects(caption) { block(r, color: .systemTeal, title: caption.text, selected: model.selection == .caption(caption.id)) }
         }
         if let dropIndex {
-            let at = dropIndex < project.clips.count ? project.starts[dropIndex] : project.duration
+            let at = dropIndex < project.clips.count ? model.clipStarts[dropIndex] : model.timelineDuration
             NSColor.controlAccentColor.setFill()
             NSRect(x: x(at: at) - 1.5, y: clipsY - 3, width: 3, height: Row.clips + 6).fill()
         }
@@ -121,7 +122,7 @@ final class TimelineView: NSView {
         let step = steps.first { CGFloat($0) * scale >= 64 } ?? 600
         let attributes: [NSAttributedString.Key: Any] = [.font: NSFont.monospacedDigitSystemFont(ofSize: 9, weight: .regular), .foregroundColor: NSColor(white: 1, alpha: 0.5)]
         var t = max(0, (time(at: 0) / step).rounded(.down) * step)
-        while t <= project.duration + 0.001, x(at: t) < bounds.width {
+        while t <= model.timelineDuration + 0.001, x(at: t) < bounds.width {
             let label = step < 1 ? String(format: "%d:%04.1f", Int(t) / 60, t.truncatingRemainder(dividingBy: 60)) : RecordingSession.format(t)
             (label as NSString).draw(at: NSPoint(x: x(at: t) + 3, y: 5), withAttributes: attributes)
             NSColor(white: 1, alpha: 0.25).setFill()
@@ -171,7 +172,7 @@ let source = clip.start + Double((min(left + w / 2, r.maxX) - r.minX) / scale) *
     }
 
     private func lane(_ y: CGFloat, _ hint: String, _ empty: Bool) {
-        let r = NSRect(x: max(Self.inset, x(at: 0)), y: y, width: min(bounds.width - Self.inset, x(at: project.duration)) - max(Self.inset, x(at: 0)), height: Row.item)
+        let r = NSRect(x: max(Self.inset, x(at: 0)), y: y, width: min(bounds.width - Self.inset, x(at: model.timelineDuration)) - max(Self.inset, x(at: 0)), height: Row.item)
         guard r.width > 0 else { return }
         NSColor(white: 1, alpha: 0.05).setFill()
         NSBezierPath(roundedRect: r, xRadius: 5, yRadius: 5).fill()
@@ -218,7 +219,7 @@ let source = clip.start + Double((min(left + w / 2, r.maxX) - r.minX) / scale) *
                 drag = .zoom(id: zoom.id, edge: edge(p, r), start: p.x, speed: project.clips[clip].speed, old: project)
                 return
             } }
-            if (0...project.duration).contains(time(at: p.x)) {
+            if (0...model.timelineDuration).contains(time(at: p.x)) {
                 model.seek(to: time(at: p.x))
                 model.addZoom()
                 drag = .none
@@ -230,7 +231,7 @@ let source = clip.start + Double((min(left + w / 2, r.maxX) - r.minX) / scale) *
                 drag = .span(id: title.id, isTitle: true, edge: edge(p, r), start: p.x, speed: project.clips[clip].speed, old: project)
                 return
             } }
-            if (0...project.duration).contains(time(at: p.x)) {
+            if (0...model.timelineDuration).contains(time(at: p.x)) {
                 model.seek(to: time(at: p.x))
                 model.addTitle()
                 drag = .none
@@ -328,7 +329,7 @@ let source = clip.start + Double((min(left + w / 2, r.maxX) - r.minX) / scale) *
     }
 
     private func scrollBy(_ dx: CGFloat) {
-        let whole = CGFloat(project.duration) * scale + 2 * Self.inset
+        let whole = CGFloat(model.timelineDuration) * scale + 2 * Self.inset
         scroll = min(max(scroll + dx, 0), max(0, whole - bounds.width))
         needsDisplay = true
     }
