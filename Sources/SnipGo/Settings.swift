@@ -149,9 +149,21 @@ enum AppSettings {
         set { defaults.set(newValue, forKey: SettingsKey.recordEditableCursor) }
     }
     static var recordOpensEditor: Bool { defaults.bool(forKey: SettingsKey.recordOpensEditor) }
+    /// 旧版只限制字符数。导入时先核对原值，不能用字节截断掩盖后面的非法字符。
+    static func prefixCharacters(_ raw: String) -> String {
+        // 组合字符里的斜杠仍是路径分隔符。
+        let forbidden = CharacterSet.newlines.union(CharacterSet(charactersIn: "/:\0"))
+        let clean = raw.unicodeScalars.filter { !forbidden.contains($0) }.drop(while: { $0 == "." })
+        return String(String(clean).prefix(45))
+    }
     static func safePrefix(_ raw: String) -> String {
-        let clean = raw.filter { $0 != "/" && $0 != ":" && !$0.isNewline && $0 != "\0" }
-        return String(clean.prefix(45).drop(while: { $0 == "." }))
+        // 按完整字符截断，给时间、序号和扩展名留空间。
+        var prefix = ""
+        for character in prefixCharacters(raw) {
+            guard prefix.utf8.count + character.utf8.count <= 200 else { break }
+            prefix.append(character)
+        }
+        return prefix
     }
     /// 文件名前缀；{app} 换成截图时最前面的应用名
     static var filePrefix: String {
@@ -266,7 +278,11 @@ enum SavedCopy: String, CaseIterable {
         case .markdown:
             // 空格和括号会让 Markdown 提前结束，按网址的方式转义
             let path = url.path.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed.subtracting(CharacterSet(charactersIn: "()"))) ?? url.path
-            return "![\(url.deletingPathExtension().lastPathComponent)](\(path))"
+            let caption = url.deletingPathExtension().lastPathComponent
+                .replacingOccurrences(of: "\\", with: "\\\\")
+                .replacingOccurrences(of: "[", with: "\\[")
+                .replacingOccurrences(of: "]", with: "\\]")
+            return "![\(caption)](\(path))"
         }
     }
 

@@ -21,6 +21,8 @@ public extension StitchFrame {
 
 /// 滚动长图拼接器。非线程安全：所有调用须在同一串行队列上。
 public final class ScrollStitcher: @unchecked Sendable {
+    public enum Direction: Sendable { case unknown, forward, backward }
+
     public enum Result: Equatable {
         case first          // 第一帧
         case unchanged      // 未滚动
@@ -34,6 +36,7 @@ public final class ScrollStitcher: @unchecked Sendable {
         let rows: Int
         var values: [Float]     // rows * blocks，每个列块的平均亮度
         var detail: [Bool]      // 该行是否“有内容”
+        var samples: [UInt8] = []  // 逐点核对底部遮挡，避免列块均值把悬浮按钮和背景混在一起
     }
 
     public let maxHeight: Int
@@ -55,6 +58,14 @@ public final class ScrollStitcher: @unchecked Sendable {
     private var rejected = 0
     private var lastStep = 0
     private var sameStepCount = 0
+    private struct BorderStep {
+        let period: Int
+        let step: Int
+        let count: Int
+    }
+    private var pendingBorder: BorderStep?
+    /// 留白中孤立出现的小块，等下一次成功拼接再看是否跟随正文移动。坐标相对 last。
+    private var pendingTail: Range<Int>?
     private var initialFooter = 0
     /// 最近一帧逐行看都和上一次接上的画面一样。整行内容只要动了就不算，包括只有一小块在横着滚
     public private(set) var isStill = false
@@ -83,8 +94,10 @@ public final class ScrollStitcher: @unchecked Sendable {
     // MARK: - 处理一帧
 
     @discardableResult
-    public func process(_ frame: StitchFrame) -> Result {
+    public func process(_ frame: StitchFrame, direction: Direction = .unknown) -> Result {
         isStill = false
+        let pending = pendingBorder
+        pendingBorder = nil
         guard frame.width > 0, frame.height > 0 else { return .rejected }
         if head != nil, totalHeight >= heightLimit { return .limitReached }
         guard head == nil || (frame.width == frameWidth && frame.height == frameHeight) else { return .rejected }
@@ -133,7 +146,7 @@ public final class ScrollStitcher: @unchecked Sendable {
             }
         }
         let rowOffset = findOffset(prev, feats, top: top, bottom: bottom)
-        let offset: Int?
+        var offset: Int?
         // 固定指针、悬浮按钮会破坏真实的整行匹配，远处相同的输入框却可能逐行对齐。
         // 位移超过可滚区域的三分之一时也要用变化的内容核对正反两个方向。
         if let rowOffset, rowOffset <= (H - top - bottom) / 3 {
@@ -146,6 +159,15 @@ public final class ScrollStitcher: @unchecked Sendable {
         } else {
             offset = contentOffset(prev, feats, top: top, bottom: bottom, rowOffset: rowOffset)
         }
+        if stripRows == 0 || (offset ?? 0) > 0, let motion = borderMotion(prev, feats, candidate: offset, pending: pending, direction: direction) {
+            switch motion {
+            case .conflict:
+                rejected += 1
+                return .rejected
+            case let .forward(start, tail, step):
+                (top, bottom, offset) = (start, tail, step)
+            }
+        }
         guard let dy = offset ?? emptyTableOffset(prev, feats, top: top, bottom: bottom) else {
             rejected += 1
             sameStepCount = 0
@@ -154,10 +176,12 @@ public final class ScrollStitcher: @unchecked Sendable {
         if dy == 0 { return .unchanged }
 
         // 滚到一半才出现的固定栏。慢滚时可能只有几行对不上，仍在整行匹配的容差里。
-        if stripRows > 0, rejected < 2 {
-            let fixed = detectFixed(prev, feats)
-            if fixed.0 + fixed.1 <= H / 3 {
-                if dy != rowOffset { top = max(top, fixed.0) }
+        // 纯色底边没有纹理，不能据此缩小查找位移的范围。位移已知后，首对帧也要
+        // 核对这段留白是否遮住了滚动正文，否则慢滚时会不断把空白接进长图。
+        if rejected < 2 {
+            let fixed = detectFixed(prev, feats, allowPlainBottom: true)
+            if fixed.0 + fixed.1 <= H / 3, stripRows > 0, dy != rowOffset { top = max(top, fixed.0) }
+            if fixed.0 + fixed.1 <= H / 3 || (fixed.0 == top && fixed.1 < H / 3 && fixed.0 + fixed.1 <= H / 2) {
                 bottom = max(bottom, fixed.1)
             }
         }
@@ -173,7 +197,18 @@ public final class ScrollStitcher: @unchecked Sendable {
         let end = H - bottom
         // 吸底栏比之前高，说明上一段末尾这几行就是它（两帧里位置和内容都一样），撤下来从这一帧重新接。
         // 就算其实是普通内容，重新接上的也是同样的行
-        let isFirst = stripRows == 0, baked = isFirst ? 0 : max(0, bottom - fixedBottom)
+        let isFirst = stripRows == 0
+        var revealed = 0, nextTail: Range<Int>?
+        if !isFirst, fixedBottom == 0, bottom == 0 {
+            revealed = revealedTail(prev, feats, top: top, dy: dy, pending: &nextTail)
+            // 回填上一帧暂缓的部分时，中间已接好的行也会重新取样，必须逐行对齐。
+            if let band = pendingTail, band.lowerBound >= top + dy, H - band.lowerBound <= stripRows,
+               band.contains(where: { rowDiff(prev, $0, feats, $0) >= rowThreshold }),
+               (band.lowerBound..<(H - revealed)).allSatisfy({ rowDiff(prev, $0, feats, $0 - dy) == 0 }) {
+                revealed = H - band.lowerBound
+            }
+        }
+        let baked = isFirst ? 0 : max(revealed, bottom - fixedBottom)
         let previousFooter = isFirst ? bottom : fixedBottom + baked
         let newRows = dy + previousFooter - bottom
         let add = min(newRows, heightLimit - totalHeight + previousFooter - bottom)
@@ -191,6 +226,7 @@ public final class ScrollStitcher: @unchecked Sendable {
         } else { footer = nil }
         sameStepCount = dy == lastStep && top == fixedTop && bottom == fixedBottom ? sameStepCount + 1 : 1
         lastStep = dy
+        pendingTail = nextTail
         rejected = 0
         removeTail(baked)
         if isFirst { initialFooter = bottom }
@@ -206,7 +242,180 @@ public final class ScrollStitcher: @unchecked Sendable {
         last = feats
         if recentFrames.count >= 32 { recentFrames.removeFirst() }
         recentFrames.append(fingerprint)
-        return totalHeight == heightLimit ? .limitReached : .appended(add)
+        return totalHeight == heightLimit ? .limitReached : .appended(add - revealed)
+    }
+
+    /// 首次拼接时，等色边栏可能把正文里的留白也算成固定内容。
+    /// 用无误差的整段重叠交叉核对方向。只有唯一、分布足够广的正向位移才能补接。
+    private enum BorderMotion {
+        case conflict
+        case forward(top: Int, bottom: Int, dy: Int)
+    }
+
+    private func borderMotion(_ a: Features, _ b: Features, candidate: Int?, pending: BorderStep?, direction: Direction) -> BorderMotion? {
+        let h = a.rows
+        func edge(_ y: Int) -> Bool {
+            !a.detail[y] && !b.detail[y] && rowDiff(a, 0, a, y) == 0 && rowDiff(a, 0, b, y) == 0
+        }
+        guard h >= 64, edge(0), edge(h - 1) else { return nil }
+        var top = 0, bottom = 0
+        while top < h / 3, edge(top) { top += 1 }
+        while bottom < h / 3, edge(h - bottom - 1) { bottom += 1 }
+        let end = h - bottom, band = end - top
+        guard top >= 2, bottom >= 2, top < h / 3, bottom < h / 3, band >= h / 2 else { return nil }
+
+        // 如果任一帧的空白接着正文留白，边界可能只是两个段落之间的空隙。
+        for row in [top, end - 1] {
+            guard rowDiff(a, 0, a, row) > 4, rowDiff(a, 0, b, row) > 4 else { return nil }
+        }
+        // 纯色栏与正文间还可能有一层留白。仅用去掉共同留白后的内容判断是否有歧义。
+        var start = top, stop = end
+        if let candidate, candidate > 0 {
+            while start < stop, !a.detail[start], !b.detail[start] { start += 1 }
+            while start < stop, !a.detail[stop - 1], !b.detail[stop - 1] { stop -= 1 }
+        }
+        guard stop - start >= 24 else { return nil }
+        let span = stop - start, limit = span * 3 / 4
+        // 常规匹配允许重叠只有八分之一。也要在同一范围里排查竞争位移，
+        // 否则快速滚动和回弹都可能被当成前进了若干条完全相同的记录。
+        let search = min(span - 8, band - max(8, band / 8))
+        var best: Int?, anchors: Int?
+        var edgePeriod: Int?
+        for dy in -search...search where dy != 0 {
+            let indices = (start + max(0, -dy))..<(stop - max(0, dy))
+            guard indices.allSatisfy({ rowDiff(a, $0 + dy, b, $0) == 0 }),
+                  b.detail[indices].contains(true) else { continue }
+            // 只有确实存在反向重叠时才采信回滚事件，不干预普通图像匹配。
+            if dy < 0, direction == .backward { return .conflict }
+            // 没有常规匹配时，远处的重叠也能否决补接，不能用它单独推断方向。
+            if candidate == nil, abs(dy) > limit { return nil }
+            if let edgePeriod, let candidate {
+                // 同一段首尾重复可能在正反两端各命中一次；另有重复间距时仍拒绝。
+                if dy != candidate, abs(dy - candidate) != edgePeriod { return .conflict }
+                continue
+            }
+            if let candidate, candidate > 0, candidate != dy, anchors == nil {
+                // 正反两个位移的间距达到整个正文高度时，单帧内根本看不到重复，
+                // 此时即便每一行都只出现一次，也不能据此排除回滚。
+                if dy < 0, candidate - dy >= span { return .conflict }
+                // 两种位移都能对齐时，重叠区若只有重复行，就没有选择其中一种的依据。
+                guard candidate < span else { return .conflict }
+                let blocks = Features.blocks
+                func row(_ y: Int) -> ArraySlice<Float> { a.values[(y * blocks)..<((y + 1) * blocks)] }
+                var counts: [ArraySlice<Float>: Int] = [:]
+                for y in start..<stop where a.detail[y] { counts[row(y), default: 0] += 1 }
+                var unique = 0
+                for y in start..<(stop - candidate) where b.detail[y] && rowDiff(a, y + candidate, b, y) == 0
+                    && rowDiff(a, y, b, y) > 4 && counts[row(y + candidate)] == 1 {
+                    unique += 1
+                    if unique >= 12 { break }
+                }
+                // 反向重叠如果只来自两个边缘，仍可能是真的回滚。只有这些内容在
+                // 正文中也多次出现时，才能凭唯一的中间行排除这个反向解。
+                let reverseAmbiguous = dy < 0 && stripRows == 0 && indices.contains {
+                    b.detail[$0] && (counts[row($0 + dy)] ?? 0) < 4
+                }
+                if unique == 0 || reverseAmbiguous {
+                    // 正向滚轮能排除大幅回滚。没有方向时，周期本身也要有至少 1/8 屏
+                    // 的重复内容可核实，否则连续回滚也可能被当成递增的小步前进。
+                    guard direction == .forward || candidate - dy <= search,
+                          candidate * 3 <= span, -dy * 2 > span,
+                          (start..<(stop - candidate)).allSatisfy({ rowDiff(a, $0 + candidate, b, $0) == 0 })
+                          else { return .conflict }
+                    edgePeriod = candidate - dy
+                    continue
+                }
+                // 已经拼接过的画面只排除无依据的歧义，不重新推断边栏和位移。
+                if stripRows > 0 { return nil }
+                anchors = unique
+            }
+            guard abs(dy) <= limit else { continue }
+            if let previous = best {
+                // 反向从大位移开始枚举，保留重叠最长的那个。
+                if previous < 0, dy < 0 { best = dy; continue }
+                if let candidate, candidate > 0, previous < 0, dy > 0 {
+                    // 表格首尾可能重复，只有短短一截支持反向。若小步正向也通过了常规
+                    // 匹配，且重叠正文中有足够多只出现一次的行，不能被两端的重复行否决。
+                    if candidate == dy, dy * 3 <= span, -previous * 2 > span, (anchors ?? 0) >= 12 { return nil }
+                    return .conflict
+                }
+                return nil
+            }
+            best = dy
+        }
+        if let edgePeriod, let candidate {
+            // 周期画面的小步前进与大幅回滚可能逐像素相同。没有滚轮方向时，
+            // 等连续三次位移都符合相同周期再补接，避免短暂的回滚误触发。
+            if direction == .forward { return nil }
+            var count = 1
+            if let pending, pending.period == edgePeriod, candidate > pending.step { count += pending.count }
+            if count >= 3 { return nil }
+            pendingBorder = BorderStep(period: edgePeriod, step: candidate, count: count)
+            return .conflict
+        }
+        guard let best else { return nil }
+        if let candidate {
+            guard best != candidate, candidate > 0, start < stop - candidate else { return nil }
+            let indices = (start + max(0, -best))..<(stop - max(0, best))
+            guard indices.filter({ b.detail[$0] && rowDiff(a, $0, b, $0) > 4 }).count >= 12,
+                  (start..<(stop - candidate)).contains(where: { rowDiff(a, $0 + candidate, b, $0) > 4 }) else { return nil }
+            return .conflict
+        }
+        guard best > 0, best <= band / 3 else { return nil }
+        // 辅助匹配还须在接入的区域看到新内容，防止只移动了中间的控件而末尾仍是原文。
+        let incoming = (end - best)..<end
+        guard incoming.contains(where: { b.detail[$0] && rowDiff(a, $0, b, $0) > 4 }),
+              !incoming.contains(where: { b.detail[$0] && rowDiff(a, $0, b, $0) == 0 }) else { return nil }
+        let moving = (top..<(end - best)).filter { b.detail[$0] && rowDiff(a, $0, b, $0) > 4 }
+        guard moving.count >= max(12, band / 8), let first = moving.first, let last = moving.last,
+              (last - first) * 2 >= band - best else { return nil }
+        let blocks = Features.blocks
+        var wide = 0
+        for x in 1..<(blocks - 1) where moving.contains(where: { abs(a.values[$0 * blocks + x] - b.values[$0 * blocks + x]) > 6 }) {
+            wide += 1
+        }
+        guard wide >= blocks / 2 else { return nil }
+        return .forward(top: top, bottom: bottom, dy: best)
+    }
+
+    /// 只出现了一帧的纯色底条：前一帧新接上的末尾可能被遮住。必须有紧邻底条的整段
+    /// 正文随位移准确对齐，且同位置在新帧里已经露出，才用刚露出的内容替换那几行。
+    private func revealedTail(_ prev: Features, _ cur: Features, top: Int, dy: Int, pending: inout Range<Int>?) -> Int {
+        let h = prev.rows
+        guard dy <= h / 3, !prev.detail[h - 1] else { return 0 }
+        var tail = 0
+        while tail < h / 3, !prev.detail[h - 1 - tail], rowDiff(prev, h - 1 - tail, prev, h - 1) == 0 {
+            tail += 1
+        }
+        let end = h - dy - tail, replace = min(tail, lastStep)
+        guard tail >= 2, tail < h / 3, end >= top + 24, replace > 0,
+              ((end - 24)..<end).allSatisfy({ rowDiff(prev, $0 + dy, cur, $0) < rowThreshold }) else { return 0 }
+        // 只看新出现的笔画。悬浮按钮在上一帧的相同屏幕坐标上也存在，
+        // 真正被临时底栏遮住的文字即使只有一列，也可以从逐点亮度变化中确认。
+        let count = cur.samples.count / h
+        let band = (h - dy - replace)..<(h - dy)
+        var moving = 0, stationary = 0, left = count, right = -1
+        for y in band where cur.detail[y] && rowDiff(prev, y + dy, cur, y) >= rowThreshold {
+            for i in (y * count)..<((y + 1) * count) {
+                let value = Int(cur.samples[i])
+                let contrast = abs(value - Int(prev.samples[i + dy * count]))
+                guard contrast > 6 else { continue }
+                left = min(left, i % count)
+                right = max(right, i % count)
+                if abs(value - Int(prev.samples[i])) > 6 { moving += contrast * contrast }
+                else { stationary += contrast * contrast }
+            }
+        }
+        guard moving > stationary else { return 0 }
+        // 滚动到一定位置才出现的悬浮按钮没有上一帧可供比对。
+        // 只有局部变化且上下仍是原来的留白时，先保留已有像素。
+        if (right - left + 1) * 4 <= count,
+           rowDiff(prev, band.lowerBound + dy, cur, band.lowerBound) == 0,
+           rowDiff(prev, band.upperBound - 1 + dy, cur, band.upperBound - 1) == 0 {
+            pending = band
+            return 0
+        }
+        return replace
     }
 
     /// 撤下已经拼好的最后几行
@@ -324,6 +533,8 @@ public final class ScrollStitcher: @unchecked Sendable {
         var values = [Float](repeating: 0, count: H * B)
         var detail = [Bool](repeating: false, count: H)
         let (step, columns, counts) = sampling(W)
+        let (stride, count) = probeSampling(columns.count)
+        var probes = [UInt8](repeating: 0, count: H * count)
         frame.withBGRA { base, bpr in
             values.withUnsafeMutableBufferPointer { values in columns.withUnsafeBufferPointer { columns in
                 for y in 0..<H {
@@ -331,9 +542,15 @@ public final class ScrollStitcher: @unchecked Sendable {
                     var prevL: Int = -1
                     var edge = 0
                     var samples = 0
+                    var next = 0, probe = y * count
                     var x = 0
                     while x < W {
                         let l = luma(row + x * 4)
+                        if samples == next {
+                            probes[probe] = UInt8(l)
+                            probe += 1
+                            next += stride
+                        }
                         out[columns[samples]] += Float(l)
                         if prevL >= 0 { edge += abs(l - prevL) }
                         prevL = l
@@ -347,11 +564,17 @@ public final class ScrollStitcher: @unchecked Sendable {
                 }
             } }
         }
-        return Features(rows: H, values: values, detail: detail)
+        return Features(rows: H, values: values, detail: detail, samples: probes)
     }
 
     @inline(__always)
     private static func luma(_ p: UnsafePointer<UInt8>) -> Int { (Int(p[2]) * 77 + Int(p[1]) * 150 + Int(p[0]) * 29) >> 8 }
+
+    /// 复用已计算的亮度，每行最多额外保留 256 字节，横向和纵向采用相同的采样间隔。
+    private static func probeSampling(_ samples: Int) -> (stride: Int, count: Int) {
+        let stride = max(1, (samples + 255) / 256)
+        return (stride, (samples + stride - 1) / stride)
+    }
 
     /// 一行里隔几个像素取一点，各点归到哪个列块，每个列块有几点
     private static func sampling(_ width: Int) -> (step: Int, columns: [Int], counts: [Float]) {
@@ -367,14 +590,18 @@ public final class ScrollStitcher: @unchecked Sendable {
         let W = source.height, H = source.width, B = Features.blocks
         var values = [Float](repeating: 0, count: H * B)
         let (step, columns, counts) = sampling(W)
+        let (stride, count) = probeSampling(columns.count)
+        var probes = [UInt8](repeating: 0, count: H * count)
         var previous = [Int](repeating: 0, count: H), edges = previous, sums = [Float](repeating: 0, count: H)
         source.withBGRA { base, bpr in
             values.withUnsafeMutableBufferPointer { values in previous.withUnsafeMutableBufferPointer { previous in
                 edges.withUnsafeMutableBufferPointer { edges in sums.withUnsafeMutableBufferPointer { sums in
                     for (sample, block) in columns.enumerated() {
                         let row = base + sample * step * bpr
+                        let probe = sample.isMultiple(of: stride) ? sample / stride : nil
                         for y in 0..<H {
                             let l = luma(row + y * 4)
+                            if let probe { probes[y * count + probe] = UInt8(l) }
                             sums[y] += Float(l)
                             if sample > 0 { edges[y] += abs(l - previous[y]) }
                             previous[y] = l
@@ -388,7 +615,7 @@ public final class ScrollStitcher: @unchecked Sendable {
                 } }
             } }
         }
-        return Features(rows: H, values: values, detail: edges.map { columns.count > 1 && Float($0) / Float(columns.count - 1) > detailThreshold })
+        return Features(rows: H, values: values, detail: edges.map { columns.count > 1 && Float($0) / Float(columns.count - 1) > detailThreshold }, samples: probes)
     }
 
     @inline(__always)
@@ -409,7 +636,7 @@ public final class ScrollStitcher: @unchecked Sendable {
     }
 
     /// 首尾连续相同且含内容的行 → 吸顶 / 吸底区域
-    func detectFixed(_ a: Features, _ b: Features) -> (Int, Int) {
+    func detectFixed(_ a: Features, _ b: Features, allowPlainBottom: Bool = false) -> (Int, Int) {
         let H = a.rows
         let cap = H / 3
         // 宽表单只动了一个字或计数器时，整行平均亮度差很小。不能把这段正文当成固定栏。
@@ -433,7 +660,7 @@ public final class ScrollStitcher: @unchecked Sendable {
             if a.detail[y] || (bottom > 0 && rowDiff(a, y, a, y + 1) > 4) { bottomInfo = true }
             bottom += 1
         }
-        return (topInfo ? top : 0, bottomInfo ? bottom : 0)
+        return (topInfo ? top : 0, bottomInfo || allowPlainBottom ? bottom : 0)
     }
 
     /// 匀速滚入空表格时，最后一条记录刚移出，重叠区可能只剩横线和不到三行文字。

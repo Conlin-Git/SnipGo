@@ -2,6 +2,7 @@ import AppKit
 import ImageIO
 import SnipCore
 import UniformTypeIdentifiers
+import os
 
 /// 供剪贴板、另存和拖出共享的原尺寸 PNG。由历史记录和在途操作管理生命周期。
 final class CaptureFile: Sendable {
@@ -62,10 +63,34 @@ enum ImageOutput {
     }
     /// 主动清空不等拖放、识别等消费者释放引用。与写入串行，避免退出后留下底图。
     static func discard(_ files: [CaptureFile]) {
-        let urls = files.flatMap(\.storedURLs)
+        discardURLs(files.flatMap(\.storedURLs))
+    }
+
+    private static func discardURLs(_ urls: [URL]) {
         guard !urls.isEmpty else { return }
         cleanup.async {
             queue.sync { removeStoredFiles(urls) }
+        }
+    }
+
+    /// 钉图会先显示、再异步编码。清空时连尚未交给主线程的文件也要清理，
+    /// 并且清空之后才开始执行的旧任务不能再写盘。
+    final class PendingPins: Sendable {
+        private let urls = OSAllocatedUnfairLock<Set<URL>?>(initialState: [])
+
+        fileprivate func begin(_ url: URL) throws {
+            guard urls.withLock({ $0?.insert(url).inserted == true }) else { throw CancellationError() }
+        }
+
+        @discardableResult
+        func finish(_ url: URL) -> Bool { urls.withLock { $0?.remove(url) != nil } }
+
+        func invalidate() {
+            let pending = urls.withLock { value in
+                defer { value = nil }
+                return value ?? []
+            }
+            ImageOutput.discardURLs(Array(pending))
         }
     }
     private static let pngType = UTType.png.identifier as CFString
@@ -102,27 +127,35 @@ enum ImageOutput {
         let directory = storeDirectory
         // 无法创建专用目录时仍可临时保存本次截图，但不扫描和清理共享临时目录。
         guard directory != FileManager.default.temporaryDirectory else { return [] }
-        let result = try? await run { () -> [(file: CaptureFile, time: Date)] in
-            let files = FileManager.default
-            let entries = try files.contentsOfDirectory(at: directory, includingPropertiesForKeys: [.creationDateKey, .isRegularFileKey])
-                .filter { (try? $0.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true }
-            let found = entries.filter { $0.lastPathComponent.hasPrefix(storePrefix) && $0.pathExtension == "png" }
-                .compactMap { url in (try? url.resourceValues(forKeys: [.creationDateKey]).creationDate).map { (url, $0) } }
-                .filter { $0.1 < date }
-                .sorted { $0.1 > $1.1 }
-            var kept: [(file: CaptureFile, time: Date)] = []
-            for (url, time) in found {
-                if kept.count < limit, let file = CaptureFile.load(url) { kept.append((file, time)) }
-                else { removeStoredFiles([url]) }
-            }
-            // 清掉没有对应截图的编辑记录
-            let used = Set(kept.flatMap { [$0.file.editBase, $0.file.editRecord, $0.file.textIndex].map(\.lastPathComponent) })
-            for url in entries where url.lastPathComponent.hasPrefix(editPrefix) && ["png", "json", "txt"].contains(url.pathExtension) && !used.contains(url.lastPathComponent) {
-                if let time = try? url.resourceValues(forKeys: [.creationDateKey]).creationDate, time < date { removeStoredFiles([url]) }
-            }
-            return kept
+        return (try? await run { try scan(directory, before: date, limit: limit) }) ?? []
+    }
+
+    /// 清空时启动恢复可能尚未回到主线程。直接安排清理，确保紧接着退出也会等到旧文件删除。
+    static func discardStoredFiles(before date: Date) {
+        let directory = storeDirectory
+        guard directory != FileManager.default.temporaryDirectory else { return }
+        cleanup.async { queue.sync { _ = try? scan(directory, before: date, limit: 0) } }
+    }
+
+    private static func scan(_ directory: URL, before date: Date, limit: Int) throws -> [(file: CaptureFile, time: Date)] {
+        let files = FileManager.default
+        let entries = try files.contentsOfDirectory(at: directory, includingPropertiesForKeys: [.creationDateKey, .isRegularFileKey])
+            .filter { (try? $0.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true }
+        let found = entries.filter { $0.lastPathComponent.hasPrefix(storePrefix) && $0.pathExtension == "png" }
+            .compactMap { url in (try? url.resourceValues(forKeys: [.creationDateKey]).creationDate).map { (url, $0) } }
+            .filter { $0.1 < date }
+            .sorted { $0.1 > $1.1 }
+        var kept: [(file: CaptureFile, time: Date)] = []
+        for (url, time) in found {
+            if kept.count < limit, let file = CaptureFile.load(url) { kept.append((file, time)) }
+            else { removeStoredFiles([url]) }
         }
-        return result ?? []
+        // 清掉没有对应截图的编辑记录
+        let used = Set(kept.flatMap { [$0.file.editBase, $0.file.editRecord, $0.file.textIndex].map(\.lastPathComponent) })
+        for url in entries where url.lastPathComponent.hasPrefix(editPrefix) && ["png", "json", "txt"].contains(url.pathExtension) && !used.contains(url.lastPathComponent) {
+            if let time = try? url.resourceValues(forKeys: [.creationDateKey]).creationDate, time < date { removeStoredFiles([url]) }
+        }
+        return kept
     }
 
     /// 存下底图和标注，供「继续编辑」使用。记录最后写，存在就说明底图完整。
@@ -216,10 +249,11 @@ enum ImageOutput {
         return url
     }
 
-    static func prepare(_ image: CGImage, pointSize: NSSize) async throws -> CaptureFile {
+    static func prepare(_ image: CGImage, pointSize: NSSize, pendingPins: PendingPins? = nil) async throws -> CaptureFile {
         let directory = storeDirectory
         return try await run {
             let url = directory.appendingPathComponent("\(storePrefix)\(UUID().uuidString).png")
+            try pendingPins?.begin(url)
             do {
                 let preview = try makePreview(image)
                 let bytes = NSMutableData()
@@ -229,6 +263,7 @@ enum ImageOutput {
                 encoded.setObject(bytes, forKey: url as NSURL, cost: bytes.length)
                 return CaptureFile(url: url, byteCount: bytes.length, width: image.width, height: image.height, preview: preview)
             } catch {
+                pendingPins?.finish(url)
                 try? FileManager.default.removeItem(at: url)
                 throw error
             }
@@ -244,7 +279,7 @@ enum ImageOutput {
             try files.createDirectory(at: directory, withIntermediateDirectories: true)
             let staging = directory.appendingPathComponent(".SnipGo-\(UUID().uuidString).tmp")
             defer { try? files.removeItem(at: staging) }
-            if format == .png, let prepared {
+            if format == .png, let prepared, files.fileExists(atPath: prepared.url.path) {
                 try files.copyItem(at: prepared.url, to: staging)
             } else {
                 try write(image, pointSize: pointSize, format: format, to: staging)
@@ -276,8 +311,10 @@ enum ImageOutput {
     @MainActor
     static func copy(_ image: CGImage, pointSize: NSSize, prepared: CaptureFile?) async throws {
         if let prepared {
-            try await copy(prepared)
-            return
+            do { try await copy(prepared); return }
+            catch let error as CocoaError where error.code == .fileReadNoSuchFile {
+                // 清空历史可能已经移除了缓存，仍可用钉图里的像素复制。
+            }
         }
         // 临时目录不可写时，仍可直接复制原图。
         let data: Data = try await run {

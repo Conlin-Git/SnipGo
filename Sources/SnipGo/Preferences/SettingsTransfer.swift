@@ -32,14 +32,20 @@ enum SettingsTransfer {
 
     /// 返回导入了多少项。类型不对或不认识的键跳过，不会写进偏好设置。
     @discardableResult
-    static func `import`(_ data: Data, into defaults: UserDefaults = AppSettings.defaults) throws -> Int {
+    static func `import`(_ data: Data, into defaults: UserDefaults = AppSettings.defaults, onPrefixShortened: () -> Void = {}) throws -> Int {
         guard let file = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any], file[marker] as? Int != nil,
               let values = file["values"] as? [String: Any] else {
             throw CocoaError(.fileReadCorruptFile, userInfo: [NSLocalizedDescriptionKey: "这不是 SnipGo 导出的设置文件。"])
         }
         var count = 0
         for (key, value) in values where isPortable(key) && isValid(value, for: key) {
-            defaults.set(value, forKey: key)
+            if key == SettingsKey.filePrefix, let raw = value as? String {
+                let prefix = AppSettings.safePrefix(raw)
+                defaults.set(prefix, forKey: key)
+                if prefix != raw { onPrefixShortened() }
+            } else {
+                defaults.set(value, forKey: key)
+            }
             count += 1
         }
         return count
@@ -59,7 +65,7 @@ enum SettingsTransfer {
         }
         switch key {
         case SettingsKey.backdrop: return (value as? Data).flatMap(Backdrop.validated) != nil
-        case SettingsKey.filePrefix: return text.map { AppSettings.safePrefix($0) == $0 } ?? false
+        case SettingsKey.filePrefix: return text.map { AppSettings.prefixCharacters($0) == $0 } ?? false
         case SettingsKey.imageFormat: return text.flatMap(ImageFormat.init) != nil
         case SettingsKey.recordResolution: return text.flatMap(RecordingResolution.init) != nil
         case SettingsKey.savedCopy: return text.flatMap(SavedCopy.init) != nil

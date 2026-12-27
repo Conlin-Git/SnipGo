@@ -55,7 +55,18 @@ final class TextPanelModel: ObservableObject {
     /// 图中的二维码、条形码内容
     @Published private(set) var codes: [String] = []
     @Published private(set) var sourceLanguage: String?
-    @Published var translatedText = ""
+    @Published var translatedText = "" {
+        didSet {
+            guard translatedText != oldValue, !translationLayout.isEmpty else { return }
+            let updated = editedCover()
+            guard updated != translatedUnits else { return }
+            translatedUnits = updated
+            guard covers else { return }
+            // 渲染新文字需要时间，先撤下旧图层，避免这时导出旧译文。
+            onCover?(nil)
+            if !updated.isEmpty { onCover?(updated) }
+        }
+    }
     @Published private(set) var isTranslating = false
     @Published private(set) var translateError: String?
     /// 部分段落没有翻译（保留原文）时的说明
@@ -97,6 +108,28 @@ final class TextPanelModel: ObservableObject {
     /// 换成译文、并且知道原文位置的段落
     @Published private(set) var translatedUnits: [RecognizedText.Unit] = []
     var canCover: Bool { onCover != nil && !translatedUnits.isEmpty }
+    /// 保留首次排版的全部段落，未翻译的段落只占位，不参与覆盖。
+    private var translationLayout: [RecognizedText.Unit] = []
+
+    /// 译文按换行、空行或同一行的双空格分隔。结构改变时不猜位置，恢复后可继续覆盖。
+    private func editedCover() -> [RecognizedText.Unit] {
+        let hasCells = translationLayout.contains { $0.lead == "  " }
+        var rest = translatedText[...], result: [RecognizedText.Unit] = []
+        for (i, original) in translationLayout.enumerated() {
+            let part: Substring
+            if i + 1 < translationLayout.count {
+                guard let split = rest.range(of: translationLayout[i + 1].lead) else { return [] }
+                part = rest[..<split.lowerBound]
+                rest = rest[split.upperBound...]
+            } else { part = rest }
+            guard !part.contains(where: \.isNewline), !(hasCells && part.contains("  ")) else { return [] }
+            guard !original.lines.isEmpty, !part.allSatisfy(\.isWhitespace) else { continue }
+            var edited = original
+            edited.text = String(part)
+            result.append(edited)
+        }
+        return result
+    }
 
     private var userPickedTarget = false
     private var recognized = RecognizedText.empty
@@ -239,7 +272,7 @@ final class TextPanelModel: ObservableObject {
         }
         isTranslating = true
         // 切换目标语言或重新提交原文时，旧译文不能再被复制或随截图导出。
-        if !translatedText.isEmpty || !translatedUnits.isEmpty { clearTranslation() }
+        if !translatedText.isEmpty || !translationLayout.isEmpty { clearTranslation() }
         Task {
             var available: [(source: String, indices: [Int])] = [], skipped: [String] = []
             for group in groups {
@@ -261,6 +294,7 @@ final class TextPanelModel: ObservableObject {
 
     /// 没有可用的译文时，连同盖在图上的旧译文一起撤下
     private func clearTranslation() {
+        translationLayout = []
         translatedText = ""
         translatedUnits = []
         if covers { onCover?(nil) }
@@ -317,15 +351,23 @@ final class TextPanelModel: ObservableObject {
         guard let job else { return }
         self.job = nil
         isTranslating = false
-        translatedUnits = job.translated.sorted().map { job.units[$0] }.filter { !$0.lines.isEmpty }
-        if covers { onCover?(translatedUnits.isEmpty ? nil : translatedUnits) }
         guard !job.translated.isEmpty else {
-            translatedText = ""
+            clearTranslation()
             translateError = "翻译失败：\(job.lastError?.localizedDescription ?? "没有返回译文")"
             return
         }
-        translatedText = job.units.map { $0.lead + $0.text }.joined()
+        applyTranslation(job.units, translated: job.translated)
         if !job.skipped.isEmpty { translateNotice = "\(Self.names(job.skipped))未翻译，已保留原文" }
+    }
+
+    /// 翻译结果与原图位置一起更新，手动改字时沿用这一版布局。
+    func applyTranslation(_ units: [RecognizedText.Unit], translated: Set<Int>) {
+        translationLayout = []
+        translatedText = units.map { $0.lead + $0.text }.joined()
+        translationLayout = units
+        for i in translationLayout.indices where !translated.contains(i) { translationLayout[i].lines = [] }
+        translatedUnits = translationLayout.filter { !$0.lines.isEmpty }
+        if covers { onCover?(translatedUnits.isEmpty ? nil : translatedUnits) }
     }
 
     private static func names(_ ids: [String]) -> String {

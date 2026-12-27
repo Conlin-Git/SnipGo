@@ -211,8 +211,18 @@ enum CaptionMaker {
             let ms = Int((max(0, t) * 1000).rounded())
             return String(format: "%02d:%02d:%02d,%03d", ms / 3_600_000, ms / 60_000 % 60, ms / 1000 % 60, ms % 1000)
         }
-        let items = project.captions.flatMap { caption in project.places(from: caption.start, to: caption.end).map { ($0.start, $0.end, caption.text) } }
-            .filter { $0.1 - $0.0 > 0.05 }.sorted { $0.0 < $1.0 }
+        var items: [(Double, Double, String)] = []
+        for caption in project.captions where !caption.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            // 同一句字幕被切开后若在成片中仍连续，先拼起来，避免变速后各段都被当作闪烁的短字幕丢掉。
+            var spans: [(start: Double, end: Double)] = []
+            for place in project.places(from: caption.start, to: caption.end) {
+                if let last = spans.last, abs(last.end - place.start) < 0.0005 {
+                    spans[spans.count - 1].end = place.end
+                } else { spans.append((place.start, place.end)) }
+            }
+            for span in spans where span.end - span.start > 0.05 { items.append((span.start, span.end, caption.text)) }
+        }
+        items.sort { $0.0 < $1.0 }
         return items.enumerated().map { "\($0 + 1)\n\(stamp($1.0)) --> \(stamp($1.1))\n\($1.2)\n" }.joined(separator: "\n")
     }
 }

@@ -594,7 +594,7 @@ final class RecordingSession: NSObject, SCStreamDelegate {
             return
         }
         if saved, let outputURL {
-            if !recordsGIF { Task { await RecentRecordings.add(outputURL) } }
+            if !recordsGIF { RecentRecordings.enqueue(outputURL) }
             ImageOutput.playCaptureSound()
             if recordsGIF { GIFExportPanel.run(outputURL, removesSource: true) }
             else if opensEditor { RecordingEditor.show(outputURL, info: info) }

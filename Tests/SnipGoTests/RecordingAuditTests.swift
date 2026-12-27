@@ -152,6 +152,25 @@ import XCTest
         XCTAssertFalse(RecordingStore.owns(moved, project: package.id))
     }
 
+    func testSaveAfterExternalRewritePublishesSeparateVideo() async throws {
+        let url = try await video()
+        let package = try await RecordingStore.forEditing(url, info: .init())
+        let draft = try await RecordingExporter.export(package, nextTo: url)
+        let exported = try Data(contentsOf: draft)
+        let handle = try FileHandle(forWritingTo: url)
+        try handle.write(contentsOf: Data("外部改写".utf8))
+        try handle.close()
+        let modified = try Data(contentsOf: url)
+        XCTAssertEqual(modified.count, exported.count)
+        XCTAssertNotEqual(modified, exported)
+        guard !RecordingStore.owns(url, project: package.id) else { return XCTFail("原件被改写，不能再覆盖") }
+        let saved = try RecordingExporter.replace(url, with: draft, project: package.id)
+        XCTAssertNotEqual(saved, url)
+        XCTAssertEqual(try Data(contentsOf: url), modified)
+        XCTAssertEqual(try Data(contentsOf: saved), exported)
+        XCTAssertTrue(RecordingStore.owns(saved, project: package.id))
+    }
+
     func testSaveDuringTrimWritesThatSelectionAndTracksUndo() async throws {
         let url = try await video()
         let package = try await RecordingStore.forEditing(url, info: .init())

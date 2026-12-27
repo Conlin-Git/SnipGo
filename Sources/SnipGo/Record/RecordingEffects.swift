@@ -169,11 +169,13 @@ struct RecordingRenderer: @unchecked Sendable {
     }
 
     static func cameraBox(_ camera: RecordingProject.Camera, content: CGRect) -> CGRect {
-        let side = min(content.width, content.height) * camera.size, w = camera.shape == .wide ? side * 16 / 9 : side
-        // 整个外框都留在画面里
+        // 竖屏、方屏和 4:3 录屏放不下最大号的宽幅摄像头，先按比例缩小，再按实际像素尺寸定位。
+        let aspect: CGFloat = camera.shape == .wide ? 16 / 9 : 1
+        let height = min(min(content.width, content.height) * camera.size, content.width / aspect)
+        let w = max(2, (height * aspect).rounded()), side = max(2, height.rounded())
         let x = min(max(content.minX + content.width * camera.x - w / 2, content.minX), max(content.minX, content.maxX - w))
         let y = min(max(content.minY + content.height * camera.y - side / 2, content.minY), max(content.minY, content.maxY - side))
-        return CGRect(x: x.rounded(), y: y.rounded(), width: max(2, w.rounded()), height: max(2, side.rounded()))
+        return CGRect(x: x.rounded(), y: y.rounded(), width: w, height: side)
     }
 
     private static func cameraFrame(_ camera: RecordingProject.Camera, render: CGSize, content: CGRect) -> (box: CGRect, mask: CIImage, rim: CIImage)? {
@@ -370,7 +372,7 @@ enum RecordingCompositor {
         for type in project.muted ? [AVMediaType.video] : [.video, .audio] {
             for track in try await asset.loadTracks(withMediaType: type) { try await add(track) }
             // 紧跟在录像之后，第二条画面轨道就是摄像头
-            if type == .video, let camera, let track = try await camera.asset.loadTracks(withMediaType: .video).first { try await add(track, offset: camera.offset) }
+            if type == .video, !project.camera.hidden, let camera, let track = try await camera.asset.loadTracks(withMediaType: .video).first { try await add(track, offset: camera.offset) }
         }
         guard result.duration > .zero else { throw RecordingWriter.error("剪辑后没有内容。") }
         return result

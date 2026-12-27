@@ -48,10 +48,25 @@ final class RecentCaptures: NSObject, NSTableViewDataSource, NSTableViewDelegate
     static let shared = RecentCaptures()
 
     private var history = RecentCaptureHistory()
+    private(set) var pendingPins = ImageOutput.PendingPins()
+    /// 已挤出列表的截图可能还在等待命令行取走、OCR 或钉图释放。弱引用不延长文件的生命期。
+    private let tracked = NSHashTable<CaptureFile>(options: [.weakMemory, .objectPointerPersonality])
     /// 列表里的一行
     enum Row {
         case capture(RecentCaptureHistory.Entry)
         case recording(RecentRecording, URL)
+
+        // 同一路径重新保存的录屏不继承原文件的选中状态和已打开的右键菜单。
+        enum Identity: Hashable {
+            case capture(URL)
+            case recording(Data)
+        }
+        var identity: Identity {
+            switch self {
+            case .capture(let entry): return .capture(entry.file.url)
+            case .recording(let item, _): return .recording(item.bookmark)
+            }
+        }
 
         var time: Date {
             switch self {
@@ -61,6 +76,18 @@ final class RecentCaptures: NSObject, NSTableViewDataSource, NSTableViewDelegate
         }
         var file: CaptureFile? { if case .capture(let entry) = self { return entry.file } else { return nil } }
         var recording: URL? { if case .recording(_, let url) = self { return url } else { return nil } }
+        /// 面板打开后原路径可能已被另一份文件占用。复制、拖出、打开前都要重新核实。
+        var verifiedRecording: URL? {
+            guard case .recording(let item, let displayed) = self,
+                  let current = item.url, current.standardizedFileURL == displayed.standardizedFileURL else { return nil }
+            return current
+        }
+        var url: URL {
+            switch self {
+            case .capture(let entry): return entry.file.url
+            case .recording(_, let url): return url
+            }
+        }
         /// GIF 不能再剪辑
         var canEdit: Bool { file != nil || recording?.pathExtension.lowercased() == "mp4" || recording?.pathExtension.lowercased() == "mov" }
     }
@@ -76,6 +103,7 @@ final class RecentCaptures: NSObject, NSTableViewDataSource, NSTableViewDelegate
     private var captionsAreCurrent = false
     private var captionsTask: Task<Void, Never>?
     private var indexing: Task<Void, Never>?
+    private var restoring: (before: Date, task: Task<Void, Never>)?
     private let search = NSSearchField()
 
     /// 空格分开的每个词都要出现在图中文字、时间或尺寸里
@@ -171,7 +199,12 @@ final class RecentCaptures: NSObject, NSTableViewDataSource, NSTableViewDelegate
     /// 退出前：按偏好设置清空，并等移出历史的文件真正删完，下次启动不会又冒出来
     func finishBeforeExit() {
         autoreleasepool {
-            if !AppSettings.keepRecent { clearCaptures() }
+            if !AppSettings.keepRecent {
+                clearCaptures()
+            } else {
+                let retained = Set(history.entries.map { $0.file.url })
+                ImageOutput.discard(tracked.allObjects.filter { !retained.contains($0.url) })
+            }
             draggedFiles.removeAll()
             droppedFiles.removeAll()
         }
@@ -189,13 +222,24 @@ final class RecentCaptures: NSObject, NSTableViewDataSource, NSTableViewDelegate
     /// 启动时读回上次的截图；没有开启保留时清掉可能残留的文件
     func restore() {
         ImageOutput.useApplicationSupport()
+        restoreStoredFiles()
+    }
+
+    @discardableResult
+    func restoreStoredFiles() -> Task<Void, Never> {
+        if let restoring { return restoring.task }
         let now = Date()
-        Task {
+        let task = Task {
             let saved = await ImageOutput.storedFiles(before: now, limit: AppSettings.keepRecent ? RecentCaptureHistory.limit : 0)
+            guard !Task.isCancelled else { return }
+            restoring = nil
             history.restore(saved)
+            for entry in saved { tracked.add(entry.file) }
             refresh()
             indexTexts()
         }
+        restoring = (now, task)
+        return task
     }
 
     /// 打开最近一张继续编辑
@@ -208,6 +252,7 @@ final class RecentCaptures: NSObject, NSTableViewDataSource, NSTableViewDelegate
     }
 
     func add(_ file: CaptureFile, edit: EditSource? = nil, showsThumbnail: Bool = true) {
+        tracked.add(file)
         guard history.add(file) else { return }
         if let edit { Task { await ImageOutput.attach(edit, to: file) } }
         indexTexts()
@@ -245,17 +290,19 @@ final class RecentCaptures: NSObject, NSTableViewDataSource, NSTableViewDelegate
         SavedCopy.apply(try await ImageOutput.save(image, pointSize: size, prepared: file))
     }
 
-    private static func pin(_ file: CaptureFile, remember: Bool = false) {
+    private static func pin(_ file: CaptureFile) {
         let point = NSEvent.mouseLocation
         Task {
             guard let (image, size) = try? await ImageOutput.load(file) else { return }
-            PinManager.pin(image, frame: NSRect(origin: point, size: size), pointSize: size, lossless: true, remember: remember)
+            PinManager.pin(image, frame: NSRect(origin: point, size: size), pointSize: size, lossless: true, remember: false)
         }
     }
 
     private func remove(_ file: CaptureFile) {
         dismissThumbnail()
         history.remove(file)
+        ImageOutput.discard([file])
+        tracked.remove(file)
         for id in droppedFiles.keys { droppedFiles[id]?.removeAll { $0 === file } }
         refresh()
     }
@@ -334,8 +381,12 @@ final class RecentCaptures: NSObject, NSTableViewDataSource, NSTableViewDelegate
             captionsAreCurrent = false
         } else { recordings.removeAll { !FileManager.default.fileExists(atPath: $0.url.path) } }
         if !search.stringValue.isEmpty { loadCaptions() }
+        // 后台识字、字幕搜索和新增截图都会刷新列表。选择跟着文件走，移出列表的文件不再选中。
+        let selected = Set(table.selectedRowIndexes.compactMap { rows.indices.contains($0) ? rows[$0].identity : nil })
         rows = Self.rows(captures: history.entries, recordings: recordings, kind: kind.selectedSegment, query: search.stringValue, captions: { captions[$0] ?? "" }) { texts[$0.url] ?? "" }
         table.reloadData()
+        let indexes = IndexSet(rows.indices.filter { selected.contains(rows[$0].identity) })
+        if table.selectedRowIndexes != indexes { table.selectRowIndexes(indexes, byExtendingSelection: false) }
         let empty = history.entries.isEmpty && recordings.isEmpty
         status.stringValue = empty ? "完成截图或录屏后会显示在这里" : rows.isEmpty ? "没有找到相符的内容" : "双击继续编辑，拖到附件区或 Finder，按住 ⌘ 可多选"
         clearButton.isEnabled = !empty
@@ -351,12 +402,13 @@ final class RecentCaptures: NSObject, NSTableViewDataSource, NSTableViewDelegate
     func menuNeedsUpdate(_ menu: NSMenu) {
         menu.removeAllItems()
         guard rows.indices.contains(table.clickedRow) else { return }
+        let row = rows[table.clickedRow]
         func add(_ title: String, _ tag: Int) {
             let item = menu.addItem(withTitle: title, action: #selector(useCapture(_:)), keyEquivalent: "")
             item.tag = tag
+            item.representedObject = row.identity
             item.target = self
         }
-        let row = rows[table.clickedRow]
         if row.recording != nil {
             if row.canEdit { add("继续剪辑", 3) } else { add("打开", 6) }
             add("复制文件", 7)
@@ -368,6 +420,7 @@ final class RecentCaptures: NSObject, NSTableViewDataSource, NSTableViewDelegate
             for (i, limit) in ImageCompressor.limits.enumerated() {
                 let item = sizes.addItem(withTitle: limit.title, action: #selector(compressCapture(_:)), keyEquivalent: "")
                 item.tag = i
+                item.representedObject = row.url
                 item.target = self
             }
             compress.submenu = sizes
@@ -391,20 +444,29 @@ final class RecentCaptures: NSObject, NSTableViewDataSource, NSTableViewDelegate
     }
 
     private func clearCaptures() {
+        pendingPins.invalidate()
+        pendingPins = ImageOutput.PendingPins()
         dismissThumbnail()
+        if let restoring {
+            restoring.task.cancel()
+            ImageOutput.discardStoredFiles(before: restoring.before)
+            self.restoring = nil
+        }
         indexing?.cancel()
         indexing = nil
         texts.removeAll()
         thumbnails.removeAll()
-        ImageOutput.discard(history.entries.map(\.file) + droppedFiles.values.flatMap { $0 } + draggedFiles)
+        ImageOutput.discard(tracked.allObjects + droppedFiles.values.flatMap { $0 } + draggedFiles)
+        tracked.removeAllObjects()
         droppedFiles.removeAll()
         history.clear()
     }
 
     @objc private func useCapture(_ sender: NSMenuItem) {
-        guard rows.indices.contains(table.clickedRow) else { return }
-        if sender.tag == 3 { edit(rows[table.clickedRow]); return }
-        if let url = rows[table.clickedRow].recording {
+        // 菜单展开期间列表也可能更新，不能再拿旧行号去操作另一份文件。
+        guard let target = sender.representedObject as? Row.Identity, let row = rows.first(where: { $0.identity == target }) else { return }
+        if sender.tag == 3 { edit(row); return }
+        if let url = row.verifiedRecording {
             switch sender.tag {
             case 6: NSWorkspace.shared.open(url)
             case 7: copy(url)
@@ -414,7 +476,7 @@ final class RecentCaptures: NSObject, NSTableViewDataSource, NSTableViewDelegate
             }
             return
         }
-        guard let file = rows[table.clickedRow].file else { return }
+        guard let file = row.file else { return }
         if sender.tag >= 4 { join(vertical: sender.tag == 4); return }
         if sender.tag == 1 {
             let save = NSSavePanel()
@@ -426,12 +488,12 @@ final class RecentCaptures: NSObject, NSTableViewDataSource, NSTableViewDelegate
             }
             return
         }
-        if sender.tag == 0 { Self.pin(file, remember: true); return }
+        if sender.tag == 0 { Self.pin(file); return }
         Task { if let (image, _) = try? await ImageOutput.load(file) { ImageTextWindow.show(image) } }
     }
 
     @objc private func compressCapture(_ sender: NSMenuItem) {
-        guard rows.indices.contains(table.clickedRow), let file = rows[table.clickedRow].file else { return }
+        guard let target = sender.representedObject as? URL, let file = rows.first(where: { $0.url == target })?.file else { return }
         let limit = ImageCompressor.limits[sender.tag].bytes
         status.stringValue = "正在压缩…"
         Task {
@@ -455,7 +517,7 @@ final class RecentCaptures: NSObject, NSTableViewDataSource, NSTableViewDelegate
         if let file = row.file {
             panel?.orderOut(nil)   // 编辑界面铺满屏幕，历史面板不必留在后面
             CaptureCoordinator.shared.edit(file)
-        } else if let url = row.recording {
+        } else if let url = row.verifiedRecording {
             if row.canEdit { RecordingEditor.show(url) } else { NSWorkspace.shared.open(url) }
         }
     }
@@ -493,7 +555,7 @@ final class RecentCaptures: NSObject, NSTableViewDataSource, NSTableViewDelegate
 
     @objc private func copySelected() {
         guard rows.indices.contains(table.selectedRow) else { return }
-        if let url = rows[table.selectedRow].recording { copy(url); return }
+        if let url = rows[table.selectedRow].verifiedRecording { copy(url); return }
         guard let file = rows[table.selectedRow].file else { return }
         Task {
             var done = true
@@ -535,7 +597,8 @@ final class RecentCaptures: NSObject, NSTableViewDataSource, NSTableViewDelegate
     }
 
     func tableView(_ tableView: NSTableView, pasteboardWriterForRow row: Int) -> NSPasteboardWriting? {
-        (rows[row].file?.url ?? rows[row].recording) as NSURL?
+        guard rows.indices.contains(row) else { return nil }
+        return (rows[row].file?.url ?? rows[row].verifiedRecording) as NSURL?
     }
 
     private func loadThumbnail(_ url: URL) {

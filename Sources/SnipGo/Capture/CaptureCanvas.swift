@@ -1,4 +1,5 @@
 import AppKit
+import SnipCore
 
 /// 所有屏幕共享的截图状态。坐标统一为全局 Cocoa 坐标（左下角原点，pt），
 /// 每块屏幕的 SelectionView 把自己的 bounds 原点设为该屏幕的全局位置，因此可以直接使用这些坐标绘制。
@@ -12,6 +13,7 @@ final class CaptureCanvas {
     var selection: CGRect? {
         didSet {
             guard oldValue != selection else { return }
+            cancelTranslation()
             if let translation, translation.rect != selection { self.translation = nil }   // 译文只对应原来的选区
             // 拖动时每次都会走到这里，只重画变化的地方；操作提示和临时提示跟着选区出现或换屏幕，要整屏重画
             guard let oldValue, let selection, message == nil else { redraw(); return }
@@ -30,6 +32,65 @@ final class CaptureCanvas {
             revision &+= 1
             redraw()
         }
+    }
+
+    /// 各屏共用一份译文。任务随选区失效，收起文字卡片后仍能完成最后一次排版。
+    private actor CoverRenderer {
+        func render(_ units: [RecognizedText.Unit], on image: CGImage) -> CGImage? {
+            guard !Task.isCancelled else { return nil }
+            return TranslationOverlay.render(units, on: image)
+        }
+    }
+    private let coverRenderer = CoverRenderer()
+    private(set) var pendingTranslation: Task<Void, Never>?
+    private var pendingAction: (() -> Void)?
+
+    /// 输出等候译文时，用户可能已经撤销了打码或挪动了标注。不能把改动后的画面自动送出。
+    private func invalidatePendingAction() {
+        guard pendingAction != nil else { return }
+        pendingAction = nil
+        flash("画面已更改，请重新操作")
+    }
+
+    private func cancelTranslation() {
+        pendingTranslation?.cancel()
+        pendingTranslation = nil
+        invalidatePendingAction()
+    }
+
+    func cover(_ units: [RecognizedText.Unit]?, on image: CGImage, at rect: CGRect) {
+        guard selection == rect else { return }
+        cancelTranslation()
+        guard let units, !units.isEmpty else { translation = nil; return }
+        // 小选区的短文本可直接显示。大图或长文本始终在串行后台任务中绘制。
+        if image.width <= 512, image.height <= 512, units.count <= 4,
+           units.allSatisfy({ $0.lines.count <= 2 && $0.text.utf8.count <= 128 }) {
+            translation = TranslationOverlay.render(units, on: image).map { (rect, $0) }
+            return
+        }
+        pendingTranslation = Task { [weak self, coverRenderer] in
+            do { try await Task.sleep(for: .milliseconds(75)) } catch { return }
+            let layer = await coverRenderer.render(units, on: image)
+            guard !Task.isCancelled, let self, self.selection == rect else { return }
+            let action = self.pendingAction
+            self.pendingAction = nil
+            self.pendingTranslation = nil
+            guard let layer else {
+                self.translation = nil
+                self.flash("译文绘制失败，请重试")
+                return
+            }
+            self.translation = (rect, layer)
+            if self.views.contains(where: \.hasBackdropCard) { self.refreshBars() }
+            action?()
+        }
+    }
+
+    /// 预览和输出复用同一张图。编辑优先于输出，不能让排队的复制跳过新请求的打码。
+    func whenTranslationReady(editing: Bool = false, _ action: @escaping () -> Void) {
+        guard pendingTranslation != nil else { action(); return }
+        guard pendingAction == nil || editing else { flash("正在绘制译文，请稍候"); return }
+        pendingAction = action
     }
     /// 单击选中的窗口及其轮廓；选区一旦移动或调整就按普通矩形处理
     private var window: (rect: CGRect, selection: CGRect, mask: Task<CGImage?, Never>)?
@@ -54,7 +115,12 @@ final class CaptureCanvas {
     lazy var picker = ElementPicker()
 
     /// 正在挑选要剪掉的一条；cut 为拖出的范围
-    var isCutting = false { didSet { if !isCutting { cut = nil }; redraw() } }
+    var isCutting = false {
+        didSet {
+            if isCutting { invalidatePendingAction() } else { cut = nil }
+            redraw()
+        }
+    }
     var cut: StripCut? { didSet { redrawInside() } }
     /// 剪掉过一条，撤销到底时可以恢复剪之前的样子
     var canRestoreCut = false
@@ -67,7 +133,7 @@ final class CaptureCanvas {
     var recordAreaIsFixed: Bool { recordFullScreen || recordPicksWindow }
     var lastRecordSelection: CGRect?
     var hoverRect: CGRect? { didSet { if oldValue != hoverRect { redraw() } } }
-    var tool: AnnotationTool? { didSet { redraw() } }
+    var tool: AnnotationTool? { didSet { if tool != oldValue { invalidatePendingAction() }; redraw() } }
     private var undoHistory: [[Annotation]] = []
     private var redoHistory: [[Annotation]] = []
     /// 主要选中的标注，样式行显示它的样式
@@ -101,6 +167,7 @@ final class CaptureCanvas {
     private var hitPaths: [CGPath]?
     private(set) var annotations: [Annotation] = [] {
         didSet {
+            invalidatePendingAction()
             hitPaths = nil
             selectedIndex = nil
             revision &+= 1
@@ -109,10 +176,11 @@ final class CaptureCanvas {
         }
     }
     /// 正在移动、缩放或旋转的标注，松手后才写入
-    var previews: [Int: Annotation] = [:] { didSet { redrawInside() } }
+    var previews: [Int: Annotation] = [:] { didSet { invalidatePendingAction(); redrawInside() } }
     /// 移动标注时吸附到的对齐线
     var guides: [AlignmentGuide] = [] { didSet { if oldValue != guides { redrawInside() } } }
-    var editingTextIndex: Int? { didSet { redraw() } }
+    // 新建文字也会写入 nil，不能只靠下标变化判断是否开始编辑。
+    var editingTextIndex: Int? { didSet { invalidatePendingAction(); redraw() } }
     var visibleAnnotations: [Annotation] {
         if let index = editingTextIndex { return annotations.enumerated().compactMap { $0.offset == index ? nil : $0.element } }
         guard !previews.isEmpty else { return annotations }
@@ -278,6 +346,7 @@ final class CaptureCanvas {
 
     var current: Annotation? {
         didSet {
+            if current != nil || oldValue != nil { invalidatePendingAction() }
             let area = selection ?? unionRect
             for view in views where view.bounds.intersects(area) { view.setNeedsDisplay(view.toView(area)) }
         }
@@ -313,7 +382,7 @@ final class CaptureCanvas {
     /// 图片自带透明轮廓（窗口截图），加背景时不再裁圆角
     var isShaped = false
     /// 背景美化；背景卡片打开时才有值
-    var backdrop: Backdrop?
+    var backdrop: Backdrop? { didSet { if oldValue != backdrop { invalidatePendingAction() } } }
 
     /// 载入已有的标注，不计入撤销
     func load(_ list: [Annotation]) { annotations = list }
@@ -321,6 +390,8 @@ final class CaptureCanvas {
     func add(_ view: SelectionView) { views.append(view) }
 
     func detachViews() {
+        pendingAction = nil
+        cancelTranslation()
         picker.stop()
         messageTask?.cancel()
         views.removeAll()

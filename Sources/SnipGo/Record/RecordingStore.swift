@@ -22,12 +22,13 @@ enum RecordingStore {
         return base.appendingPathComponent("SnipGo/Projects", isDirectory: true)
     }()
     private static let attribute = "local.snipgo.project"
-    private static let ownerKeys: Set<URLResourceKey> = [.volumeSupportsPersistentIDsKey, .volumeUUIDStringKey, .fileIdentifierKey]
 
     /// 由录像新建工程。同一磁盘上复制不占额外空间（APFS 克隆），成片改动后才各占一份。
     static func create(from video: URL, camera: URL? = nil, info: RecordingInfo, edit: (inout RecordingProject) -> Void = { _ in }) async throws -> RecordingPackage {
-        let length = try await AVURLAsset(url: video).load(.duration).seconds
-        guard length > 0 else { throw RecordingWriter.error("视频内容为空。") }
+        let asset = AVURLAsset(url: video)
+        let length = try await asset.load(.duration).seconds
+        guard length.isFinite, length > 0 else { throw RecordingWriter.error("视频内容为空。") }
+        guard try await !asset.loadTracks(withMediaType: .video).isEmpty else { throw RecordingWriter.error("视频里没有画面。") }
         let id = UUID(), folder = directory.appendingPathComponent(id.uuidString, isDirectory: true)
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         var project = RecordingProject(length: length)
@@ -71,25 +72,8 @@ enum RecordingStore {
         do { data = try Data(contentsOf: owner) }
         catch let error as CocoaError where error.code == .fileReadNoSuchFile { return allowLegacy ? id : nil }
         catch { return nil }
-        // fileResourceIdentifier 可能在重启后改变。只在支持持久编号的卷上跨会话比较卷 UUID 和文件编号。
-        let url = URL(fileURLWithPath: video.path)
-        if let saved = URL.resourceValues(forKeys: ownerKeys, fromBookmarkData: data),
-           saved.volumeSupportsPersistentIDs == true, let volume = saved.volumeUUIDString, let file = saved.fileIdentifier {
-            guard let current = try? url.resourceValues(forKeys: ownerKeys), current.volumeSupportsPersistentIDs == true,
-                  current.volumeUUIDString == volume, current.fileIdentifier == file else { return nil }
-            return id
-        }
-        // 旧版书签或没有持久编号的卷只比较本次解析的标识。过期后仍指向原路径，可能是同名副本。
-        var stale = false
-        guard let original = try? URL(resolvingBookmarkData: data, options: [.withoutUI, .withoutMounting], bookmarkDataIsStale: &stale),
-              let current = try? url.resourceValues(forKeys: [.fileResourceIdentifierKey]).fileResourceIdentifier,
-              let identity = try? original.resourceValues(forKeys: [.fileResourceIdentifierKey]).fileResourceIdentifier,
-              identity.isEqual(current) else { return nil }
-        if stale {
-            guard let path = URL.resourceValues(forKeys: [.pathKey], fromBookmarkData: data)?.path,
-                  URL(fileURLWithPath: path).standardizedFileURL != original.standardizedFileURL else { return nil }
-        }
-        return id
+        let recordedAt = try? owner.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate
+        return RecordingBookmark.matches(data, at: video, recordedAt: recordedAt) ? id : nil
     }
 
     static func package(for video: URL) -> RecordingPackage? { linkedID(video).flatMap(load) }
@@ -120,7 +104,7 @@ enum RecordingStore {
     }
 
     private static func rememberOwner(_ video: URL, in file: URL) {
-        guard let data = try? URL(fileURLWithPath: video.path).bookmarkData(options: [], includingResourceValuesForKeys: ownerKeys, relativeTo: nil) else { return }
+        guard let data = try? RecordingBookmark.make(video) else { return }
         try? data.write(to: file, options: .atomic)
     }
 

@@ -58,7 +58,8 @@ final class CaptureCoordinator: SelectionViewDelegate {
             // 插拔、唤醒时会连着变好几次，停下来再看；正在拖动、开着菜单或对话框时等用户做完
             repeat {
                 do { try await Task.sleep(for: .seconds(1)) } catch { return }
-            } while NSEvent.pressedMouseButtons != 0 || NSApp.modalWindow != nil || RunLoop.main.currentMode == .eventTracking
+            } while canvas?.pendingTranslation != nil || NSEvent.pressedMouseButtons != 0 ||
+                NSApp.modalWindow != nil || RunLoop.main.currentMode == .eventTracking
             adapt(to: NSScreen.screens.map(ScreenPlace.init))
         }
     }
@@ -68,7 +69,7 @@ final class CaptureCoordinator: SelectionViewDelegate {
         guard !overlays.isEmpty, !screens.isEmpty, !usedScreens.allSatisfy(screens.contains), scrollSession == nil, !isOutputInProgress, let canvas else { return }
         AnnotationColorPicker.shared.close()
         canvas.commitPendingText()
-        let worked = canvas.isEditing || !canvas.annotations.isEmpty || canvas.backdrop != nil || canvas.views.contains(where: \.hasTextCard)
+        let worked = canvas.isEditing || !canvas.annotations.isEmpty || canvas.backdrop != nil || canvas.translation != nil || canvas.views.contains(where: \.hasTextCard)
         if canvas.isEditing, canvas.selection == nil { canvas.selection = canvas.unionRect }
         guard worked else {
             cancel()
@@ -402,7 +403,11 @@ final class CaptureCoordinator: SelectionViewDelegate {
             finish()
             LiveTranslation.open(region: sel, on: screen)
         case .recognize:
-            if AppSettings.recognizeCopies { recognizeAndCopy(view) } else { canvas?.barOwner?.recognizeText() }
+            if AppSettings.recognizeCopies {
+                view.canvas.whenTranslationReady { [weak self, weak view] in
+                    if let view { self?.recognizeAndCopy(view) }
+                }
+            } else { canvas?.barOwner?.recognizeText() }
         default: break
         }
     }
@@ -431,21 +436,23 @@ final class CaptureCoordinator: SelectionViewDelegate {
     }
 
     /// 单击窗口得到的选区按偏好设置裁出圆角、加阴影，再按需加上背景
-    private func finished(_ shot: Shot) async -> Output {
+    private func finished(_ shot: Shot, forPin: Bool = false) async -> Output {
         let shape = await shot.canvas.windowShape()
         let style = shot.backdrop == nil ? AppSettings.windowStyle : .rounded   // 有背景时由背景统一加阴影
         let isShaped = shape != nil || shot.canvas.isShaped
         // 整屏大小的阴影、背景和缩放要几百毫秒，不能占着主线程
-        return await Task.detached(priority: .userInitiated) { Self.compose(shot, shape: shape, style: style, isShaped: isShaped) }.value
+        return await Task.detached(priority: .userInitiated) {
+            Self.compose(shot, shape: shape, style: style, isShaped: isShaped, forPin: forPin)
+        }.value
     }
 
-    nonisolated private static func compose(_ shot: Shot, shape: (rect: CGRect, mask: CGImage)?, style: WindowStyle, isShaped: Bool) -> Output {
+    nonisolated private static func compose(_ shot: Shot, shape: (rect: CGRect, mask: CGImage)?, style: WindowStyle, isShaped: Bool, forPin: Bool) -> Output {
         func shaped(_ image: CGImage) -> (image: CGImage, size: NSSize) {
             guard let shape else { return (image, shot.size) }
             let rect = shape.rect.offsetBy(dx: -shot.selection.minX, dy: -shot.selection.minY)
             return WindowShape.apply(shape.mask, windowRect: rect, to: image, pointSize: shot.size, style: style) ?? (image, shot.size)
         }
-        var (image, size) = shaped(shot.image)
+        let (image, size) = shaped(shot.image)
         let edit = shot.base.map { base -> EditSource in
             let (base, baseSize) = shaped(base)
             let inset = (baseSize.width - shot.size.width) / 2   // 阴影占去的边距
@@ -453,8 +460,14 @@ final class CaptureCoordinator: SelectionViewDelegate {
                 $0.mapped(offset: CGPoint(x: inset, y: inset), scale: 1)
             }, backdrop: shot.backdrop))
         }
-        if let result = shot.backdrop?.render(image, size: size, shaped: isShaped) { (image, size) = result }
-        return (scaled(image, size: size), size, edit)
+        let output = renderOutput(image, size: size, backdrop: shot.backdrop, isShaped: isShaped, forPin: forPin)
+        return (output.image, output.size, edit)
+    }
+
+    nonisolated static func renderOutput(_ image: CGImage, size: NSSize, backdrop: Backdrop?, isShaped: Bool, forPin: Bool) -> (image: CGImage, size: NSSize) {
+        let (image, size) = backdrop?.render(image, size: size, shaped: isShaped) ?? (image, size)
+        // 带背景的钉图也保留原像素，复制和保存时再读取当时的输出设置。
+        return (forPin ? image : scaled(image, size: size), size)
     }
 
     /// 偏好设置要求时把 Retina 截图缩小到 1 倍；历史记录里的底图仍是原尺寸
@@ -520,9 +533,20 @@ final class CaptureCoordinator: SelectionViewDelegate {
             }
             return
         }
+        if case .cancel = command { cancel(); return }
+        let editing: Bool
         switch command {
-        case .cancel:
-            cancel()
+        case .cutStrip, .restoreCut: editing = true
+        default: editing = false
+        }
+        view.canvas.whenTranslationReady(editing: editing) { [weak self, weak view] in
+            guard let self, let view, self.canvas === view.canvas, !self.isOutputInProgress else { return }
+            self.perform(command, in: view)
+        }
+    }
+
+    private func perform(_ command: ToolbarCommand, in view: SelectionView) {
+        switch command {
         case .copy:
             guard let shot = takeShot(view) else { return }
             finish()
@@ -559,12 +583,15 @@ final class CaptureCoordinator: SelectionViewDelegate {
                 PinManager.pin(shot.image, frame: sel, pointSize: shot.size, edit: edit)
                 return
             }
+            let pending = RecentCaptures.shared.pendingPins
             isOutputInProgress = true
             Task {
                 defer { isOutputInProgress = false }
-                let (image, size, edit) = await finished(shot)
+                let (image, size, edit) = await finished(shot, forPin: true)
                 let content = backdrop.layout(for: shot.size).content
-                PinManager.pin(image, frame: CGRect(origin: CGPoint(x: sel.minX - content.minX, y: sel.minY - content.minY), size: size), pointSize: size, edit: edit)
+                // 合成背景期间清空过历史，仍然显示钉图，但不把旧内容重新写回。
+                let frame = CGRect(origin: CGPoint(x: sel.minX - content.minX, y: sel.minY - content.minY), size: size)
+                PinManager.pin(image, frame: frame, pointSize: size, remember: pending === RecentCaptures.shared.pendingPins, edit: edit)
             }
         case .cutout:
             guard let canvas, let image = view.renderResult(), let sel = view.selection else { return }

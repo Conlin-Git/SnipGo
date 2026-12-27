@@ -118,11 +118,14 @@ final class TimelineView: NSView {
     }
 
     private func drawRuler() {
+        guard scale.isFinite, scale > 0 else { return }
         let steps = [0.5, 1, 2, 5, 10, 15, 30, 60, 120, 300, 600]
-        let step = steps.first { CGFloat($0) * scale >= 64 } ?? 600
+        // 长时间录屏也保持至少 64 pt 一格，按可见宽度控制绘制次数。
+        let step = steps.first { CGFloat($0) * scale >= 64 } ?? ceil(64 / scale / 600) * 600
         let attributes: [NSAttributedString.Key: Any] = [.font: NSFont.monospacedDigitSystemFont(ofSize: 9, weight: .regular), .foregroundColor: NSColor(white: 1, alpha: 0.5)]
         var t = max(0, (time(at: 0) / step).rounded(.down) * step)
-        while t <= model.timelineDuration + 0.001, x(at: t) < bounds.width {
+        for _ in 0..<(Int(bounds.width / 64) + 2) {
+            guard t <= model.timelineDuration + 0.001, x(at: t) < bounds.width else { break }
             let label = step < 1 ? String(format: "%d:%04.1f", Int(t) / 60, t.truncatingRemainder(dividingBy: 60)) : RecordingSession.format(t)
             (label as NSString).draw(at: NSPoint(x: x(at: t) + 3, y: 5), withAttributes: attributes)
             NSColor(white: 1, alpha: 0.25).setFill()

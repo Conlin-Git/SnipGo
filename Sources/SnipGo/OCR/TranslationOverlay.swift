@@ -47,10 +47,13 @@ enum TranslationOverlay {
         }
         let originals = items.map { $0.lines.dropFirst().reduce($0.lines[0]) { $0.union($1) } }
         // 先全部擦掉再写字，避免后一段的底色盖住前一段的译文
-        let styles = items.map { item -> (background: SIMD3<Int>, solid: Bool, ink: SIMD3<Int>) in
+        var styles: [(background: SIMD3<Int>, solid: Bool, ink: SIMD3<Int>)] = []
+        styles.reserveCapacity(items.count)
+        for item in items {
+            guard !Task.isCancelled else { return nil }
             let (background, solid) = surroundings(of: item.lines, in: source)
             for line in item.lines { erase(line, background: background, solid: solid, from: source, to: target) }
-            return (background, solid, ink(of: item.lines, background: background, in: source))
+            styles.append((background, solid, ink(of: item.lines, background: background, in: source)))
         }
 
         NSGraphicsContext.saveGraphicsState()
@@ -59,11 +62,13 @@ enum TranslationOverlay {
         let sizes = fontSizes(items.map { ($0.lines, $0.charWidth) })
         var placed: [Box] = []
         for (i, item) in items.enumerated() {
+            guard !Task.isCancelled else { return nil }
             let style = styles[i], original = originals[i]
             var (area, centered) = style.solid ? room(around: original, lines: item.lines.count, background: style.background, in: source)
                 : (original, false)
-            let others = placed + originals.enumerated().filter { $0.offset != i }.map(\.element)
-            if others.contains(where: { $0.intersects(area) && !$0.intersects(original) }) { area = original; centered = false }
+            // 原文框自己必然与 original 相交，无需为每段重建排除它的完整数组。
+            func obstructs(_ box: Box) -> Bool { box.intersects(area) && !box.intersects(original) }
+            if placed.contains(where: obstructs) || originals.contains(where: obstructs) { area = original; centered = false }
             let c = [style.ink.x, style.ink.y, style.ink.z].map { CGFloat($0) / 255 } + [1]
             let color = CGColor(colorSpace: space, components: c).flatMap(NSColor.init(cgColor:)) ?? .black
             placed.append(draw(item.text, base: sizes[i], lines: item.lines, original: original, area: area, centered: centered,

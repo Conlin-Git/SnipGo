@@ -373,9 +373,11 @@ extension SettingsTransfer {
         panel.message = "选择 SnipGo 导出的设置文件，同名的设置会被覆盖"
         guard panel.runModal() == .OK, let url = panel.url else { return nil }
         do {
-            let count = try `import`(Data(contentsOf: url))
+            var shortened = false
+            let count = try `import`(Data(contentsOf: url)) { shortened = true }
+            RecentCaptures.shared.applyLimit()
             NotificationCenter.default.post(name: .shortcutsChanged, object: nil)
-            return "已导入 \(count) 项设置"
+            return "已导入 \(count) 项设置" + (shortened ? "，文件名前缀过长，已缩短" : "")
         } catch { return "导入失败：\(error.localizedDescription)" }
     }
 }

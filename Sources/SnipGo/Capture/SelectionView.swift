@@ -13,6 +13,7 @@ protocol SelectionViewDelegate: AnyObject {
 final class OverlayContentView: NSView {
     let selectionView: SelectionView
     private var picture: CALayer?
+    static let editorBackground = CGColor(gray: 0.16, alpha: 1)
 
     init(snapshot: ScreenSnapshot, canvas: CaptureCanvas) {
         selectionView = SelectionView(snapshot: snapshot, canvas: canvas)
@@ -20,7 +21,7 @@ final class OverlayContentView: NSView {
         wantsLayer = true
         picture = snapshot.area == nil ? layer : CALayer()
         if let area = snapshot.area, let picture {
-            layer?.backgroundColor = CGColor(gray: 0.16, alpha: 1)
+            layer?.backgroundColor = Self.editorBackground
             picture.frame = area.offsetBy(dx: -snapshot.screen.frame.minX, dy: -snapshot.screen.frame.minY)
             picture.minificationFilter = .trilinear   // 长图缩得很小时仍清楚
             layer?.addSublayer(picture)
@@ -85,11 +86,27 @@ final class SelectionView: NSView {
     }
 
     private(set) var isScrolling = false
-    private var mosaicImage: CGImage?
-    private var blurImage: CGImage?
+    private final class Samples {
+        let selection: CGRect
+        let covers: [AnnotationRenderer.Cover]
+        let image: CGImage
+        let rect: CGRect
+        var mosaic: CGImage?
+        var blur: CGImage?
+        let patches = NSCache<NSString, CGImage>()
+
+        init?(image: CGImage, frame: CGRect, selection: CGRect, covers: [AnnotationRenderer.Cover]) {
+            guard let source = AnnotationRenderer.samplingImage(image, in: frame, selection: selection, covers: covers) else { return nil }
+            self.selection = selection
+            self.covers = covers
+            (self.image, rect) = source
+            patches.totalCostLimit = 256 * 1_024 * 1_024
+        }
+    }
+    private var samples: Samples?
     private var cache: (revision: Int, frame: CGRect, scale: CGFloat, image: CGImage)?
     /// 上一次画已有标注时的版本和范围
-    private var drawn: (revision: Int, frame: CGRect)?
+    private var drawn: (revision: Int, frame: CGRect, selection: CGRect)?
     private final class Lens: NSView {
         weak var owner: SelectionView?
         override func hitTest(_ point: NSPoint) -> NSView? { nil }
@@ -223,57 +240,76 @@ final class SelectionView: NSView {
         imageRect.width > 0 ? CGFloat(snapshot.image.width) / imageRect.width : snapshot.screen.backingScaleFactor
     }
 
-    private func texture(_ tool: AnnotationTool) -> CGImage? {
+    private func samples(for selection: CGRect, covers: [AnnotationRenderer.Cover]) -> Samples? {
+        if let samples, samples.selection == selection, samples.covers == covers { return samples }
+        samples = nil
+        samples = Samples(image: snapshot.image, frame: imageRect, selection: selection, covers: covers)
+        return samples
+    }
+
+    private func texture(_ tool: AnnotationTool, from source: Samples) -> CGImage? {
         if tool == .blur {
-            if blurImage == nil { blurImage = AnnotationRenderer.makeBlur(from: snapshot.image, radius: 9 * pixelScale * snapshot.zoom) }
-            return blurImage
+            if source.blur == nil { source.blur = AnnotationRenderer.makeBlur(from: source.image, radius: 9 * pixelScale * snapshot.zoom) }
+            return source.blur
         }
         guard tool == .mosaic else { return nil }
-        if mosaicImage == nil {
-            mosaicImage = AnnotationRenderer.makeMosaic(from: snapshot.image, blockPixels: 9 * pixelScale * snapshot.zoom)
+        if source.mosaic == nil {
+            source.mosaic = AnnotationRenderer.makeMosaic(from: source.image, blockPixels: 9 * pixelScale * snapshot.zoom)
         }
-        return mosaicImage
+        return source.mosaic
     }
 
     /// 选中模糊工具时先在后台做好，画第一笔不用等
     private func prepareBlur() {
-        guard blurImage == nil else { return }
-        let image = snapshot.image, radius = 9 * pixelScale * snapshot.zoom
-        Task { [weak self] in
+        guard let selection, let source = samples(for: selection, covers: canvas.visibleAnnotations.compactMap(AnnotationRenderer.Cover.init)),
+              source.blur == nil else { return }
+        let image = source.image, radius = 9 * pixelScale * snapshot.zoom
+        Task { [weak source] in
             let blur = await Task.detached(priority: .userInitiated) { AnnotationRenderer.makeBlur(from: image, radius: radius) }.value
-            if let self, blurImage == nil { blurImage = blur }
+            if let source, source.blur == nil { source.blur = blur }
         }
     }
 
-    private func base(exact: Bool, translated: Bool) -> AnnotationRenderer.Base {
-        .init(image: snapshot.image, rect: imageRect, overlay: translated ? canvas.translation : nil, texture: { [unowned self] in texture($0) },
-              patch: { [unowned self] in patch($0, exact: exact) })
+    private func base(for selection: CGRect, covers: [AnnotationRenderer.Cover], exact: Bool, translated: Bool) -> AnnotationRenderer.Base {
+        guard let source = samples(for: selection, covers: covers) else {
+            // 取不到受保护的底图时，放大镜跳过此屏，打码工具用不透明色块兜底。
+            return .init(image: snapshot.image, rect: .zero, texture: { _ in nil })
+        }
+        return .init(image: source.image, rect: source.rect, overlay: translated ? canvas.translation : nil,
+                     texture: { [unowned self] in texture($0, from: source) },
+                     patch: { [unowned self] in patch($0, from: source, exact: exact) },
+                     previewBackground: !exact && snapshot.area != nil ? OverlayContentView.editorBackground : nil)
     }
 
-    private let patches: NSCache<NSString, CGImage> = {
-        let cache = NSCache<NSString, CGImage>()
-        cache.totalCostLimit = 256 * 1_024 * 1_024
-        return cache
-    }()
-
     /// 擦除区域的填充画面，按像素位置缓存。正在拖的框每一帧大小都不同，先用缩小的画面，也不占缓存，松手后再按原尺寸算
-    private func patch(_ area: CGRect, exact: Bool) -> (image: CGImage, isDraft: Bool)? {
+    private func patch(_ area: CGRect, from source: Samples, exact: Bool) -> (image: CGImage, isDraft: Bool)? {
         let s = pixelScale
-        let pixels = CGRect(x: (area.minX - imageRect.minX) * s, y: (imageRect.maxY - area.maxY) * s, width: area.width * s, height: area.height * s).integral
+        let pixels = CGRect(x: (area.minX - source.rect.minX) * s, y: (source.rect.maxY - area.maxY) * s, width: area.width * s, height: area.height * s).integral
         let key = "\(pixels)" as NSString
-        if let cached = patches.object(forKey: key) { return (cached, false) }
+        if let cached = source.patches.object(forKey: key) { return (cached, false) }
         var reduce = 1
         if case .none = drag {} else if !exact, !annotations.contains(where: { $0.isErase && AnnotationRenderer.rect($0.points.first ?? .zero, $0.points.last ?? .zero) == area }) {
             reduce = max(1, Int((pixels.width * pixels.height / 500_000).squareRoot().rounded(.up)))
         }
-        guard let image = ImageCompose.fill(snapshot.image, area: pixels, reduce: reduce) else { return nil }
-        if case .none = drag { patches.setObject(image, forKey: key, cost: image.bytesPerRow * image.height) }
+        guard let image = ImageCompose.fill(source.image, area: pixels, reduce: reduce) else { return nil }
+        if case .none = drag { source.patches.setObject(image, forKey: key, cost: image.bytesPerRow * image.height) }
         return (image, reduce > 1)
     }
 
     /// exact：导出时始终按原尺寸，哪怕正拖到一半
     private func draw(_ list: [Annotation], in ctx: CGContext, selection: CGRect, exact: Bool = false, translated: Bool = true) {
-        AnnotationRenderer.draw(list, in: ctx, selection: selection, base: base(exact: exact, translated: translated))
+        guard list.contains(where: { $0.tool.hides || $0.tool == .magnifier }) else {
+            AnnotationRenderer.draw(list, in: ctx, selection: selection, base: .init(image: snapshot.image, rect: imageRect, texture: { _ in nil }))
+            return
+        }
+        let covers = list.compactMap(AnnotationRenderer.Cover.init)
+        var source = base(for: selection, covers: covers, exact: exact, translated: translated)
+        if canvas.views.count > 1, list.contains(where: { $0.tool == .magnifier }) {
+            source.neighbors = canvas.views(intersecting: selection).filter { $0 !== self }.map {
+                $0.base(for: selection, covers: covers, exact: exact, translated: translated)
+            }
+        }
+        AnnotationRenderer.draw(list, in: ctx, selection: selection, base: source)
     }
 
     // MARK: - 绘制
@@ -321,6 +357,7 @@ final class SelectionView: NSView {
             let together = current.map { current in
                 current.tool == .spotlight || annotations.contains {
                     $0.tool == .spotlight || current.tool == .magnifier && $0.coversSource || current.coversSource && $0.tool == .magnifier
+                        || current.tool.hides && $0.isFilled || current.isFilled && $0.tool.hides
                 }
             } ?? false
             if let current, together { draw(canvas.visibleAnnotations + [current], in: ctx, selection: sel) }
@@ -406,8 +443,9 @@ final class SelectionView: NSView {
         }
         let scale = magnification == 1 ? pixelScale : max(pixelScale, snapshot.screen.backingScaleFactor * magnification)
         // 放大后平移、移动选区时每一帧的范围都不同，存成图反而更慢；范围停下来、再画一次时才存
-        if drawn?.revision != canvas.revision || drawn?.frame != area {
-            (drawn, cache) = ((canvas.revision, area), nil)
+        // 跨屏时，即使当前屏的可见部分没变，另一屏的选区也可能改变放大镜的取样。
+        if drawn?.revision != canvas.revision || drawn?.frame != area || drawn?.selection != selection {
+            (drawn, cache) = ((canvas.revision, area, selection), nil)
             draw(annotations, in: ctx, selection: selection)
             return
         }
@@ -509,6 +547,25 @@ final class SelectionView: NSView {
         showBars()
     }
 
+    /// 改尺寸可能让原本跨屏的选区退到单屏，或刚好进入另一块屏幕。以新范围实际覆盖的屏幕核对像素密度。
+    private func resizeSelection(toPixels size: CGSize) {
+        guard let sel = selection else { return }
+        for scale in Set(canvas.views.map(\.pixelScale)).sorted(by: >) {
+            let points = CGSize(width: size.width / scale, height: size.height / scale)
+            let candidate = snapped(SelectionShape.resized(sel, to: points, in: canvas.unionRect), scale: scale)
+            guard canvas.views(intersecting: candidate).map(\.pixelScale).max() == scale,
+                  (candidate.width * scale).rounded() == size.width.rounded(), (candidate.height * scale).rounded() == size.height.rounded()
+            else { continue }
+            selection = candidate
+            showBars()
+            return
+        }
+        // 保持原来的左上角时，可能不存在符合指定像素数的范围。
+        let scale = canvas.views(intersecting: sel).map(\.pixelScale).max() ?? pixelScale
+        resizeSelection(to: CGSize(width: size.width / scale, height: size.height / scale))
+        canvas.flash("当前屏幕范围无法匹配指定像素尺寸，请检查选区大小")
+    }
+
     @objc private func pickRatio(_ item: NSMenuItem) {
         CaptureCanvas.ratio = SelectionShape.ratios[item.tag].value
         guard let ratio = CaptureCanvas.ratio, let sel = selection else { needsDisplay = true; return }
@@ -518,9 +575,8 @@ final class SelectionView: NSView {
 
     @objc private func pickSize(_ item: NSMenuItem) {
         CaptureCanvas.ratio = nil
-        // 跨屏时按最高的像素密度导出
-        let size = SelectionShape.sizes[item.tag], scale = selection.flatMap { canvas.views(intersecting: $0).map(\.pixelScale).max() } ?? pixelScale
-        resizeSelection(to: CGSize(width: CGFloat(size.0) / scale, height: CGFloat(size.1) / scale))
+        let size = SelectionShape.sizes[item.tag]
+        resizeSelection(toPixels: CGSize(width: size.0, height: size.1))
     }
 
     @objc private func typeSize() {
@@ -531,7 +587,8 @@ final class SelectionView: NSView {
         window?.makeFirstResponder(self)
         guard let size else { return }
         CaptureCanvas.ratio = nil
-        resizeSelection(to: CGSize(width: size.width / unit.scale, height: size.height / unit.scale))
+        if unit.name == "px" { resizeSelection(toPixels: size) }
+        else { resizeSelection(to: CGSize(width: size.width / unit.scale, height: size.height / unit.scale)) }
     }
 
     private func drawHint() {
@@ -1041,8 +1098,11 @@ final class SelectionView: NSView {
             if [4, 5, 6].contains(h) { maxY += dy }
             let r = AnnotationRenderer.rect(CGPoint(x: minX, y: minY), CGPoint(x: maxX, y: maxY))
             let fitted = r.intersection(lim)
-            if let ratio = CaptureCanvas.ratio { selection = SelectionShape.locked(fitted, ratio: ratio, handle: h, in: lim) }
-            else { selection = event.modifierFlags.contains(.command) ? fitted : self.fitted(fitted, moving: h) }
+            let next: CGRect
+            if let ratio = CaptureCanvas.ratio { next = SelectionShape.locked(fitted, ratio: ratio, handle: h, in: lim) }
+            else { next = event.modifierFlags.contains(.command) ? fitted : self.fitted(fitted, moving: h) }
+            // 拖到对边时保留最后一个可用范围，继续越过对边仍然可以反向调整。
+            if next.width >= min(o.width, 4), next.height >= min(o.height, 4) { selection = next }
         case .movingAnnotations(_, let start, let originals, let extent, let others):
             guard let sel = selection, didDrag || hypot(p.x - start.x, p.y - start.y) >= 3 else { return }
             if !didDrag { hideBars() }
@@ -1258,8 +1318,8 @@ final class SelectionView: NSView {
     }
 
     /// 对齐到像素网格
-    private func snapped(_ r: CGRect) -> CGRect {
-        let s = pixelScale
+    private func snapped(_ r: CGRect, scale: CGFloat? = nil) -> CGRect {
+        let s = scale ?? pixelScale
         let minX = (r.minX * s).rounded() / s, minY = (r.minY * s).rounded() / s
         let maxX = (r.maxX * s).rounded() / s, maxY = (r.maxY * s).rounded() / s
         return CGRect(x: minX, y: minY, width: maxX - minX, height: maxY - minY)
@@ -1499,7 +1559,7 @@ final class SelectionView: NSView {
             closeBackdropCard()
             guard let img = renderResult(translated: false) else { return }
             let card = TextResultCard(image: img, anchor: sel, translate: translate)
-            card.model.onCover = { [weak self] in self?.cover($0, on: img, at: sel) }
+            card.model.onCover = { [weak self] in self?.canvas.cover($0, on: img, at: sel) }
             card.onClose = { [weak self] in self?.closeTextCard() }
             card.onOpen = { [weak self] url in
                 guard let self else { return }
@@ -1517,18 +1577,6 @@ final class SelectionView: NSView {
         }
         textBar?.setActive(translate ? .translate : .recognize)
         updateOwnBars()
-    }
-
-    /// 把译文盖在原图上；传 nil 恢复原文
-    private func cover(_ units: [RecognizedText.Unit]?, on image: CGImage, at rect: CGRect) {
-        guard let units else { canvas.translation = nil; return }
-        Task { [weak self, weak card = textCard] in
-            let layer = await Task.detached(priority: .userInitiated) { TranslationOverlay.render(units, on: image) }.value
-            // 渲染期间卡片可能已关闭、重新打开，或者同一选区已经换了一份译文。
-            guard let self, let layer, self.selection == rect, let card, self.textCard === card,
-                  card.model.covers, card.model.translatedUnits == units else { return }
-            self.canvas.translation = (rect, layer)
-        }
     }
 
     // MARK: - 自动打码
@@ -1788,7 +1836,7 @@ final class SelectionView: NSView {
             delegate?.selectionView(self, perform: .cutout)
         case .redact(let target):
             canvas.commitPendingText()
-            redact(target)
+            canvas.whenTranslationReady(editing: true) { [weak self] in self?.redact(target) }
         case .recognizeText, .translate:
             canvas.commitPendingText()
             var translate = false
@@ -2006,6 +2054,7 @@ final class SelectionView: NSView {
     /// 渲染选区 + 标注为像素图；选区跨屏时把各屏的冻结图拼在一起，按最高的像素密度输出
     func renderResult(translated: Bool = true, annotated: Bool = true) -> CGImage? {
         guard let sel = selection else { return nil }
+        guard !translated || canvas.pendingTranslation == nil else { return nil }
         let parts = canvas.views(intersecting: sel)
         guard let first = parts.first else { return nil }
         let s = parts.map(\.pixelScale).max() ?? pixelScale

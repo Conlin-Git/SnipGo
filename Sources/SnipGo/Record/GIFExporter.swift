@@ -1,5 +1,6 @@
 import AVFoundation
 import CoreGraphics
+import CoreImage
 import ImageIO
 import UniformTypeIdentifiers
 
@@ -21,11 +22,16 @@ enum GIFExporter {
         let replace = !unique && FileManager.default.fileExists(atPath: target.path)
         let asset = AVURLAsset(url: source)
         guard let track = try await asset.loadTracks(withMediaType: .video).first else { throw Failure("视频里没有画面。") }
-        let (natural, full) = try await track.load(.naturalSize, .timeRange)
+        let (natural, full, transform) = try await track.load(.naturalSize, .timeRange, .preferredTransform)
         let span = range.map { $0.intersection(full) } ?? full
-        guard natural.width > 0, span.duration.seconds > 0 else { throw Failure("视频内容为空。") }
-        let scale = min(1, CGFloat(maxWidth) / natural.width)
-        let width = max(1, Int((natural.width * scale).rounded())), height = max(1, Int((natural.height * scale).rounded()))
+        let display = CGRect(origin: .zero, size: natural).applying(transform).size
+        guard display.width > 0, display.height > 0, span.duration.seconds.isFinite, span.duration.seconds > 0 else { throw Failure("视频内容为空。") }
+        guard framesPerSecond > 0, maxWidth > 0 else { throw Failure("GIF 的宽度和帧率必须大于零。") }
+        let scale = min(1, CGFloat(maxWidth) / display.width)
+        guard let width = Int(exactly: max(1, (display.width * scale).rounded())),
+              let height = Int(exactly: max(1, (display.height * scale).rounded())),
+              width <= 65_535, height <= 65_535 else { throw Failure("画面太大，无法生成 GIF。") }
+        let decode = CGSize(width: max(1, (natural.width * scale).rounded()), height: max(1, (natural.height * scale).rounded()))
 
         let cancelled = Flag()
         // 先写隐藏文件，完成后再改名：中途退出不会留下打不开的 GIF
@@ -35,7 +41,7 @@ enum GIFExporter {
             try await withCheckedThrowingContinuation { (done: CheckedContinuation<Void, Error>) in
                 DispatchQueue.global(qos: .userInitiated).async {
                     done.resume(with: Result { try convert(asset, track: track, span: span, rate: Double(framesPerSecond), width: width, height: height,
-                                                           to: draft, cancelled: cancelled, progress: progress) })
+                                                           decode: decode, transform: transform, to: draft, cancelled: cancelled, progress: progress) })
                 }
             }
         } onCancel: { cancelled.set() }
@@ -54,12 +60,12 @@ enum GIFExporter {
         var isSet: Bool { lock.withLock { value } }
     }
 
-    private static func convert(_ asset: AVAsset, track: AVAssetTrack, span: CMTimeRange, rate: Double, width: Int, height: Int, to target: URL,
-                                cancelled: Flag, progress: (Double) -> Void) throws {
+    private static func convert(_ asset: AVAsset, track: AVAssetTrack, span: CMTimeRange, rate: Double, width: Int, height: Int,
+                                decode: CGSize, transform: CGAffineTransform, to target: URL, cancelled: Flag, progress: (Double) -> Void) throws {
         let reader = try AVAssetReader(asset: asset)
         let output = AVAssetReaderTrackOutput(track: track, outputSettings: [
             kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
-            kCVPixelBufferWidthKey as String: width, kCVPixelBufferHeightKey as String: height,
+            kCVPixelBufferWidthKey as String: Int(decode.width), kCVPixelBufferHeightKey as String: Int(decode.height),
         ])
         output.alwaysCopiesSampleData = false
         guard reader.canAdd(output) else { throw Failure("无法读取视频画面。") }
@@ -68,6 +74,21 @@ enum GIFExporter {
         guard reader.startReading() else { throw reader.error ?? Failure("无法读取视频画面。") }
 
         let encoder = try GIFEncoder(url: target, width: width, height: height)
+        // AVAssetReader 输出原始像素，未应用影片里的旋转和镜像。只对有方向信息的素材做额外变换。
+        let context = transform.isIdentity ? nil : CIContext(options: [.workingColorSpace: NSNull(), .cacheIntermediates: false])
+        func pixels(_ buffer: CVPixelBuffer) -> [UInt8] {
+            guard let context else { return copy(buffer, width: width, height: height) }
+            // 从视频的左上原点换成 Core Image 的左下原点，再把变换后的包围盒对齐输出画布。
+            let orientation = CGAffineTransform(a: transform.a, b: -transform.b, c: -transform.c, d: transform.d, tx: 0, ty: 0)
+            let rotated = CIImage(cvPixelBuffer: buffer).transformed(by: orientation)
+            let bounds = rotated.extent
+            let fit = CGAffineTransform(scaleX: CGFloat(width) / bounds.width, y: CGFloat(height) / bounds.height)
+                .translatedBy(x: -bounds.minX, y: -bounds.minY)
+            var frame = [UInt8](repeating: 0, count: width * height * 4)
+            context.render(rotated.transformed(by: fit), toBitmap: &frame, rowBytes: width * 4,
+                           bounds: CGRect(x: 0, y: 0, width: width, height: height), format: .BGRA8, colorSpace: nil)
+            return frame
+        }
         var held: (frame: [UInt8], start: Double)?
         var skipped: CVPixelBuffer?   // 离上一帧太近、暂时没写的最新画面。多数最后用不上，用到时才复制像素
         let step = 1 / rate, length = span.duration.seconds
@@ -75,7 +96,7 @@ enum GIFExporter {
         func settle(until time: Double) throws {
             defer { skipped = nil }
             guard let skipped, let current = held, time - current.start >= 2 * step * 0.95 else { return }
-            let frame = copy(skipped, width: width, height: height)
+            let frame = pixels(skipped)
             guard !same(current.frame, frame, width: width, height: height) else { return }
             try encoder.add(current.frame, from: current.start, to: current.start + step)
             held = (frame, current.start + step)
@@ -87,7 +108,7 @@ enum GIFExporter {
                 let time = max(0, (sample.presentationTimeStamp - span.start).seconds)
                 if let held, time - held.start < step * 0.95 { skipped = buffer; return }
                 try settle(until: time)
-                let frame = copy(buffer, width: width, height: height)
+                let frame = pixels(buffer)
                 if let current = held {
                     if same(current.frame, frame, width: width, height: height) { return }
                     try encoder.add(current.frame, from: current.start, to: time)

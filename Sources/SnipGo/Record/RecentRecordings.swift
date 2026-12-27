@@ -14,7 +14,8 @@ struct RecentRecording: Codable, Equatable {
     var url: URL? {
         var stale = false
         guard let url = try? URL(resolvingBookmarkData: bookmark, options: [.withoutUI, .withoutMounting], bookmarkDataIsStale: &stale),
-              FileManager.default.fileExists(atPath: url.path), !url.pathComponents.contains(".Trash") else { return nil }
+              !url.pathComponents.contains(".Trash"), !url.pathComponents.contains(".Trashes"),
+              RecordingBookmark.matches(bookmark, at: url, recordedAt: time, resolvedStale: stale) else { return nil }
         return url
     }
 }
@@ -22,6 +23,7 @@ struct RecentRecording: Codable, Equatable {
 @MainActor
 enum RecentRecordings {
     static let maximum = 50
+    private static var generation: UInt = 0
     static var file: URL = {
         let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first ?? FileManager.default.temporaryDirectory
         return base.appendingPathComponent("SnipGo/recordings.json")
@@ -41,9 +43,21 @@ enum RecentRecordings {
         try? JSONEncoder().encode(Array(list.prefix(maximum))).write(to: file, options: .atomic)
     }
 
+    /// 录制或存储完成时先记下批次，防止排队期间被清空。
+    @discardableResult
+    static func enqueue(_ url: URL) -> Task<Void, Never> {
+        let batch = generation
+        return Task {
+            guard batch == generation else { return }
+            await add(url)
+        }
+    }
+
     /// 录完、导出 GIF 或存储剪辑后记下；同一个文件只留一条
     static func add(_ url: URL) async {
-        guard let info = await describe(url), let bookmark = try? url.bookmarkData(options: .minimalBookmark) else { return }
+        let batch = generation
+        guard let bookmark = try? RecordingBookmark.make(url), let info = await describe(url),
+              batch == generation, RecordingBookmark.matches(bookmark, at: url, recordedAt: nil) else { return }
         let path = url.standardizedFileURL.path
         let item = RecentRecording(bookmark: bookmark, time: Date(), duration: info.duration, width: info.width, height: info.height)
         store([item] + load().filter { other in other.url.map { $0.standardizedFileURL.path != path } ?? false })
@@ -51,7 +65,10 @@ enum RecentRecordings {
     }
 
     static func remove(_ url: URL) { store(load().filter { $0.url?.standardizedFileURL != url.standardizedFileURL }) }
-    static func clear() { store([]) }
+    static func clear() {
+        generation &+= 1
+        store([])
+    }
 
     /// 不在主线程上做：GIF 要逐帧读出停留时间
     nonisolated static func describe(_ url: URL) async -> (duration: Double, width: Int, height: Int)? {

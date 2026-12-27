@@ -92,6 +92,8 @@ struct RecordingProject: Codable, Equatable, Sendable {
     var volumes: [Double] = []
 
     static let minimum = 0.1
+    private static let speedRange = 0.5...8.0
+    static let speeds = [speedRange.lowerBound, 0.75, 1, 1.25, 1.5, 2, 3, 4, speedRange.upperBound]
 
     init(length: Double) {
         self.length = length
@@ -103,6 +105,13 @@ struct RecordingProject: Codable, Equatable, Sendable {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         length = try c.decode(Double.self, forKey: .length)
         clips = try c.decode([Clip].self, forKey: .clips)
+        // 只接受编辑器支持的速度范围（允许中间值）。即使时长为有限数，也不能超出时间标签和媒体时间的范围。
+        let total = duration
+        guard length > 0, length <= Double(Int32.max), !clips.isEmpty,
+              clips.allSatisfy({ Self.speedRange.contains($0.speed) && $0.start >= 0 && $0.end > $0.start && $0.end <= length + 0.000_001 }),
+              total > 0, total <= Double(Int32.max) else {
+            throw DecodingError.dataCorruptedError(forKey: .clips, in: c, debugDescription: "录屏片段的时间范围或速度无效。")
+        }
         zooms = try c.decodeIfPresent([Zoom].self, forKey: .zooms) ?? []
         captions = try c.decodeIfPresent([Caption].self, forKey: .captions) ?? []
         showsCaptions = try c.decodeIfPresent(Bool.self, forKey: .showsCaptions) ?? true
@@ -195,10 +204,19 @@ struct RecordingProject: Codable, Equatable, Sendable {
                     return [(a, range.lowerBound), (range.upperBound, b)].filter { $0.1 > $0.0 }
                 }
             }
-            // 加速后的片段可能已短于最小时长，未命中空闲区间时要原样保留。
-            let minimum = min(Self.minimum, clip.duration)
-            for (i, part) in parts.filter({ ($0.1 - $0.0) / clip.speed >= minimum }).enumerated() {
-                kept.append(Clip(id: i == 0 ? clip.id : UUID(), start: part.0, end: part.1, speed: clip.speed))
+            // 加速后，摄像头出入、短字幕等有效内容可能不足 0.1 秒。少剪一点两旁的空闲，
+            // 不能删掉有效内容，也不能越过用户原本的剪辑边界。补足后相接的片段只保留一份。
+            let minimum = min(Self.minimum * clip.speed, clip.end - clip.start)
+            let first = kept.count
+            for (a, b) in parts {
+                let padding = max(0, minimum - (b - a)) / 2
+                let start = max(clip.start, min(a - padding, clip.end - minimum))
+                let end = min(clip.end, max(b, start + minimum))
+                if kept.count > first, start <= kept[kept.count - 1].end {
+                    kept[kept.count - 1].end = max(kept[kept.count - 1].end, end)
+                } else {
+                    kept.append(Clip(id: kept.count == first ? clip.id : UUID(), start: start, end: end, speed: clip.speed))
+                }
             }
         }
         guard !kept.isEmpty else { return 0 }
@@ -209,8 +227,17 @@ struct RecordingProject: Codable, Equatable, Sendable {
 
     /// 在原录像的某一刻加一段文字
     @discardableResult
-    mutating func addTitle(at source: Double) -> UUID {
-        let start = min(max(source, 0), max(0, length - 0.5)), title = Title(start: start, end: min(length, start + 3))
+    mutating func addTitle(at source: Double, in clipIndex: Int? = nil) -> UUID {
+        // 片尾可能早于原片结尾，也可能是调换顺序后放到最后的片段。
+        // 只在最后一段的末尾回退，不改变中间切点处文字跨片段显示的行为。
+        var start = min(max(source, 0), max(0, length - 0.5))
+        var end = min(length, start + 3)
+        if let tail = clips.last, clipIndex == nil || clipIndex == clips.count - 1,
+           source >= tail.start, source <= tail.end, tail.end - source < 0.5 {
+            start = max(tail.start, tail.end - 0.5)
+            end = tail.end
+        }
+        let title = Title(start: start, end: end)
         titles.append(title)
         titles.sort { $0.start < $1.start }
         return title.id

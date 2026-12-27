@@ -48,23 +48,38 @@ final class ScrollFrameProcessor: NSObject, SCStreamOutput, SCStreamDelegate, @u
     private var horizontal = false
     private var lastPreview = Date.distantPast
     private var reachedLimit = false
+    private var wheel: (horizontal: Bool, direction: ScrollStitcher.Direction, time: TimeInterval)?
 
     init(stitcher: ScrollStitcher = ScrollStitcher()) {
         self.stitcher = stitcher
         sideways = ScrollStitcher(maxHeight: stitcher.maxHeight)
     }
 
-    private func stitch(_ frame: StitchFrame) -> ScrollStitcher.Result {
+    /// 仅在采帧队列上记录最近的滚动方向，停滚后尽快失效，以免影响键盘滚动和滚动条拖拽。
+    func noteScroll(dx: CGFloat, dy: CGFloat, at time: TimeInterval) {
+        let horizontal = abs(dx) > abs(dy)
+        let delta = horizontal ? dx : dy
+        guard delta != 0 else { return }
+        wheel = (horizontal, delta > 0 ? .backward : .forward, time)
+    }
+
+    func direction(horizontal: Bool, at time: TimeInterval) -> ScrollStitcher.Direction {
+        guard let wheel, wheel.horizontal == horizontal, (0...0.25).contains(time - wheel.time) else { return .unknown }
+        return wheel.direction
+    }
+
+    private func stitch(_ frame: StitchFrame, at captureTime: TimeInterval) -> ScrollStitcher.Result {
         guard let stitcher else { return .unchanged }
-        if horizontal { return stitcher.process(TransposedFrame(frame, colorSpace: frameSpace)) }
-        let result = stitcher.process(frame)
+        let acrossDirection = direction(horizontal: true, at: captureTime)
+        if horizontal { return stitcher.process(TransposedFrame(frame, colorSpace: frameSpace), direction: acrossDirection) }
+        let result = stitcher.process(frame, direction: direction(horizontal: false, at: captureTime))
         guard let other = sideways else { return result }
         switch result {
         case .appended, .limitReached:
             sideways = nil
         case .unchanged where stitcher.isStill && !other.isEmpty: break   // 画面没动，横向也不会有新内容
         default:
-            let across = other.process(TransposedFrame(frame, colorSpace: frameSpace))
+            let across = other.process(TransposedFrame(frame, colorSpace: frameSpace), direction: acrossDirection)
             // 至少横移几个像素才算数，免得被页面里的小动画误判
             guard other.totalHeight >= frame.width + 4 else { break }
             switch across {
@@ -96,13 +111,14 @@ final class ScrollFrameProcessor: NSObject, SCStreamOutput, SCStreamDelegate, @u
             let rect = CGRect(x: 0, y: 0, width: CVPixelBufferGetWidth(buffer), height: CVPixelBufferGetHeight(buffer))
             return CIContext().createCGImage(CIImage(cvPixelBuffer: buffer), from: rect)
         }) else { return }
-        process(frame)
+        // 采集后用户可能已经换了方向，排队期间到达的滚轮事件不能给这帧提供方向。
+        process(frame, at: sampleBuffer.presentationTimeStamp.seconds)
     }
 
     /// 仅在采帧队列上调用。
-    func process(_ frame: StitchFrame) {
+    func process(_ frame: StitchFrame, at captureTime: TimeInterval = ProcessInfo.processInfo.systemUptime) {
         guard stitcher != nil, !reachedLimit else { return }
-        let result = autoreleasepool { stitch(frame) }
+        let result = autoreleasepool { stitch(frame, at: captureTime) }
         let total = stitcher?.totalHeight ?? 0
         if result == .limitReached {
             reachedLimit = true
@@ -159,6 +175,7 @@ final class ScrollCaptureSession {
     private let selection: CGRect           // 屏幕本地坐标
     private var pixelScale: CGFloat
     private var stream: SCStream?
+    private var wheelMonitor: Any?
     private let processor = ScrollFrameProcessor()
     private var finished = false
     private var reachedLimit = false
@@ -207,6 +224,7 @@ final class ScrollCaptureSession {
         processor.onError = { [weak self] error in
             guard let self, !self.finished, !self.reachedLimit else { return }
             self.autoScroller.stop()   // 对话框开着时不能还在滚别人的窗口
+            self.stopStream()
             let alert = NSAlert()
             alert.messageText = "长截图中断，如何处理已截取的内容？"
             alert.informativeText = error.localizedDescription
@@ -252,6 +270,16 @@ final class ScrollCaptureSession {
             return
         }
         stream = s
+        // 只在长截图采集期间观察选区内的滚轮，不拦截事件，也不保留位置或事件对象。
+        wheelMonitor = NSEvent.addGlobalMonitorForEvents(matching: .scrollWheel) { [weak self] event in
+            MainActor.assumeIsolated {
+                guard let self, !self.finished, self.globalSelection.contains(NSEvent.mouseLocation) else { return }
+                let dx = event.scrollingDeltaX, dy = event.scrollingDeltaY, time = event.timestamp
+                self.processor.queue.async { [processor = self.processor] in
+                    processor.noteScroll(dx: dx, dy: dy, at: time)
+                }
+            }
+        }
     }
 
     private func updateStatus(_ result: ScrollStitcher.Result, total: Int) {
@@ -368,6 +396,10 @@ final class ScrollCaptureSession {
     }
 
     private func stopStream() {
+        if let wheelMonitor {
+            NSEvent.removeMonitor(wheelMonitor)
+            self.wheelMonitor = nil
+        }
         guard let s = stream else { return }
         stream = nil
         Task { try? await s.stopCapture() }

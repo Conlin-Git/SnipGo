@@ -189,7 +189,7 @@ final class RecordingEditorModel: ObservableObject {
         writeSoon()   // 随改随存，直接关窗口也不丢
         var quieter = old
         quieter.volumes = next.volumes
-        rebuild(timeline: old.clips != next.clips || old.muted != next.muted, effects: quieter != next)
+        rebuild(timeline: old.clips != next.clips || old.muted != next.muted || old.camera.hidden != next.camera.hidden, effects: quieter != next)
     }
 
     /// 拖滑杆时每秒改动上百次，隔一会儿写一次就够；关窗口、退出应用、开始导出前会立刻写完
@@ -230,17 +230,19 @@ final class RecordingEditorModel: ObservableObject {
     }
 
     func addTitle() {
-        let source = project.locate(playhead).source
+        let position = project.locate(playhead)
         var id: UUID?
-        edit { id = $0.addTitle(at: source) }
+        edit { id = $0.addTitle(at: position.source, in: position.index) }
         if let id { selection = .title(id) }
     }
 
     /// 去掉没有动静的片段，合成一步撤销
     func removeIdle(_ mode: IdleFinder.Mode) {
-        let package = package, length = project.length
+        let package = package, snapshot = project, camera = project.camera.hidden ? nil : package.cameraAsset
         run("正在查找没有动静的片段…") { [weak self] report in
-            let ranges = try await IdleFinder.find(in: package.source, info: package.info, length: length, mode: mode, progress: report)
+            let ranges = try await IdleFinder.find(in: package.source, info: package.info, length: snapshot.length, mode: mode,
+                                                   camera: camera, project: snapshot, progress: report)
+            try Task.checkCancellation()
             guard let self else { return }
             var removed = 0.0, next = project
             removed = next.remove(ranges)
@@ -395,7 +397,7 @@ final class RecordingEditorModel: ObservableObject {
             self.package.project = self.project
             self.package.rendered = project
             needsWrite = true
-            Task { await RecentRecordings.add(place) }
+            RecentRecordings.enqueue(place)
             if writeNow() { done?() }
         }
     }

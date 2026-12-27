@@ -7,7 +7,7 @@ import ScreenCaptureKit
 final class ControlServer {
     static let shared = ControlServer()
     private var listener: DispatchSourceRead?
-    private var path = ""
+    private var endpoint: (path: String, identity: ControlFileIdentity, id: UUID)?
     /// 处理请求；测试时替换。disconnected 在对方提前断开时回调
     var handle: (ControlRequest, _ disconnected: @escaping (@escaping @MainActor () -> Void) -> Void) async throws -> ControlReply = { request, disconnected in
         try await ControlActions.run(request, disconnected: disconnected)
@@ -22,25 +22,34 @@ final class ControlServer {
         guard listener == nil else { return }
         let path = ControlSocket.path
         try? FileManager.default.createDirectory(atPath: (path as NSString).deletingLastPathComponent, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-        unlink(path)   // 上次异常退出留下的
+        if let previous = ControlFileIdentity(path) {
+            guard previous.isSocket else { NSLog("SnipGo: 命令行服务路径已被其他文件占用"); return }
+            previous.removeIfUnchanged(path)
+        }
         let fd = socket(AF_UNIX, SOCK_STREAM, 0)
         guard fd >= 0 else { return }
         // 套接字只有当前用户能读写。umask 是整个进程共用的，改它会影响别的线程正在建的文件；先改权限再 listen，中间也没有人连得上
-        let bound = (try? ControlSocket.withAddress(path) { bind(fd, $0, $1) }) == 0
-        guard bound, chmod(path, 0o600) == 0, listen(fd, 8) == 0 else {
-            NSLog("SnipGo: 无法启动命令行服务（%d）", errno)
+        guard (try? ControlSocket.withAddress(path) { bind(fd, $0, $1) }) == 0,
+              let identity = ControlFileIdentity(path), identity.isSocket else {
+            NSLog("SnipGo: 无法创建命令行服务（%d）", errno)
             close(fd)
-            if bound { unlink(path) }
             return
         }
-        self.path = path
+        guard chmod(path, 0o600) == 0, listen(fd, 8) == 0 else {
+            NSLog("SnipGo: 无法启动命令行服务（%d）", errno)
+            close(fd)
+            identity.removeIfUnchanged(path)
+            return
+        }
+        let id = UUID()
+        endpoint = (path, identity, id)
         let source = DispatchSource.makeReadSource(fileDescriptor: fd, queue: .global(qos: .userInitiated))
         source.setEventHandler { [weak self] in
             let client = accept(fd, nil, nil)
             guard client >= 0 else { return }
             var user = uid_t(), group = gid_t()
             guard getpeereid(client, &user, &group) == 0, user == getuid() else { close(client); return }
-            Self.serve(client, self)
+            Self.serve(client, self, id: id)
         }
         source.setCancelHandler { close(fd) }
         source.resume()
@@ -51,7 +60,8 @@ final class ControlServer {
         guard let listener else { return }
         listener.cancel()
         self.listener = nil
-        unlink(path)
+        if let endpoint { endpoint.identity.removeIfUnchanged(endpoint.path) }
+        endpoint = nil
     }
 
     private final class Client: @unchecked Sendable {
@@ -105,7 +115,7 @@ final class ControlServer {
         }
     }
 
-    private nonisolated static func serve(_ fd: Int32, _ server: ControlServer?) {
+    private nonisolated static func serve(_ fd: Int32, _ server: ControlServer?, id: UUID) {
         var on: Int32 = 1, timeout = timeval(tv_sec: 10, tv_usec: 0)
         // 对方已经断开时这一步会失败，之后再往里写，系统会用 SIGPIPE 结束整个应用
         guard setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &on, socklen_t(MemoryLayout<Int32>.size)) == 0 else { close(fd); return }
@@ -118,7 +128,8 @@ final class ControlServer {
                 return
             }
             Task { @MainActor in
-                guard let server else { client.finish(ControlReply(error: "SnipGo 正在退出。")); return }
+                // 关闭后即使马上重新开启，旧连接也不能再发起采集。
+                guard let server, server.endpoint?.id == id else { client.finish(ControlReply(error: "命令行服务已关闭，请重新连接。")); return }
                 do { client.finish(try await server.handle(request, client.whenClosed)) }
                 catch { client.finish(ControlReply(error: error.localizedDescription)) }
             }
@@ -232,11 +243,14 @@ enum ControlActions {
         var result = video
         if request.gif == true {
             result = video.deletingPathExtension().appendingPathExtension("gif")
-            defer { try? FileManager.default.removeItem(at: video) }
+            let temporary = ControlFileIdentity(video.path)
+            defer { temporary?.removeIfUnchanged(video.path) }
             result = try await GIFExporter.export(video, to: result, unique: true)
         }
         // 命令行会把文件搬走；没来取的话稍后清掉
-        Task { try? await Task.sleep(for: .seconds(120)); try? FileManager.default.removeItem(at: result) }
+        if let identity = ControlFileIdentity(result.path) {
+            Task { try? await Task.sleep(for: .seconds(120)); identity.removeIfUnchanged(result.path) }
+        }
         let size = await RecentRecordings.describe(result)
         return ControlReply(path: result.path, width: size?.width, height: size?.height, duration: size?.duration)
     }

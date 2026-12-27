@@ -80,6 +80,7 @@ final class LiveTranslationModel: ObservableObject {
             // 保留暂停前的字幕，废弃已经在识别、翻译或渲染的帧。恢复时即使画面静止也重新取帧。
             revision += 1
             signature = []
+            confirmingText = nil
             source = ""
             pending = nil
             delay = 0
@@ -95,8 +96,10 @@ final class LiveTranslationModel: ObservableObject {
 
     private let capture: () async throws -> CGImage
     private let translate: ([String], String, String) async throws -> [String]
+    var recognize: (CGImage) async throws -> [TextFragment] = { try await TextRecognizer.recognize($0) }
     private var userTarget: String?
     private var signature: [UInt8] = []
+    private var confirmingText: String?
     private var source = ""
     private var empties = 0
     /// 换语言或换显示方式时加一，途中的旧结果据此丢弃
@@ -144,6 +147,7 @@ final class LiveTranslationModel: ObservableObject {
     /// 换语言或换显示方式后，下一次重新处理
     private func redo() {
         signature = []
+        confirmingText = nil
         source = ""
         layer = nil   // 暂停时不会再取帧，切换显示方式也要立刻撤掉旧图层
         revision += 1
@@ -156,21 +160,27 @@ final class LiveTranslationModel: ObservableObject {
         let started = revision
         do {
             // 截图可能有上千万像素，缩小、排版和比较都放到后台，译文条才不会一卡一卡
-            let image = try await capture(), now = await Task.detached(priority: .userInitiated) { Self.signature(image) }.value
+            let image = try await capture(), previous = signature
+            let (now, changed) = await Task.detached(priority: .userInitiated) {
+                let now = Self.signature(image)
+                return (now, Self.changed(previous, now))
+            }.value
             guard !Task.isCancelled, started == revision else { return }
-            guard Self.changed(signature, now) else {
+            guard changed || confirmingText != nil else {
                 // 画面没变就不再识别，只把上次没译成的段落再试一次
                 if let pending, pending.time <= Date() { await show(pending.text, on: image) }
                 return
             }
-            let fragments = try await TextRecognizer.recognize(image), before = source
-            let (recognized, alike) = await Task.detached(priority: .userInitiated) { () -> (RecognizedText, Bool) in
+            let fragments = try await recognize(image), before = source
+            let (recognized, change) = await Task.detached(priority: .userInitiated) {
                 let text = TextLayout.analyze(fragments)
-                return (text, Self.isSame(before, text.text))
+                return (text, Self.compare(before, text.text))
             }.value
             guard !Task.isCancelled, started == revision else { return }
             signature = now
             recognitions += 1
+            let confirming = confirmingText
+            confirmingText = nil
             guard !recognized.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
                 // 字幕切换时会有一瞬间没有文字，连续两次都没有才清空
                 empties += 1
@@ -178,14 +188,20 @@ final class LiveTranslationModel: ObservableObject {
                 return
             }
             empties = 0
-            if !alike { pending = nil; delay = 0 }
-            if alike, !covers, (pending?.time ?? .distantFuture) > Date() { return }
+            if change == .possibleMisread, !covers, confirming != recognized.text {
+                // 形近字要连续两帧识别成同一份新文字。即使画面静止也再确认一次。
+                confirmingText = recognized.text
+                return
+            }
+            if change != .unchanged { pending = nil; delay = 0 }
+            if change == .unchanged, !covers, (pending?.time ?? .distantFuture) > Date() { return }
             await show(recognized, on: image)
         } catch is CancellationError {
         } catch {
             guard !Task.isCancelled, started == revision else { return }
             problem = error.localizedDescription
             signature = []
+            confirmingText = nil
             source = ""
             layer = nil
         }
@@ -246,9 +262,11 @@ final class LiveTranslationModel: ObservableObject {
 
     private static func key(_ a: String, _ b: String, _ text: String) -> String { "\(a)>\(b)|\(text)" }
 
-    /// 缩到很小的灰度图，用来判断画面有没有变
+    /// 大图每约 6 像素取一个灰度样本，让单个字母的变化也能触发识别。每边最多 640 个样本。
     nonisolated static func signature(_ image: CGImage) -> [UInt8] {
-        let w = 96, h = max(8, min(96, image.height * 96 / max(image.width, 1)))
+        let step = min(6, max(1, image.width / 96))
+        let w = min(640, (image.width + step - 1) / step)
+        let h = min(640, (image.height + step - 1) / step)
         var data = [UInt8](repeating: 0, count: w * h)
         data.withUnsafeMutableBytes { raw in
             guard let ctx = CGContext(data: raw.baseAddress, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w, space: CGColorSpaceCreateDeviceGray(), bitmapInfo: CGImageAlphaInfo.none.rawValue) else { return }
@@ -258,20 +276,39 @@ final class LiveTranslationModel: ObservableObject {
         return data
     }
 
-    static func changed(_ a: [UInt8], _ b: [UInt8]) -> Bool { a.count != b.count || zip(a, b).contains { abs(Int($0) - Int($1)) > 6 } }
+    nonisolated static func changed(_ a: [UInt8], _ b: [UInt8]) -> Bool {
+        a.count != b.count || a.indices.contains { abs(Int(a[$0]) - Int(b[$0])) > 6 }
+    }
 
-    /// 视频画面上的字幕每次识别会差一两个字符，差得很少就当没变
+    /// 单帧比较允许轻微的识别抖动，连续两帧见到差异时仍需更新。
     nonisolated static func isSame(_ a: String, _ b: String) -> Bool {
+        compare(a, b) != .different
+    }
+
+    private enum TextChange: Sendable { case unchanged, possibleMisread, different }
+
+    nonisolated private static func compare(_ a: String, _ b: String) -> TextChange {
         // 数量、符号和单位变化会改变语义，含数字的文本只忽略空白和大小写。
         if a.contains(where: \.isNumber) || b.contains(where: \.isNumber) {
             return a.lowercased().split(whereSeparator: \.isWhitespace) == b.lowercased().split(whereSeparator: \.isWhitespace)
+                ? .unchanged : .different
         }
-        func clean(_ s: String) -> [Character] { s.lowercased().filter { $0.isLetter || $0.isNumber } }
-        let x = clean(a), y = clean(b)
-        guard !x.isEmpty, abs(x.count - y.count) <= max(1, x.count / 20) else { return false }
-        if x == y { return true }
-        guard x.count >= 20, x.count < 1500 else { return false }
-        return y.difference(from: x).count <= x.count / 12
+        func words(_ s: String) -> [Substring] { s.split { !$0.isLetter } }
+        let x = words(a), y = words(b)
+        guard !x.isEmpty, x.count == y.count else { return .different }
+        // 短词、专名和混合文字中的 i/l 可能改变含义。仅容忍长句中一个小写拉丁词内部的一处识别抖动。
+        var confused = false
+        for (left, right) in zip(x, y) where left.lowercased() != right.lowercased() {
+            guard left.count >= 5, left.count == right.count, left.first == right.first, left.last == right.last,
+                  left.allSatisfy({ $0.isASCII && $0.isLowercase }), right.allSatisfy({ $0.isASCII && $0.isLowercase })
+            else { return .different }
+            for (p, q) in zip(left, right) where p != q {
+                guard !confused, (p == "i" && q == "l") || (p == "l" && q == "i") else { return .different }
+                confused = true
+            }
+        }
+        guard confused else { return .unchanged }
+        return x.reduce(0) { $0 + $1.count } >= 20 ? .possibleMisread : .different
     }
 }
 

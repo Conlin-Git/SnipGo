@@ -227,7 +227,6 @@ private struct Timeline: NSViewRepresentable {
 /// 右侧面板：上面是选中项的设置，下面是整段录屏的设置
 private struct EditorInspector: View {
     @ObservedObject var model: RecordingEditorModel
-    static let speeds = [0.5, 0.75, 1, 1.25, 1.5, 2, 3, 4, 8]
 
     private func bind<T>(_ path: WritableKeyPath<RecordingProject, T>, key: String? = nil) -> Binding<T> {
         Binding { model.project[keyPath: path] } set: { value in model.edit(key) { $0[keyPath: path] = value } }
@@ -270,7 +269,7 @@ private struct EditorInspector: View {
                 group("选中的片段") {
                     Picker("速度", selection: Binding { model.project.clips[safe: i]?.speed ?? 1 } set: { value in
                         model.edit { if $0.clips.indices.contains(i) { $0.clips[i].speed = value } }
-                    }) { ForEach(Self.speeds, id: \.self) { Text("\($0.formatted()) 倍").tag($0) } }
+                    }) { ForEach(RecordingProject.speeds, id: \.self) { Text("\($0.formatted()) 倍").tag($0) } }
                     note("时长 \(RecordingEditorView.clock(model.project.clips[i].duration))")
                 }
                 Divider()

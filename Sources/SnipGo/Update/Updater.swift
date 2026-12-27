@@ -281,16 +281,19 @@ final class Updater: ObservableObject {
           [ "$attempts" -lt 650 ] || exit 1
           sleep 0.2
         done
-        TMP="$DST.updating"; OLD="$DST.old"
-        rm -rf "$TMP" "$OLD"
-        if ! /usr/bin/ditto "$SRC" "$TMP"; then rm -rf "$TMP"; open "$DST"; exit 1; fi
+        # 同卷独占目录。替换和回滚都失败时保留旧应用，绝不清理相邻的同名文件。
+        STAGE=$(/usr/bin/mktemp -d "$(dirname "$DST")/.SnipGoUpdate.XXXXXXXX") || { open "$DST"; exit 1; }
+        TMP="$STAGE/SnipGo.app.updating"; OLD="$STAGE/SnipGo.app"
+        if ! /usr/bin/ditto "$SRC" "$TMP"; then rm -rf "$TMP"; rmdir "$STAGE"; open "$DST"; exit 1; fi
         if ! mv "$DST" "$OLD" || ! mv "$TMP" "$DST"; then
           [ -d "$DST" ] || mv "$OLD" "$DST"
           rm -rf "$TMP"
+          rmdir "$STAGE" 2>/dev/null
           open "$DST"
           exit 1
         fi
         rm -rf "$OLD"
+        rmdir "$STAGE"
         /usr/bin/xattr -dr com.apple.quarantine "$DST" 2>/dev/null
         open "$DST"
         """

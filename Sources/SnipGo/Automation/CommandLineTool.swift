@@ -70,7 +70,10 @@ enum CommandLineTool {
         }
         while let option = rest.popFirst() {
             switch option {
-            case "-o", "--output": options.output = try value(option)
+            case "-o", "--output":
+                let path = try value(option)
+                guard !path.hasPrefix("--"), !["-o", "-t"].contains(path) else { throw ControlError("\(option) 后面缺少文件名。") }
+                options.output = path
             case "--json": options.json = true
             case "--mic" where command == .record: options.request.microphone = true
             case "-t", "--seconds":
@@ -94,7 +97,19 @@ enum CommandLineTool {
             options.request.gif = options.output?.lowercased().hasSuffix(".gif") == true
         }
         try options.request.validate()
+        if let output = options.output { try checkOutput(output) }
         return options
+    }
+
+    /// 在开始采集前拦下明显无法交付的路径。写入时仍需处理目录被移走等情况。
+    static func checkOutput(_ path: String) throws {
+        guard !path.isEmpty, !path.utf8.contains(0) else { throw ControlError("保存路径无效。") }
+        let target = URL(fileURLWithPath: (path as NSString).expandingTildeInPath)
+        let directory = path.hasSuffix("/") ? target : target.deletingLastPathComponent()
+        var folder: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: directory.path, isDirectory: &folder), folder.boolValue else {
+            throw ControlError("保存文件夹不存在或无法访问：\(directory.path)")
+        }
     }
 
     static func region(_ text: String) throws -> CGRect {
@@ -109,6 +124,7 @@ enum CommandLineTool {
     static func deliver(_ reply: ControlReply, to output: String?, command: ControlRequest) throws -> URL {
         guard let path = reply.path else { throw ControlError("SnipGo 没有返回文件。") }
         let source = URL(fileURLWithPath: path), files = FileManager.default
+        let temporary = command.command == .record ? ControlFileIdentity(path) : nil
         var target = URL(fileURLWithPath: ((output ?? ".") as NSString).expandingTildeInPath)
         var isFolder: ObjCBool = false
         let folder = files.fileExists(atPath: target.path, isDirectory: &isFolder) && isFolder.boolValue ? target : target.deletingLastPathComponent()
@@ -129,7 +145,7 @@ enum CommandLineTool {
             if old?[.type] as? FileAttributeType == .typeRegular, let mode = old?[.posixPermissions] { try? files.setAttributes([.posixPermissions: mode], ofItemAtPath: staging.path) }
             guard rename(staging.path, target.path) == 0 else { throw ControlError("无法写入 \(target.path)：\(String(cString: strerror(errno)))") }
         }
-        if command.command == .record { try? files.removeItem(at: source) }   // 录屏是临时文件；截图留在历史里
+        temporary?.removeIfUnchanged(path)   // 录屏是临时文件；同路径替换后的成片必须保留
         return target
     }
 }

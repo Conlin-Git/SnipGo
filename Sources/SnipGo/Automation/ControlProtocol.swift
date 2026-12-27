@@ -60,6 +60,25 @@ struct ControlError: LocalizedError {
     init(_ message: String) { errorDescription = message }
 }
 
+/// 清理临时文件时核对目录项本身。用户可能已经把别的文件放到了原处。
+struct ControlFileIdentity: Equatable, Sendable {
+    private let device: dev_t
+    private let inode: ino_t
+    let isSocket: Bool
+
+    init?(_ path: String) {
+        var info = stat()
+        guard lstat(path, &info) == 0 else { return nil }
+        device = info.st_dev
+        inode = info.st_ino
+        isSocket = (info.st_mode & S_IFMT) == S_IFSOCK
+    }
+
+    func removeIfUnchanged(_ path: String) {
+        if Self(path) == self { unlink(path) }
+    }
+}
+
 /// 本机套接字，只有当前用户能连接
 enum ControlSocket {
     static var path: String {
@@ -92,12 +111,14 @@ enum ControlSocket {
     /// 读到换行为止；对方关闭或超出上限时返回 nil
     static func readLine(_ fd: Int32, limit: Int = 4_000_000) -> Data? {
         var data = Data(), chunk = [UInt8](repeating: 0, count: 65_536)
-        while data.count < limit {
+        while data.count <= limit {
             let n = read(fd, &chunk, chunk.count)
             if n < 0, errno == EINTR { continue }
             guard n > 0 else { return nil }
-            data.append(contentsOf: chunk[..<n])
-            if let end = data.firstIndex(of: 10) { return data[..<end] }
+            let end = chunk[..<n].firstIndex(of: 10) ?? n
+            guard end <= limit - data.count else { return nil }
+            data.append(contentsOf: chunk[..<end])
+            if end < n { return data }
         }
         return nil
     }

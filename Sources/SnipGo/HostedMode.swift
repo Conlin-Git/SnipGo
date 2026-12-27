@@ -24,6 +24,7 @@ enum HostedMode {
         case SettingsKey.allowsAutomation: ControlServer.shared.refresh()
         case SettingsKey.recordShowKeys: if AppSettings.recordShowKeys { KeystrokeOverlay.requestAccess() }
         case SettingsKey.saveDirectory: SaveLocationGuide.markConfirmed()
+        case "recentLimit": RecentCaptures.shared.applyLimit()
         case SettingsKey.filePrefix:
             let raw = defaults.string(forKey: key) ?? "", clean = AppSettings.safePrefix(raw)
             if clean != raw { defaults.set(clean, forKey: key) }

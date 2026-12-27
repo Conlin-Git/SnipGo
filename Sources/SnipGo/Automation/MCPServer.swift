@@ -102,9 +102,17 @@ final class MCPServer {
         return found.first ?? .screen(nil)
     }
 
-    private func path(_ arguments: [String: Any]) throws -> String? {
+    private func path(_ arguments: [String: Any], extensions: [String]) throws -> String? {
         guard let path = try Self.value(arguments, "save_to", "文字", { $0 as? String }) else { return nil }
-        guard path.hasPrefix("/") || path.hasPrefix("~") else { throw ControlError("save_to 要写绝对路径。") }
+        guard path.hasPrefix("/") || path == "~" || path.hasPrefix("~/") else { throw ControlError("save_to 要写绝对路径。") }
+        try CommandLineTool.checkOutput(path)
+        let target = URL(fileURLWithPath: (path as NSString).expandingTildeInPath)
+        var folder: ObjCBool = false
+        if !FileManager.default.fileExists(atPath: target.path, isDirectory: &folder) || !folder.boolValue {
+            guard extensions.contains(target.pathExtension.lowercased()) else {
+                throw ControlError("save_to 要以 .\(extensions.joined(separator: " 或 .")) 结尾。")
+            }
+        }
         return path
     }
 
@@ -114,7 +122,7 @@ final class MCPServer {
         case "list_windows":
             return [text(try CommandLineTool.json(try send(ControlRequest(command: .windows)).windows ?? []))]
         case "take_screenshot":
-            let output = try path(arguments), request = ControlRequest(command: .capture, target: try target(arguments))
+            let output = try path(arguments, extensions: ["png"]), request = ControlRequest(command: .capture, target: try target(arguments))
             try request.validate()
             let reply = try send(request)
             guard let file = reply.path, let image = Self.shrink(URL(fileURLWithPath: file)) else { throw ControlError("读不到截图。") }
@@ -122,7 +130,8 @@ final class MCPServer {
             if let output { note += "，已保存到 \(try CommandLineTool.deliver(reply, to: output, command: request).path)" }
             return [["type": "image", "data": image.base64EncodedString(), "mimeType": "image/png"], text(note)]
         case "record_screen":
-            guard let seconds = try Self.value(arguments, "seconds", "数字", { Self.number($0)?.doubleValue }), let output = try path(arguments) else { throw ControlError("要填 seconds 和 save_to。") }
+            guard let seconds = try Self.value(arguments, "seconds", "数字", { Self.number($0)?.doubleValue }),
+                  let output = try path(arguments, extensions: ["mp4", "gif"]) else { throw ControlError("要填 seconds 和 save_to。") }
             let microphone = try Self.value(arguments, "microphone", " true 或 false", { Self.isBool($0) ? $0 as? Bool : nil })
             let request = ControlRequest(command: .record, target: try target(arguments), seconds: seconds, microphone: microphone, gif: output.lowercased().hasSuffix(".gif"))
             try request.validate()

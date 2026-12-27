@@ -108,23 +108,34 @@ final class PinWindow: NSPanel {
         setZoom(zoom * factor, anchor: anchor)
     }
 
-    func addToHistory(_ edit: EditSource? = nil) {
+    @discardableResult
+    func addToHistory(_ edit: EditSource? = nil) -> Task<CaptureFile?, Never> {
         let image = self.image
         let size = baseSize
-        preparingFile = Task { [weak self] in
-            let file = try? await ImageOutput.prepare(image, pointSize: size)
-            self?.preparingFile = nil
-            guard let self, self.isVisible, let file else { return nil }
+        // 在派发任务前取得当前批次。清空历史后，旧批次的结果不能再写回截图与编辑底图。
+        let pending = RecentCaptures.shared.pendingPins
+        let task = Task<CaptureFile?, Never> { [weak self] in
+            defer { self?.preparingFile = nil }
+            guard let file = try? await ImageOutput.prepare(image, pointSize: size, pendingPins: pending),
+                  pending.finish(file.url), let self, self.isVisible else { return nil }
             self.captureFile = file
             RecentCaptures.shared.add(file, edit: edit)
             return file
         }
+        preparingFile = task
+        return task
     }
 
-    /// 历史里已有的文件。没有时返回 nil，由复制和保存直接编码，不必先写一份临时文件再删掉
-    private func preparedFile() async -> CaptureFile? {
-        if let captureFile { return captureFile }
-        return await preparingFile?.value
+    /// 只在交付普通截图时按设置缩小。钉图和历史保留原像素，不能用原尺寸的缓存覆盖缩小后的结果。
+    private func output() async -> (CGImage, CaptureFile?) {
+        if !lossless, AppSettings.saveAt1x {
+            let scaled = await Task.detached(priority: .userInitiated) { [image, baseSize] in
+                CaptureCoordinator.scaled(image, size: baseSize)
+            }.value
+            if scaled !== image { return (scaled, nil) }
+        }
+        if let captureFile { return (image, captureFile) }
+        return (image, await preparingFile?.value)
     }
 
     func copyImage() {
@@ -133,8 +144,8 @@ final class PinWindow: NSPanel {
         Task {
             defer { outputInProgress = false }
             do {
-                let file = await preparedFile()
-                try await ImageOutput.copy(image, pointSize: baseSize, prepared: file)
+                let (picture, file) = await output()
+                try await ImageOutput.copy(picture, pointSize: baseSize, prepared: file)
                 ImageOutput.playCaptureSound()
             } catch {
                 CaptureCoordinator.showError("复制失败", error, level: .screenSaver)
@@ -149,15 +160,21 @@ final class PinWindow: NSPanel {
             defer { outputInProgress = false }
             SaveLocationGuide.runIfNeeded()
             do {
-                let file = await preparedFile()
-                let url = try await ImageOutput.save(image, pointSize: baseSize, prepared: file,
-                                                     format: lossless ? .png : AppSettings.imageFormat)
+                let url = try await saveOutput()
                 ImageOutput.playCaptureSound()
                 NSWorkspace.shared.activateFileViewerSelecting([url])
             } catch {
                 CaptureCoordinator.showError("保存失败", error, level: .screenSaver)
             }
         }
+    }
+
+    func saveOutput() async throws -> URL {
+        let (picture, file) = await output()
+        let url = try await ImageOutput.save(picture, pointSize: baseSize, prepared: file,
+                                             format: lossless ? .png : AppSettings.imageFormat)
+        SavedCopy.apply(url, to: ImageOutput.pasteboard)
+        return url
     }
 
     func closePin() {

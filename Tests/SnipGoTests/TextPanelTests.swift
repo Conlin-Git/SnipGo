@@ -152,6 +152,47 @@ final class TextPanelTests: XCTestCase {
         XCTAssertEqual(shown, [true, false, true], "换回来后照常覆盖")
     }
 
+    func testEditingTranslationUpdatesCoverAndDiscardsUnmappableLayout() throws {
+        let saved = AppSettings.defaults.object(forKey: SettingsKey.translationCovers)
+        defer { AppSettings.defaults.set(saved, forKey: SettingsKey.translationCovers) }
+        // 使用真实卡片模型，注入合成的已翻译段落，不请求系统翻译会话。
+        let model = TextPanelModel(image: Self.image([]), translate: false)
+        var shown: [RecognizedText.Unit]?
+        model.covers = true
+        model.onCover = { shown = $0 }
+        let rect = TextBounds(minX: 5, minY: 5, maxX: 95, maxY: 25)
+        model.applyTranslation([.init(lead: "", text: "取消", lines: [rect])], translated: [0])
+        let original = try XCTUnwrap(shown?.first)
+        XCTAssertFalse(original.lines.isEmpty)
+
+        model.translatedText = "修改后的译文"
+        XCTAssertEqual(shown?.first?.text, model.translatedText)
+        XCTAssertEqual(shown?.first?.lines, original.lines)
+        model.covers = false
+        XCTAssertNil(shown)
+        model.translatedText = "再次修改"
+        XCTAssertNil(shown)
+        model.covers = true
+        XCTAssertEqual(shown?.first?.text, "再次修改")
+
+        model.translatedText = "第一行\n第二行"
+        XCTAssertNil(shown)
+        XCTAssertFalse(model.canCover)
+        model.translatedText = "恢复成一行"
+        XCTAssertEqual(shown?.first?.text, "恢复成一行")
+        model.translatedText = ""
+        XCTAssertNil(shown)
+        XCTAssertTrue(model.translatedUnits.isEmpty)
+
+        model.applyTranslation([.init(lead: "", text: "保留原文", lines: [rect]),
+                                .init(lead: "  ", text: "左", lines: [rect]),
+                                .init(lead: "\n\n", text: "右", lines: [rect])], translated: [1, 2])
+        model.translatedText = "保留原文  上一页\n\n下一页"
+        XCTAssertEqual(shown?.map(\.text), ["上一页", "下一页"])
+        model.translatedText = "保留原文 上一页\n\n下一页"
+        XCTAssertNil(shown)
+    }
+
     /// 文字很多的长截图排版要几秒，界面不能跟着停住
     func testLongTextIsLaidOutOffTheMainThread() async {
         var fragments: [TextFragment] = []

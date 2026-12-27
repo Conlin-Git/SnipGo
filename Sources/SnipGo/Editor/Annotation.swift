@@ -501,6 +501,59 @@ enum AnnotationRenderer {
         let texture: (AnnotationTool) -> CGImage?
         /// 用周围颜色填平某个区域后的画面
         var patch: (CGRect) -> (image: CGImage, isDraft: Bool)? = { _ in nil }
+        /// 编辑器中冻结图和标注分层显示，透明打码像素应透出画布背景。导出时为 nil，保留透明度。
+        var previewBackground: CGColor?
+        /// 放大镜跨屏时，采样点可能在另一块屏幕。
+        var neighbors: [Base] = []
+    }
+
+    /// 取样底图只受实心遮挡的可见轮廓、颜色和顺序影响，移动或剪切后不能复用之前的纹理。
+    struct Cover: Equatable {
+        let path: CGPath
+        let color: CGColor
+
+        init?(_ item: Annotation) {
+            guard item.isFilled else { return nil }
+            let outline = CGMutablePath()
+            outline.addPath(item.fillPath, transform: item.spin ?? .identity)
+            path = outline
+            color = item.color.cgColor
+        }
+    }
+
+    /// 插值、模糊、马赛克和擦除都只能接触选区里的像素。先裁切再合入实心遮挡，
+    /// 防止被挡住的颜色通过滤镜或擦除边界的取样扩散到遮挡外。
+    static func samplingImage(_ image: CGImage, in frame: CGRect, selection: CGRect, covers: [Cover]) -> (CGImage, CGRect)? {
+        let visible = frame.intersection(selection)
+        guard !visible.isEmpty else { return nil }
+        let sx = CGFloat(image.width) / frame.width, sy = CGFloat(image.height) / frame.height
+        // 跨不同像素密度的屏幕时仅取整颗像素，容忍历史图缩放产生的浮点误差。
+        let left = ceil((visible.minX - frame.minX) * sx - 1e-7)
+        let right = floor((visible.maxX - frame.minX) * sx + 1e-7)
+        let top = ceil((frame.maxY - visible.maxY) * sy - 1e-7)
+        let bottom = floor((frame.maxY - visible.minY) * sy + 1e-7)
+        guard left < right, top < bottom else { return nil }
+        let pixels = CGRect(x: left, y: top, width: right - left, height: bottom - top)
+        let rect = CGRect(x: frame.minX + left / sx, y: frame.maxY - bottom / sy, width: pixels.width / sx, height: pixels.height / sy)
+        let full = pixels.width == CGFloat(image.width) && pixels.height == CGFloat(image.height)
+        guard let part = full ? image : image.cropping(to: pixels) else { return nil }
+        let fills = covers.filter { $0.path.boundingBoxOfPath.intersects(rect) }
+        guard !fills.isEmpty else { return (part, rect) }
+        let info = CGImageAlphaInfo.premultipliedLast.rawValue
+        guard let ctx = CGContext(data: nil, width: part.width, height: part.height, bitsPerComponent: 8, bytesPerRow: 0,
+                                  space: textureColorSpace(image), bitmapInfo: info)
+            ?? CGContext(data: nil, width: part.width, height: part.height, bitsPerComponent: 8, bytesPerRow: 0,
+                         space: CGColorSpace(name: CGColorSpace.sRGB)!, bitmapInfo: info) else { return nil }
+        ctx.interpolationQuality = .none
+        ctx.draw(part, in: CGRect(origin: .zero, size: pixels.size))
+        ctx.scaleBy(x: sx, y: sy)
+        ctx.translateBy(x: -rect.minX, y: -rect.minY)
+        for fill in fills {
+            ctx.setFillColor(fill.color)
+            ctx.addPath(fill.path)
+            ctx.fillPath()
+        }
+        return ctx.makeImage().map { ($0, rect) }
     }
 
     /// 按先后顺序绘制全部标注
@@ -509,13 +562,15 @@ enum AnnotationRenderer {
         let lights = list.filter { $0.tool == .spotlight }
         let position = max(list.firstIndex { $0.tool == .spotlight } ?? -1, list.lastIndex { $0.tool.hides } ?? -1)
         let masks = list.filter(\.coversSource)
+        var fills: [Annotation] = []
         for (i, a) in list.enumerated() {
-            if a.tool != .spotlight { draw(a, in: ctx, masks: masks, base: base) }
+            if a.tool != .spotlight { draw(a, in: ctx, masks: masks, base: base, priorFills: fills) }
+            if a.isFilled { fills.append(a) }
             if i == position, !lights.isEmpty { drawSpotlights(lights, in: ctx, selection: selection) }
         }
     }
 
-    private static func draw(_ a: Annotation, in ctx: CGContext, masks: [Annotation], base: Base) {
+    private static func draw(_ a: Annotation, in ctx: CGContext, masks: [Annotation], base: Base, priorFills: [Annotation] = []) {
         ctx.saveGState()
         defer { ctx.restoreGState() }
         if let spin = a.spin { ctx.concatenate(spin) }
@@ -558,26 +613,64 @@ enum AnnotationRenderer {
             if a.tool == .highlighter { ctx.setAlpha(0.36) }
             ctx.addPath(smoothPath(a.points))
             ctx.strokePath()
-        case .mosaic where a.isErase:
-            let area = rect(p0, p1)
-            // 透明补丁也要替换底图像素。整图擦除取不到边缘时用实心遮挡兜底。
-            ctx.setBlendMode(.copy)
-            guard let patch = base.patch(area) else { ctx.setFillColor(CGColor(gray: 0, alpha: 1)); ctx.fill(area); return }
-            ctx.interpolationQuality = patch.isDraft ? .medium : .none
-            ctx.draw(patch.image, in: area)
         case .mosaic, .blur:
+            let area = rect(p0, p1)
             if a.isArea {
-                ctx.clip(to: rect(p0, p1))
+                ctx.clip(to: area)
             } else {
                 ctx.addPath(smoothPath(a.points))
                 ctx.setLineWidth(a.width)
                 ctx.replacePathWithStrokedPath()
                 ctx.clip()
             }
+            let clip = ctx.boundingBoxOfClipPath
+            guard !clip.isEmpty else { return }
+            let fills = priorFills.filter { ($0.spin.map($0.frameBox.applying) ?? $0.frameBox).intersects(clip) }
+            // 笔迹和半像素边缘带抗锯齿。先在同一层合成取样和色块，最后只裁一次。
+            let extent = ctx.convertToUserSpace(ctx.convertToDeviceSpace(clip).integral)
+            // 跨屏取样缺少边缘像素时，兜底色与补丁也要合成后再统一裁剪。
+            let needsFallback = !base.rect.contains(clip)
+            let grouped = needsFallback || !fills.isEmpty || base.previewBackground != nil
             ctx.setBlendMode(.copy)
-            guard let texture = base.texture(a.tool) else { ctx.setFillColor(CGColor(gray: 0, alpha: 1)); ctx.fill(base.rect); return }
-            ctx.interpolationQuality = a.tool == .blur ? .high : .none
-            ctx.draw(texture, in: base.rect)
+            if grouped { ctx.beginTransparencyLayer(in: extent, auxiliaryInfo: nil) }
+            if let background = base.previewBackground {
+                ctx.setFillColor(background)
+                ctx.fill(extent)
+            }
+            // 混合倍率跨屏裁剪可能在选区边缘舍去不足一颗的源像素。遮挡覆盖到这些
+            // 窄条时必须兜底，不能让已舍去的像素直接从底图透出来。
+            if needsFallback {
+                ctx.saveGState()
+                ctx.setShouldAntialias(false)
+                ctx.addRect(clip)
+                ctx.addRect(base.rect)
+                ctx.clip(using: .evenOdd)
+                ctx.setFillColor(CGColor(gray: 0, alpha: 1))
+                ctx.fill(clip)
+                ctx.restoreGState()
+            }
+            if a.isErase {
+                // 整图擦除取不到边缘时用实心遮挡兜底。
+                if let patch = base.patch(area) {
+                    ctx.interpolationQuality = patch.isDraft ? .medium : .none
+                    // 擦除框已在外层裁过。补丁铺满边缘的整颗像素，否则 .copy 会把半透明边写回不透明底图。
+                    let pixels = ctx.convertToDeviceSpace(area.intersection(base.rect)).integral
+                    ctx.draw(patch.image, in: ctx.convertToUserSpace(pixels))
+                } else {
+                    ctx.setFillColor(CGColor(gray: 0, alpha: 1))
+                    ctx.fill(extent)
+                }
+            } else if let texture = base.texture(a.tool) {
+                ctx.interpolationQuality = a.tool == .blur ? .high : .none
+                ctx.draw(texture, in: base.rect)
+            } else {
+                ctx.setFillColor(CGColor(gray: 0, alpha: 1))
+                ctx.fill(extent)
+            }
+            // 擦除、模糊和马赛克都从原图取样，不能用它们替换已经完全遮住的内容。
+            // 只补回本次取样涉及的部分，保留外面的文字、描边等标注。
+            for fill in fills { draw(fill, in: ctx, masks: [], base: base) }
+            if grouped { ctx.endTransparencyLayer() }
         case .step:
             if var arrow = a.pointerArrow {
                 arrow.color = stepColor(a)
@@ -630,13 +723,38 @@ enum AnnotationRenderer {
         ctx.saveGState()
         ctx.addEllipse(in: box)
         ctx.clip()
+        guard !ctx.boundingBoxOfClipPath.isEmpty else { ctx.restoreGState(); return }
         ctx.translateBy(x: box.midX, y: box.midY)
         ctx.scaleBy(x: a.width, y: a.width)
         ctx.translateBy(x: -box.midX, y: -box.midY)
         ctx.interpolationQuality = .high
-        ctx.draw(base.image, in: base.rect)
-        if let overlay = base.overlay { ctx.draw(overlay.image, in: overlay.rect) }
-        for mask in masks { draw(mask, in: ctx, masks: [], base: base) }
+        let sample = ctx.boundingBoxOfClipPath
+        for source in [base] + base.neighbors {
+            let valid = sample.intersection(source.rect)
+            guard !valid.isEmpty else { continue }
+            ctx.saveGState()
+            // 镜心被裁掉或跨屏有间隙时，只有仍有来源的区域可以替换原像素。
+            // 先裁剪再开透明层，避免无来源处被整层的灰色背景或透明像素覆盖。
+            // 相邻屏幕的分界可能落在半个目标像素上，两边各裁一次会让接缝半透明。
+            // 仅矩形分块关闭抗锯齿，保留镜框与标注的平滑边缘。
+            ctx.setShouldAntialias(false)
+            ctx.clip(to: source.rect)
+            ctx.setBlendMode(.copy)
+            let grouped = !masks.isEmpty || source.previewBackground != nil || source.overlay != nil
+            let extent = ctx.convertToUserSpace(ctx.convertToDeviceSpace(valid).integral)
+            if grouped { ctx.beginTransparencyLayer(in: extent, auxiliaryInfo: nil) }
+            if let background = source.previewBackground {
+                ctx.setFillColor(background)
+                ctx.fill(valid)
+            }
+            ctx.draw(source.image, in: source.rect)
+            ctx.setShouldAntialias(true)
+            if let overlay = source.overlay { ctx.draw(overlay.image, in: overlay.rect) }
+            // masks 只含实心色块和打码，不含放大镜。
+            if !masks.isEmpty { draw(masks, in: ctx, selection: sample, base: source) }
+            if grouped { ctx.endTransparencyLayer() }
+            ctx.restoreGState()
+        }
         ctx.restoreGState()
         ctx.setLineWidth(3)
         ctx.setShadow(offset: .zero, blur: 6, color: CGColor(gray: 0, alpha: 0.5))
