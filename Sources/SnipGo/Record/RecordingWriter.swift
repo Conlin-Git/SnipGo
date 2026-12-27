@@ -73,6 +73,8 @@ final class RecordingWriter: NSObject, SCStreamOutput, @unchecked Sendable {
     private var releaseClick: DispatchWorkItem?
     /// 录制时画的标注，叠在画面上；版本号用来判断最新的有没有写进视频
     private var overlay: CIImage?
+    /// 暂停时的修改等继续录制才生效，直接停止时仍用暂停前的标注补最后一帧。
+    private var pausedOverlay: CIImage?
     private var overlayVersion = 0, drawnVersion = 0
     private var pauseStart: CMTime?
     private var skipped = CMTime.zero
@@ -158,12 +160,15 @@ final class RecordingWriter: NSObject, SCStreamOutput, @unchecked Sendable {
             guard !closing else { return }
             if paused {
                 pauseStart = time
+                pausedOverlay = overlay
                 releaseClick?.cancel()
                 pointer?.update(nil)
             } else if let start = pauseStart {
                 skipped = skipped + (time - start)
                 pauseStart = nil
                 resumeTime = time
+                overlay = pausedOverlay
+                pausedOverlay = nil
                 if let screen = pausedScreen {
                     pausedScreen = nil
                     screenStatus = .complete
@@ -273,7 +278,7 @@ final class RecordingWriter: NSObject, SCStreamOutput, @unchecked Sendable {
 
     func setOverlay(_ image: CIImage?) {
         queue.async { [self] in
-            overlay = image
+            if pauseStart == nil { overlay = image } else { pausedOverlay = image }
             overlayVersion += 1
             flushOverlay()
         }

@@ -62,7 +62,7 @@ struct StripCut: Equatable {
 
     /// 标注跟着内容挪；完全在剪掉范围里的不要了
     func shift(_ list: [Annotation]) -> [Annotation] {
-        list.compactMap { item in
+        var kept: [Annotation] = list.compactMap { item in
             func value(_ p: CGPoint) -> CGFloat { rows ? p.y : p.x }
             guard !(item.points.allSatisfy { value($0) > low && value($0) < high } && staysInside(item)) else { return nil }
             var moved = item
@@ -79,6 +79,8 @@ struct StripCut: Equatable {
             default: return moved
             }
         }
+        if kept.count != list.count { CaptureCanvas.renumber(&kept) }
+        return kept
     }
 }
 

@@ -1507,9 +1507,11 @@ final class SelectionView: NSView {
     /// 把译文盖在原图上；传 nil 恢复原文
     private func cover(_ units: [RecognizedText.Unit]?, on image: CGImage, at rect: CGRect) {
         guard let units else { canvas.translation = nil; return }
-        Task { [weak self] in
+        Task { [weak self, weak card = textCard] in
             let layer = await Task.detached(priority: .userInitiated) { TranslationOverlay.render(units, on: image) }.value
-            guard let self, let layer, self.selection == rect, self.textCard?.model.covers == true else { return }
+            // 渲染期间卡片可能已关闭、重新打开，或者同一选区已经换了一份译文。
+            guard let self, let layer, self.selection == rect, let card, self.textCard === card,
+                  card.model.covers, card.model.translatedUnits == units else { return }
             self.canvas.translation = (rect, layer)
         }
     }
@@ -1587,6 +1589,7 @@ final class SelectionView: NSView {
     func closeTextCard() {
         guard let card = textCard else { return }
         let hadFocus = card.containsFirstResponder
+        card.model.onCover = nil   // 仍在翻译的旧卡片不能再撤下或覆盖后续译文
         card.removeFromSuperview()
         textCard = nil
         liveText?.removeFromSuperview()
@@ -2009,11 +2012,12 @@ final class SelectionView: NSView {
         ctx.interpolationQuality = .high
         ctx.setShouldAntialias(true)
         if translated, let translation = canvas.translation { ctx.draw(translation.image, in: translation.rect) }
-        for v in parts where annotated {
+        let marks = annotated ? canvas.outputAnnotations : []
+        for v in parts where !marks.isEmpty {
             // 马赛克、放大镜的底图按屏取用，逐屏裁剪绘制
             ctx.saveGState()
             if parts.count > 1 { ctx.clip(to: v.bounds) }
-            v.draw(canvas.visibleAnnotations, in: ctx, selection: sel, exact: true)
+            v.draw(marks, in: ctx, selection: sel, exact: true)
             ctx.restoreGState()
         }
         return ctx.makeImage()

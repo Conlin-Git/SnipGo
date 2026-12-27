@@ -91,7 +91,8 @@ public struct RecognizedText: Equatable, Sendable {
     static func contentLines(_ text: String) -> (lines: [String], blankBefore: [Bool]) {
         var lines: [String] = [], blankBefore: [Bool] = []
         var blank = false
-        for raw in text.components(separatedBy: .newlines) {
+        // 按字符分行，粘贴的 CRLF 是一次换行，不应额外分段。
+        for raw in text.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline) {
             let line = raw.trimmingCharacters(in: .whitespaces)
             if line.isEmpty { blank = true; continue }
             lines.append(line)

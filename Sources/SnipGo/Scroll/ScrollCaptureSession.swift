@@ -195,10 +195,11 @@ final class ScrollCaptureSession {
         processor.previewScale = min(1, 220 / selection.width)
         processor.sidewaysScale = min(1, 140 / selection.height)
         processor.onHorizontal = { [weak self] in
-            self?.horizontal = true
-            self?.displayedHeight = 0   // 总长改从选区宽度算起，和之前的高度没有可比性
-            self?.autoScroller.horizontal = true
-            self?.showHint("正在横向拼接，继续左右滚动即可")
+            guard let self, !self.finished else { return }
+            self.horizontal = true
+            self.displayedHeight = 0   // 总长改从选区宽度算起，和之前的高度没有可比性
+            self.autoScroller.confirmDirection(horizontal: true)
+            self.showHint("正在横向拼接，继续左右滚动即可")
         }
         processor.previewMaxHeight = snapshot.screen.visibleFrame.height * scale
         processor.onResult = { [weak self] result, total in self?.updateStatus(result, total: total) }
@@ -267,6 +268,7 @@ final class ScrollCaptureSession {
             autoScroller.missedFrames = missedFrames
             if missedFrames == 4 { showHint(horizontal ? "请稍往回滚，回到上一段内容" : "请稍向上回滚，回到上一段内容") }
         default:
+            if case .appended = result { autoScroller.confirmDirection(horizontal: horizontal) }
             missedFrames = 0
             autoScroller.missedFrames = 0
             hintPanel?.orderOut(nil)

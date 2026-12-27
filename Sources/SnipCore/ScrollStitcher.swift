@@ -48,6 +48,8 @@ public final class ScrollStitcher: @unchecked Sendable {
     private var strips: [CGImage] = []
     private var footer: CGImage?
     private var last: Features?
+    // 页面回弹、来回滚动时，旧画面可能与下一个表单完全对齐。只记近期帧的行特征摘要，不保留整帧。
+    private var recentFrames: [Int] = []
     private var stripRows = 0
     private var looseStrips = 0
     private var rejected = 0
@@ -86,6 +88,11 @@ public final class ScrollStitcher: @unchecked Sendable {
         guard head == nil || (frame.width == frameWidth && frame.height == frameHeight) else { return .rejected }
 
         let feats = Self.extract(frame, detailThreshold: detailThreshold)
+        let fingerprint = feats.values.withUnsafeBytes { bytes in
+            var hasher = Hasher()
+            hasher.combine(bytes: bytes)
+            return hasher.finalize()
+        }
         guard let prev = last, head != nil else {
             // 预算计入条带与完整合成画布，以及首帧里与吸底条带重复的行。
             let rowBytes = ((frame.width * 4 + 63) / 64) * 64
@@ -99,16 +106,20 @@ public final class ScrollStitcher: @unchecked Sendable {
             frameHeight = frame.height
             heightLimit = height
             last = feats
+            recentFrames.append(fingerprint)
             return firstRows == height ? .limitReached : .first
         }
 
         let H = frameHeight
         var top = fixedTop, bottom = fixedBottom
+        // 停在原处或回到最后一次接上的位置时，不要再从重复的表单中找另一处重叠。
+        if (0..<H).allSatisfy({ rowDiff(prev, $0, feats, $0) < rowThreshold }) {
+            isStill = true
+            rejected = 0
+            return .unchanged
+        }
+        guard !recentFrames.contains(fingerprint) else { return .rejected }
         if stripRows == 0 {
-            // 完全相同 → 没滚动
-            var same = true
-            for i in 0..<H where rowDiff(prev, i, feats, i) >= rowThreshold { same = false; break }
-            if same { isStill = true; return .unchanged }
             (top, bottom) = detectFixed(prev, feats)
         }
 
@@ -119,11 +130,21 @@ public final class ScrollStitcher: @unchecked Sendable {
                 (top, bottom) = candidate
             }
         }
-        var offset = findOffset(prev, feats, top: top, bottom: bottom)
-        if offset == nil {
-            offset = contentOffset(prev, feats, top: top, bottom: bottom)
+        let rowOffset = findOffset(prev, feats, top: top, bottom: bottom)
+        let offset: Int?
+        // 固定指针、悬浮按钮会破坏真实的整行匹配，远处相同的输入框却可能逐行对齐。
+        // 位移超过可滚区域的三分之一时也要用变化的内容核对正反两个方向。
+        if let rowOffset, rowOffset <= (H - top - bottom) / 3 {
+            offset = rowOffset
+        } else if let rowOffset, rowOffset * 2 <= H - top - bottom,
+                  !prev.detail[(top + rowOffset)..<(H - bottom)].contains(true),
+                  !feats.detail[top..<(H - bottom - rowOffset)].contains(true) {
+            // 只有至少半屏留白且反向也找不到正文时才沿用最短空白拼接。短空白可能只是两个相似输入框。
+            offset = findOffset(feats, prev, top: top, bottom: bottom) == nil ? rowOffset : nil
+        } else {
+            offset = contentOffset(prev, feats, top: top, bottom: bottom, rowOffset: rowOffset)
             // 滚到一半才出现的吸顶、吸底栏会让整行对不上。认出来后按固定栏处理，否则吸底栏会跟着每一段重复拼进去
-            if let dy = offset, dy > 0, stripRows > 0, rejected < 2 {
+            if let dy = offset, dy > 0, dy != rowOffset, stripRows > 0, rejected < 2 {
                 let fixed = detectFixed(prev, feats)
                 if fixed.0 + fixed.1 <= H / 3 {
                     (top, bottom) = (max(top, fixed.0), max(bottom, fixed.1))
@@ -168,6 +189,8 @@ public final class ScrollStitcher: @unchecked Sendable {
             looseStrips = 0
         }
         last = feats
+        if recentFrames.count >= 32 { recentFrames.removeFirst() }
+        recentFrames.append(fingerprint)
         return totalHeight == heightLimit ? .limitReached : .appended(add)
     }
 
@@ -374,13 +397,22 @@ public final class ScrollStitcher: @unchecked Sendable {
     func detectFixed(_ a: Features, _ b: Features) -> (Int, Int) {
         let H = a.rows
         let cap = H / 3
+        // 宽表单只动了一个字或计数器时，整行平均亮度差很小。不能把这段正文当成固定栏。
+        func unchanged(_ y: Int) -> Bool {
+            guard rowDiff(a, y, b, y) < rowThreshold else { return false }
+            let start = y * Features.blocks
+            for i in (start + 1)..<(start + Features.blocks - 1) {
+                if abs(a.values[i] - b.values[i]) > 4 { return false }
+            }
+            return true
+        }
         var top = 0, topInfo = false
-        while top < cap, rowDiff(a, top, b, top) < rowThreshold {
+        while top < cap, unchanged(top) {
             if a.detail[top] { topInfo = true }
             top += 1
         }
         var bottom = 0, bottomInfo = false
-        while bottom < cap, rowDiff(a, H - 1 - bottom, b, H - 1 - bottom) < rowThreshold {
+        while bottom < cap, unchanged(H - 1 - bottom) {
             if a.detail[H - 1 - bottom] { bottomInfo = true }
             bottom += 1
         }
@@ -396,6 +428,7 @@ public final class ScrollStitcher: @unchecked Sendable {
         // 选择不匹配行最少的位移；相同时取匹配到的“有内容行”最多者
         var best: (dy: Int, mis: Int, score: Int)? = nil
         var ambiguous: [Int] = []
+        var exactMatches = 0
 
         for dy in 0...(band - minOverlap) {
             let overlap = band - dy
@@ -422,13 +455,24 @@ public final class ScrollStitcher: @unchecked Sendable {
             if score == 0 {
                 if mismatched == 0 { ambiguous.append(dy) }
             } else if score >= 3 {
+                if mismatched == 0 { exactMatches += 1 }
                 if let b = best, (mismatched > b.mis || (mismatched == b.mis && score <= b.score)) { continue }
                 if dy > 0, conflicts(prev, cur, dy: dy, from: start, to: end - dy) { continue }
                 best = (dy, mismatched, score)
             }
         }
 
-        if let best { return best.dy }
+        if let best {
+            // 完全等距的重复行可能有多个零误差解。若反向更短且也完全匹配，不能把回弹接成下一组。
+            if exactMatches > 1, best.dy > 1 {
+                for back in 1..<best.dy {
+                    if (start..<(end - back)).allSatisfy({ rowDiff(prev, $0, cur, $0 + back) < rowThreshold }) {
+                        return nil
+                    }
+                }
+            }
+            return best.dy
+        }
         // 重叠区全是空白：若当前帧带有新内容，取最小可行位移（压缩空白）
         if let dmin = ambiguous.first(where: { $0 > 0 }) {
             var curHasContent = false
@@ -458,7 +502,7 @@ public final class ScrollStitcher: @unchecked Sendable {
 
     /// 选区内含固定侧栏、悬浮控件或滚动条时，整行不一定能对齐。
     /// 只用在原位置发生变化、且上下有亮度细节的列块独立核对位移。
-    private func contentOffset(_ prev: Features, _ cur: Features, top: Int, bottom: Int) -> Int? {
+    private func contentOffset(_ prev: Features, _ cur: Features, top: Int, bottom: Int, rowOffset: Int?) -> Int? {
         let blocks = Features.blocks
         let end = cur.rows - bottom
         let band = end - top
@@ -486,6 +530,7 @@ public final class ScrollStitcher: @unchecked Sendable {
         // 反向也参与比较，防止回滚时拼上重复内容。
         let maxShift = band - max(8, band / 8)
         var bestShift = 0, bestCount = 0
+        var preciseShift = 0, preciseCount = 0
         var rates = [(dy: Int, matches: Int, available: Int)]()
         /// 能取到样本的范围
         func span(_ dy: Int) -> (lo: Int, hi: Int) { ((top + 2 + max(0, -dy)) * blocks, (end - 2 - max(0, dy)) * blocks) }
@@ -510,11 +555,20 @@ public final class ScrollStitcher: @unchecked Sendable {
             if available >= 12 { rates.append((dy, matches, available)) }
             // 至少六成样本同向移动，且分布在多列、跨越重叠画面的 1/5。
             // 按整帧计算跨度，避免局部动画两端的静止背景被误当成吸顶和吸底栏。
-            guard matches > bestCount, matches >= 12, matches * 5 >= available * 3,
-                  columns.nonzeroBitCount >= 3, last - first >= (cur.rows - abs(dy)) / 5 else { continue }
-            bestShift = dy
-            bestCount = matches
+            // 正文可能只有一行或一列。整行也对得上且样本全匹配时，至少一个方向要有足够的跨度。
+            let corroborated = dy == rowOffset && matches == available
+            let wide = columns.nonzeroBitCount >= 3, tall = last - first >= (cur.rows - abs(dy)) / 5
+            guard matches >= 12, matches * 5 >= available * 3,
+                  (wide && tall) || (corroborated && (wide || tall)) else { continue }
+            if matches > bestCount { bestShift = dy; bestCount = matches }
+            if matches > preciseCount, matches * 100 >= available * 98 {
+                preciseShift = dy
+                preciseCount = matches
+            }
         }
+        // 两组表单相隔一个固定距离。反向错开一组可能重叠更长、匹配点更多，
+        // 却对不上标题和编号。优先采用几乎全对且有足够样本的位移，保留其方向。
+        if preciseCount >= 24, preciseCount * 3 >= bestCount { bestShift = preciseShift }
         guard bestShift > 0, let best = rates.first(where: { $0.dy == bestShift }) else { return nil }
         // 表格里每行都有相同的字，错开整数行也有六到九成对得上，要再看几样，都不满足就不拼，由用户滚回去重接：
         // 几乎全对得上；明显好过别的位移；或者对不上的集中在一处（动画、视频），别处连着一大片都对得上。

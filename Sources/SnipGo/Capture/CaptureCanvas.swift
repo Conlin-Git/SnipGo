@@ -115,6 +115,12 @@ final class CaptureCanvas {
         return visible
     }
 
+    /// 按着鼠标也能按快捷键导出。成图和编辑记录都要带上正在移动的标注和还没松手的这一笔。
+    var outputAnnotations: [Annotation] {
+        guard let current, current.isMeaningful else { return visibleAnnotations }
+        return visibleAnnotations + [current]
+    }
+
     /// 各标注可以点中的范围
     var hitBounds: [CGRect] { preparedPaths.map(\.boundingBoxOfPath) }
     private var preparedPaths: [CGPath] {
@@ -229,7 +235,7 @@ final class CaptureCanvas {
     }
 
     /// 补上空缺的编号，先后不变；图层可能调过，不能按图层顺序编
-    static func renumber(_ list: inout [Annotation]) {
+    nonisolated static func renumber(_ list: inout [Annotation]) {
         let steps = list.indices.filter { list[$0].tool == .step }.sorted { (list[$0].number, $0) < (list[$1].number, $1) }
         for (i, index) in steps.enumerated() { list[index].number = i + 1 }
     }

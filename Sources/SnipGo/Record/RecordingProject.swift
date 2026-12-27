@@ -189,13 +189,15 @@ struct RecordingProject: Codable, Equatable, Sendable {
         var kept: [Clip] = []
         for clip in clips {
             var parts = [(clip.start, clip.end)]
-            for range in ranges {
+            for range in ranges where range.lowerBound < range.upperBound {
                 parts = parts.flatMap { a, b -> [(Double, Double)] in
                     guard range.upperBound > a, range.lowerBound < b else { return [(a, b)] }
                     return [(a, range.lowerBound), (range.upperBound, b)].filter { $0.1 > $0.0 }
                 }
             }
-            for (i, part) in parts.filter({ ($0.1 - $0.0) / clip.speed >= Self.minimum }).enumerated() {
+            // 加速后的片段可能已短于最小时长，未命中空闲区间时要原样保留。
+            let minimum = min(Self.minimum, clip.duration)
+            for (i, part) in parts.filter({ ($0.1 - $0.0) / clip.speed >= minimum }).enumerated() {
                 kept.append(Clip(id: i == 0 ? clip.id : UUID(), start: part.0, end: part.1, speed: clip.speed))
             }
         }
@@ -223,9 +225,10 @@ struct RecordingProject: Codable, Equatable, Sendable {
     /// 拖动片段的头或尾，source 为原录像时间；往外拖可以找回剪掉的内容
     mutating func trimClip(_ id: UUID, start: Double? = nil, end: Double? = nil) {
         guard let i = clips.firstIndex(where: { $0.id == id }) else { return }
-        let gap = Self.minimum * clips[i].speed
-        if let start { clips[i].start = min(max(start, 0), clips[i].end - gap) }
-        if let end { clips[i].end = max(min(end, length), clips[i].start + gap) }
+        // 已经很短的片段仍可往外拖，但不能为凑足最小时长自动扩大片段。
+        let gap = min(Self.minimum * clips[i].speed, clips[i].end - clips[i].start)
+        if let start { clips[i].start = max(0, min(start, clips[i].end - gap)) }
+        if let end { clips[i].end = min(length, max(end, clips[i].start + gap)) }
     }
 
     /// 在原录像的某一刻加一段缩放；与已有的缩放不重叠，放不下时返回 nil

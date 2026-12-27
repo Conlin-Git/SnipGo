@@ -201,12 +201,20 @@ final class TextPanelModel: ObservableObject {
 
     func startTranslation() {
         mode = .translate   // 识别还没结束时先切过去，识别完成后会自动开始翻译
-        guard !isRecognizing, hasText else { return }
+        guard !isRecognizing else { return }
         translationRun += 1
         let run = translationRun
+        sessionTask?.cancel()
         job = nil
         translateError = nil
         translateNotice = nil
+        // 原文删空时也要使旧请求失效，否则旧译文仍能被复制或盖到截图上。
+        guard hasText else {
+            isTranslating = false
+            sourceLanguage = nil
+            clearTranslation()
+            return
+        }
         // 原文可能被编辑过，重新拆分并判断语言
         let units = recognized.units(for: sourceText)
         let context = TextLanguage.Context(sourceText)

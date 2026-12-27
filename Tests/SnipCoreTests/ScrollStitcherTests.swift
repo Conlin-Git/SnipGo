@@ -311,6 +311,120 @@ final class ScrollStitcherTests: XCTestCase {
         }, 0, "没有重复或缺失的行")
     }
 
+    /// 重复的输入框和上传区，只有靠中间的标题不同。选区上还悬着一个不随页面动的指针。
+    private func form(_ offset: Int, height: Int = 420, pointer: Bool = true) -> Frame {
+        var data = [UInt32](repeating: 0xffffffff, count: W * height)
+        for y in 0..<height {
+            let row = (y + offset) % 260, section = (y + offset) / 260
+            let label = (182..<198).contains(row)
+            if row < 12 || (50..<62).contains(row) || (109..<122).contains(row) || (151..<166).contains(row) || label {
+                let end = label ? 88 + section * 20 : 238
+                for x in 22..<end where (x / 3 + row * 7 + x / 11 * row) % 7 < 4 {
+                    data[y * W + x] = 0xff454545
+                }
+            }
+            if pointer && (202..<223).contains(y) {
+                for x in 306..<322 { data[y * W + x] = 0xff101010 }
+            }
+        }
+        return Frame(width: W, height: height, pixels: data)
+    }
+
+    func testRepeatedFormWithStationaryPointerDoesNotLoop() throws {
+        let stitcher = ScrollStitcher()
+        XCTAssertEqual(stitcher.process(form(0)), .first)
+        for y in stride(from: 20, through: 780, by: 20) {
+            XCTAssertEqual(stitcher.process(form(y)), .appended(20), "第 \(y) 行不能多拼一组表单")
+            XCTAssertEqual(stitcher.process(form(y)), .unchanged)
+            XCTAssertEqual(stitcher.totalHeight, 420 + y)
+            _ = stitcher.preview(scale: 0.3, maxHeight: 900)
+        }
+        let output = try XCTUnwrap(stitcher.compose())
+        let expected = try XCTUnwrap(form(0, height: 1200).makeCGImage())
+        XCTAssertTrue(pixels(output) == pixels(expected), "标题、输入框和指针都应只出现一次")
+    }
+
+    func testScrollingBackOnRepeatedFormPreservesLastGoodFrame() throws {
+        for pointer in [true, false] {
+            let stitcher = ScrollStitcher()
+            XCTAssertEqual(stitcher.process(form(20, pointer: pointer)), .first)
+            for _ in 0..<4 {
+                XCTAssertEqual(stitcher.process(form(0, pointer: pointer)), .rejected)
+            }
+            XCTAssertEqual(stitcher.process(form(20, pointer: pointer)), .unchanged)
+            XCTAssertEqual(stitcher.process(form(40, pointer: pointer)), .appended(20))
+            XCTAssertEqual(stitcher.totalHeight, 440)
+        }
+    }
+
+    func testBouncingBetweenPreviouslyAcceptedViewsDoesNotAddRows() throws {
+        // 等距列表往回弹两个条目，与向下滚一个条目的重叠内容相同。
+        let page = makeContent(height: 300, seed: 314)
+        let repeated = page + page + page
+        func frame(_ y: Int) -> CGImageFrame {
+            CGImageFrame(image(rows(repeated, y, 480), height: 480))
+        }
+        let stitcher = ScrollStitcher()
+        XCTAssertEqual(stitcher.process(frame(0)), .first)
+        XCTAssertEqual(stitcher.process(frame(100)), .appended(100))
+        XCTAssertEqual(stitcher.process(frame(200)), .appended(100))
+        for _ in 0..<3 {
+            XCTAssertEqual(stitcher.process(frame(0)), .rejected)
+            XCTAssertEqual(stitcher.process(frame(100)), .rejected)
+            XCTAssertEqual(stitcher.process(frame(200)), .unchanged)
+        }
+        XCTAssertEqual(stitcher.process(frame(240)), .appended(40))
+        XCTAssertTrue(pixels(try XCTUnwrap(stitcher.compose())) == rows(repeated, 0, 720))
+    }
+
+    func testSmallMovingCountersAreNotStickyBars() {
+        let stitcher = ScrollStitcher()
+        var a = ScrollStitcher.Features(rows: 300, values: .init(repeating: 255, count: 300 * 32),
+                                       detail: .init(repeating: true, count: 300))
+        let b = a
+        for i in 0..<300 { a.values[i * 32 + 10] = 234 }
+        let fixed = stitcher.detectFixed(a, b)
+        XCTAssertEqual(fixed.0, 0)
+        XCTAssertEqual(fixed.1, 0)
+    }
+
+    func testFastScrollWithOnlyOneNarrowColumnOfContent() throws {
+        let height = 420, step = 160
+        var rng = LCG(s: 38)
+        var page = [UInt32](repeating: 0xffffffff, count: W * (height + step))
+        for y in 0..<(height + step) {
+            let value = UInt32(rng.next() % 180)
+            for x in 100..<124 { page[y * W + x] = 0xff000000 | value * 0x010101 }
+        }
+        let stitcher = ScrollStitcher()
+        let first = Frame(width: W, height: height, pixels: Array(page.prefix(W * height)))
+        let second = Frame(width: W, height: height, pixels: Array(page.suffix(W * height)))
+        XCTAssertEqual(stitcher.process(first), .first)
+        XCTAssertEqual(stitcher.process(second), .appended(step))
+        XCTAssertEqual(try XCTUnwrap(stitcher.compose()).height, height + step)
+    }
+
+    func testFirstBounceOnPeriodicRowsDoesNotAdvance() {
+        let block = makeContent(height: 120, seed: 903)
+        let page = Array(repeating: block, count: 5).flatMap { $0 }
+        let stitcher = ScrollStitcher()
+        XCTAssertEqual(stitcher.process(CGImageFrame(image(rows(page, 20, 480), height: 480))), .first)
+        XCTAssertEqual(stitcher.process(CGImageFrame(image(rows(page, 0, 480), height: 480))), .rejected)
+        XCTAssertEqual(stitcher.totalHeight, 480)
+    }
+
+    func testLargeBlankOverlapStillConnectsDifferentParagraphs() throws {
+        let a = rows(makeContent(height: 240, seed: 9), 10, 120)
+        let b = rows(makeContent(height: 240, seed: 11), 10, 120)
+        let blank = [UInt8](repeating: 255, count: W * 180 * 4)
+        let stitcher = ScrollStitcher()
+        XCTAssertEqual(stitcher.process(CGImageFrame(image(a + blank, height: 300))), .first)
+        _ = stitcher.process(CGImageFrame(image(blank + b, height: 300)))
+        let output = try XCTUnwrap(stitcher.compose())
+        XCTAssertGreaterThan(output.height, 300)
+        XCTAssertTrue(pixels(output).suffix(b.count).elementsEqual(b))
+    }
+
     // MARK: 滚到一半才出现的固定栏
 
     /// 每步滚动后取一帧；cover 决定那一帧顶部和底部盖着什么

@@ -88,6 +88,7 @@ final class RecordingEditorModel: ObservableObject {
     private func loadMedia() async {
         soundCount = (try? await asset.loadTracks(withMediaType: .audio))?.count ?? 0
         let generator = AVAssetImageGenerator(asset: asset)
+        generator.appliesPreferredTrackTransform = true
         generator.maximumSize = CGSize(width: 0, height: 96)
         generator.requestedTimeToleranceBefore = .positiveInfinity
         generator.requestedTimeToleranceAfter = .positiveInfinity

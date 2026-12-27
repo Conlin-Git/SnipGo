@@ -36,7 +36,7 @@ final class LiveWindowPin: NSObject {
     /// 初始大小不超过屏幕的四成，放在右下角
     static func initialFrame(for size: CGSize, on visible: CGRect) -> CGRect {
         let k = min(1, visible.width * 0.4 / size.width, visible.height * 0.4 / size.height)
-        let w = (size.width * k).rounded(), h = (size.height * k).rounded()
+        let w = max(1, (size.width * k).rounded()), h = max(1, (size.height * k).rounded())
         return CGRect(x: visible.maxX - w - 24, y: visible.minY + 24, width: w, height: h)
     }
 

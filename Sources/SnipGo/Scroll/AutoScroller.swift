@@ -29,6 +29,13 @@ final class AutoScroller {
     var reachedLimit = false
     /// 内容是横向滚动的；竖向一点也滚不动时也会自动改试横向
     var horizontal = false { didSet { guessing = false } }
+    /// 手动或自动已经接上第一段，再次启动时不能在页底误滚横向内容。
+    private var directionKnown = false
+
+    func confirmDirection(horizontal: Bool) {
+        self.horizontal = horizontal
+        directionKnown = true
+    }
     /// 自己改试横向，还没见到新内容
     private var guessing = false
     var onStop: ((Stop) -> Void)?
@@ -63,10 +70,20 @@ final class AutoScroller {
     }
 
     private func run() async {
+        // 工具栏先于采集流就绪。等首帧入图后再发滚轮事件，避免漏掉页面开头。
+        for _ in 0..<40 {
+            guard isRunning, !Task.isCancelled else { return }
+            if totalHeight > 0 || reachedLimit { break }
+            await environment.sleep(.milliseconds(50))
+        }
+        guard isRunning, !Task.isCancelled else { return }
+        if reachedLimit { finish(.limit); return }
+        guard totalHeight > 0 else { finish(.lost); return }
         var idle = 0
         let initial = totalHeight
         var triedSideways = horizontal || viewSize.width == 0
         while isRunning, !Task.isCancelled {
+            if reachedLimit { finish(.limit); return }
             guard environment.pointerInside() else {
                 await environment.sleep(.milliseconds(120))
                 continue
@@ -75,18 +92,24 @@ final class AutoScroller {
             // 拆成小步连续发送，采集到的画面是连续移动的
             let ticks = 8
             for _ in 0..<ticks {
-                guard isRunning, environment.pointerInside() else { break }
+                // 快速停止再启动时 isRunning 已经重新变为 true，旧任务必须检查自身取消状态。
+                guard isRunning, !Task.isCancelled else { return }
+                if reachedLimit { finish(.limit); return }
+                guard environment.pointerInside() else { break }
                 let distance = (step / CGFloat(ticks)).rounded(.up)
                 if horizontal { environment.scrollSideways(distance) } else { environment.scroll(distance) }
                 await environment.sleep(.milliseconds(16))
             }
             // 等拼接结果；网页懒加载时新内容会晚一点出来，越往后等得越久
             let patience = 12 + idle * 14
-            for _ in 0..<patience where totalHeight == before && isRunning && !reachedLimit {
+            for _ in 0..<patience {
+                guard isRunning, !Task.isCancelled else { return }
+                if totalHeight != before || reachedLimit { break }
                 await environment.sleep(.milliseconds(50))
             }
-            guard isRunning else { return }
+            guard isRunning, !Task.isCancelled else { return }
             if reachedLimit { finish(.limit); return }
+            if missedFrames >= 4 { finish(.lost); return }
             // 改成横向拼接后总长从选区宽度算起，可能比原来的高度小，变了就是有进展
             if totalHeight != before {
                 guessing = false
@@ -95,9 +118,8 @@ final class AutoScroller {
                 await environment.sleep(.milliseconds(40))
                 continue
             }
-            if missedFrames >= 4 { finish(.lost); return }
             idle += 1
-            if idle >= 2, !triedSideways, totalHeight == initial {
+            if idle >= 2, !triedSideways, !directionKnown, totalHeight == initial {
                 triedSideways = true
                 horizontal = true
                 guessing = true

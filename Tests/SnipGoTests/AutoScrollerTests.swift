@@ -91,6 +91,70 @@ final class AutoScrollerTests: XCTestCase {
         XCTAssertEqual(limit, .limit)
     }
 
+    func testWaitsForFirstFrameAndKeepsConfirmedDirectionAtBottom() async {
+        var sleeps = 0, down = 0, across = 0
+        weak var current: AutoScroller?
+        let scroller = AutoScroller(viewHeight: 400, viewWidth: 600, environment: .init(scroll: { _ in
+            XCTAssertGreaterThanOrEqual(sleeps, 3)
+            down += 1
+        }, scrollSideways: { _ in across += 1 }, pointerInside: { true }, sleep: { _ in
+            sleeps += 1
+            if sleeps == 3 { current?.totalHeight = 400 }
+            if sleeps == 4 {
+                current?.confirmDirection(horizontal: false)
+                current?.totalHeight = 430
+                current?.stop()
+                current?.start()
+            }
+            await Task.yield()
+        }))
+        current = scroller
+        let stopped = expectation(description: "已有竖向内容，停止再启动仍只纵向滚动")
+        scroller.onStop = { if $0 == .bottom { stopped.fulfill() } }
+        scroller.start()
+        await fulfillment(of: [stopped], timeout: 2)
+        XCTAssertGreaterThan(down, 0)
+        XCTAssertEqual(across, 0)
+    }
+
+    func testLimitStopsBeforeNextWheelEvent() async {
+        var sent = 0
+        weak var current: AutoScroller?
+        let scroller = AutoScroller(viewHeight: 400, environment: .init(scroll: { _ in
+            sent += 1
+            current?.reachedLimit = true
+        }, pointerInside: { true }, sleep: { _ in await Task.yield() }))
+        current = scroller
+        scroller.totalHeight = 400
+        let stopped = expectation(description: "达到长度上限后立即停止")
+        scroller.onStop = { reason in
+            XCTAssertEqual(reason, .limit)
+            stopped.fulfill()
+        }
+        scroller.start()
+        await fulfillment(of: [stopped], timeout: 2)
+        XCTAssertEqual(sent, 1)
+    }
+
+    func testRestartDoesNotResumeCancelledWheelEvents() async {
+        var sent = 0
+        weak var current: AutoScroller?
+        let scroller = AutoScroller(viewHeight: 400, environment: .init(scroll: { _ in
+            sent += 1
+            if sent == 1 {
+                current?.stop()
+                current?.start()
+            }
+        }, pointerInside: { true }, sleep: { _ in await Task.yield() }))
+        current = scroller
+        scroller.totalHeight = 400
+        let stopped = expectation(description: "新任务独立到底")
+        scroller.onStop = { if $0 == .bottom { stopped.fulfill() } }
+        scroller.start()
+        await fulfillment(of: [stopped], timeout: 2)
+        XCTAssertEqual(sent, 1 + 3 * 8)
+    }
+
     /// 竖着滚不动时改试横向。横向的总长从选区宽度算起，比原来的高度小也算有进展；横向也滚不动时下次仍从竖向开始
     func testSwitchingToSideways() async {
         func run(sideways: Int) async -> (reason: AutoScroller.Stop?, scroller: AutoScroller, steps: Int) {

@@ -134,6 +134,7 @@ final class LiveTranslationModel: ObservableObject {
     private func redo() {
         signature = []
         source = ""
+        layer = nil   // 暂停时不会再取帧，切换显示方式也要立刻撤掉旧图层
         revision += 1
         pending = nil
         delay = 0
@@ -213,7 +214,9 @@ final class LiveTranslationModel: ObservableObject {
         text = units.map { $0.lead + $0.text }.joined().trimmingCharacters(in: .whitespacesAndNewlines)
         if covers {
             let shown = done.sorted().map { units[$0] }.filter { !$0.lines.isEmpty }
-            layer = shown.isEmpty ? nil : await Task.detached(priority: .userInitiated) { TranslationOverlay.render(shown, on: image) }.value
+            let rendered = shown.isEmpty ? nil : await Task.detached(priority: .userInitiated) { TranslationOverlay.render(shown, on: image) }.value
+            guard !Task.isCancelled, revision == self.revision else { return }
+            layer = rendered
         } else { layer = nil }
     }
 

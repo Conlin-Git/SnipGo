@@ -424,7 +424,7 @@ final class CaptureCoordinator: SelectionViewDelegate {
     private func takeShot(_ view: SelectionView) -> Shot? {
         guard let canvas, let image = view.renderResult(), let sel = view.selection else { return nil }
         let zoom = view.snapshot.zoom
-        let annotations = canvas.annotations.map { $0.mapped(offset: CGPoint(x: -sel.minX, y: -sel.minY), scale: 1 / zoom) }
+        let annotations = canvas.outputAnnotations.map { $0.mapped(offset: CGPoint(x: -sel.minX, y: -sel.minY), scale: 1 / zoom) }
         let base = annotations.isEmpty && canvas.backdrop == nil ? nil : view.renderResult(annotated: false)
         return Shot(image: image, base: base, size: NSSize(width: sel.width / zoom, height: sel.height / zoom), selection: sel,
                     annotations: annotations, backdrop: canvas.backdrop, canvas: canvas)

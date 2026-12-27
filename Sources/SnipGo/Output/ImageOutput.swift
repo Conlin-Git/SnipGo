@@ -46,7 +46,7 @@ final class CaptureFile: Sendable {
         ImageOutput.encoded.removeObject(forKey: url as NSURL)
         // 清空历史时一次要删几百个文件，不在主线程上等；退出前由 finishCleanup 等它删完
         let files = storedURLs
-        ImageOutput.cleanup.async { for file in files { try? FileManager.default.removeItem(at: file) } }
+        ImageOutput.cleanup.async { ImageOutput.removeStoredFiles(files) }
     }
 }
 
@@ -56,12 +56,16 @@ enum ImageOutput {
     fileprivate static let cleanup = DispatchQueue(label: "snipgo.capture-cleanup", qos: .utility)
     /// 等移出历史的截图真正从磁盘上删掉
     static func finishCleanup() { cleanup.sync {} }
+    /// 历史只管理单个文件。即使有同名目录也不会递归删除其中的内容。
+    fileprivate static func removeStoredFiles(_ urls: [URL]) {
+        for url in urls { unlink(url.path) }
+    }
     /// 主动清空不等拖放、识别等消费者释放引用。与写入串行，避免退出后留下底图。
     static func discard(_ files: [CaptureFile]) {
         let urls = files.flatMap(\.storedURLs)
         guard !urls.isEmpty else { return }
         cleanup.async {
-            queue.sync { for url in urls { try? FileManager.default.removeItem(at: url) } }
+            queue.sync { removeStoredFiles(urls) }
         }
     }
     private static let pngType = UTType.png.identifier as CFString
@@ -96,23 +100,25 @@ enum ImageOutput {
     /// 上次运行留下的截图，新的在前。只看 date 之前的文件，不碰本次运行正在写的；超出 limit 或损坏的一并删除。
     static func storedFiles(before date: Date, limit: Int) async -> [(file: CaptureFile, time: Date)] {
         let directory = storeDirectory
+        // 无法创建专用目录时仍可临时保存本次截图，但不扫描和清理共享临时目录。
+        guard directory != FileManager.default.temporaryDirectory else { return [] }
         let result = try? await run { () -> [(file: CaptureFile, time: Date)] in
             let files = FileManager.default
-            let found = try files.contentsOfDirectory(at: directory, includingPropertiesForKeys: [.creationDateKey])
-                .filter { $0.lastPathComponent.hasPrefix(storePrefix) && $0.pathExtension == "png" }
+            let entries = try files.contentsOfDirectory(at: directory, includingPropertiesForKeys: [.creationDateKey, .isRegularFileKey])
+                .filter { (try? $0.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true }
+            let found = entries.filter { $0.lastPathComponent.hasPrefix(storePrefix) && $0.pathExtension == "png" }
                 .compactMap { url in (try? url.resourceValues(forKeys: [.creationDateKey]).creationDate).map { (url, $0) } }
                 .filter { $0.1 < date }
                 .sorted { $0.1 > $1.1 }
             var kept: [(file: CaptureFile, time: Date)] = []
             for (url, time) in found {
                 if kept.count < limit, let file = CaptureFile.load(url) { kept.append((file, time)) }
-                else { try? files.removeItem(at: url) }
+                else { removeStoredFiles([url]) }
             }
             // 清掉没有对应截图的编辑记录
             let used = Set(kept.flatMap { [$0.file.editBase, $0.file.editRecord, $0.file.textIndex].map(\.lastPathComponent) })
-            for url in try files.contentsOfDirectory(at: directory, includingPropertiesForKeys: [.creationDateKey])
-            where url.lastPathComponent.hasPrefix(editPrefix) && !used.contains(url.lastPathComponent) {
-                if let time = try? url.resourceValues(forKeys: [.creationDateKey]).creationDate, time < date { try? files.removeItem(at: url) }
+            for url in entries where url.lastPathComponent.hasPrefix(editPrefix) && ["png", "json", "txt"].contains(url.pathExtension) && !used.contains(url.lastPathComponent) {
+                if let time = try? url.resourceValues(forKeys: [.creationDateKey]).creationDate, time < date { removeStoredFiles([url]) }
             }
             return kept
         }

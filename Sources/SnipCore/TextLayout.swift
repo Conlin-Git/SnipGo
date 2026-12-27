@@ -68,11 +68,11 @@ public enum TextLayout {
     public static func paragraphs(_ text: String) -> [String] {
         var result: [String] = []
         var current: [String] = []
-        for line in text.components(separatedBy: .newlines) {
+        for line in text.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline) {
             if line.trimmingCharacters(in: .whitespaces).isEmpty {
                 if !current.isEmpty { result.append(current.joined(separator: "\n")); current.removeAll() }
             } else {
-                current.append(line)
+                current.append(String(line))
             }
         }
         if !current.isEmpty { result.append(current.joined(separator: "\n")) }
@@ -106,7 +106,7 @@ public enum TextLayout {
     public static func tabSeparated(_ rows: [[String]]) -> String {
         rows.map { row in
             row.map { $0.replacingOccurrences(of: "\t", with: " ")
-                .components(separatedBy: .newlines).joined(separator: " ") }.joined(separator: "\t")
+                .split(omittingEmptySubsequences: false, whereSeparator: \.isNewline).joined(separator: " ") }.joined(separator: "\t")
         }.joined(separator: "\n")
     }
 

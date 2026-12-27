@@ -64,9 +64,12 @@ enum RecentRecordings {
             return (duration, first.width, first.height)
         }
         let asset = AVURLAsset(url: url)
-        guard let track = try? await asset.loadTracks(withMediaType: .video).first, let size = try? await track.load(.naturalSize),
+        guard let track = try? await asset.loadTracks(withMediaType: .video).first, let natural = try? await track.load(.naturalSize),
               let duration = try? await asset.load(.duration).seconds else { return nil }
-        return (duration, Int(size.width), Int(size.height))
+        let transform = (try? await track.load(.preferredTransform)) ?? .identity
+        let size = CGRect(origin: .zero, size: natural).applying(transform).size
+        guard let width = Int(exactly: size.width.rounded()), let height = Int(exactly: size.height.rounded()) else { return nil }
+        return (duration, width, height)
     }
 
     nonisolated static func thumbnail(_ url: URL) async -> CGImage? {
