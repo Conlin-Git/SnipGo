@@ -118,15 +118,16 @@ enum GIFExporter {
         return out
     }
 
-    /// 视频压缩会带来轻微噪点，忽略它们；隔行隔列抽样，足以发现光标大小的变化
+    /// 压缩会带来轻微噪点。相同的整行直接跳过，有差异时检查每个像素，避免漏掉一像素的插入符。
     private static func same(_ a: [UInt8], _ b: [UInt8], width: Int, height: Int) -> Bool {
         a.withUnsafeBufferPointer { a in b.withUnsafeBufferPointer { b in
-            for y in stride(from: 0, to: height, by: 2) {
+            for y in 0..<height {
                 var i = y * width * 4
+                if memcmp(a.baseAddress! + i, b.baseAddress! + i, width * 4) == 0 { continue }
                 let end = i + width * 4
                 while i < end {
                     if abs(Int(a[i]) - Int(b[i])) > 10 || abs(Int(a[i + 1]) - Int(b[i + 1])) > 10 || abs(Int(a[i + 2]) - Int(b[i + 2])) > 10 { return false }
-                    i += 8
+                    i += 4
                 }
             }
             return true
@@ -212,15 +213,20 @@ final class GIFEncoder {
     static func palette(of frame: [UInt8], width: Int, box: (Int, Int, Int, Int)) -> [UInt32] {
         var counts = [Int32](repeating: 0, count: 32_768)
         var sums = [SIMD3<Int64>](repeating: .zero, count: 32_768)
-        frame.withUnsafeBufferPointer { f in
-            let step = box.2 * box.3 > 400_000 ? 2 : 1
-            for y in stride(from: box.1, to: box.1 + box.3, by: step) {
-                for x in stride(from: box.0, to: box.0 + box.2, by: step) {
-                    let i = (y * width + x) * 4
-                    let b = f[i], g = f[i + 1], r = f[i + 2]
+        frame.withUnsafeBytes { raw in
+            // 细线可能全在奇数行或列，不能隔行取色。桌面常有大片纯色，连续同色像素合并计数。
+            let pixels = raw.bindMemory(to: UInt32.self)
+            for y in box.1..<(box.1 + box.3) {
+                var i = y * width + box.0
+                let end = i + box.2
+                while i < end {
+                    let color = pixels[i], start = i
+                    repeat { i += 1 } while i < end && pixels[i] == color
+                    let n = i - start
+                    let b = color & 255, g = color >> 8 & 255, r = color >> 16 & 255
                     let key = Int(r >> 3) << 10 | Int(g >> 3) << 5 | Int(b >> 3)
-                    counts[key] += 1
-                    sums[key] &+= SIMD3(Int64(r), Int64(g), Int64(b))
+                    counts[key] += Int32(n)
+                    sums[key] &+= SIMD3(Int64(r), Int64(g), Int64(b)) &* Int64(n)
                 }
             }
         }

@@ -17,6 +17,7 @@ struct EditRecord: Codable {
         var picture: Data?
         var textStyle: Int?
         var alignment: Int?
+        var clippedFill: [[CGPoint]]?
     }
 
     var size: CGSize
@@ -29,7 +30,8 @@ struct EditRecord: Codable {
         items = annotations.map {
             Item(tool: $0.tool, color: AnnotationPalette.hex($0.color), width: $0.width, points: $0.points, text: $0.text,
                  fontSize: $0.fontSize, number: $0.number, variant: $0.variant, rotation: $0.rotation == 0 ? nil : $0.rotation, picture: $0.picture?.png,
-                 textStyle: $0.textStyle.isEmpty ? nil : $0.textStyle.rawValue, alignment: $0.alignment == .left ? nil : $0.alignment.rawValue)
+                 textStyle: $0.textStyle.isEmpty ? nil : $0.textStyle.rawValue, alignment: $0.alignment == .left ? nil : $0.alignment.rawValue,
+                 clippedFill: $0.clippedFill)
         }
     }
 
@@ -38,7 +40,7 @@ struct EditRecord: Codable {
             Annotation(tool: $0.tool, color: AnnotationPalette.color(hex: $0.color) ?? .red, width: $0.width, points: $0.points, text: $0.text,
                        fontSize: $0.fontSize, number: $0.number, variant: $0.variant, rotation: $0.rotation ?? 0,
                        picture: $0.picture.flatMap { StickerImage(png: $0) }, textStyle: .init(rawValue: $0.textStyle ?? 0),
-                       alignment: $0.alignment.flatMap(Annotation.Alignment.init) ?? .left)
+                       alignment: $0.alignment.flatMap(Annotation.Alignment.init) ?? .left, clippedFill: $0.clippedFill)
         }.filter { !$0.points.isEmpty }
     }
 }

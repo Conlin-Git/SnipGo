@@ -130,6 +130,7 @@ final class ControlServer {
 @MainActor
 enum ControlActions {
     static func run(_ request: ControlRequest, disconnected: @escaping (@escaping @MainActor () -> Void) -> Void) async throws -> ControlReply {
+        try request.validate()
         guard CGPreflightScreenCaptureAccess() else { throw ControlError("SnipGo 还没有录屏权限，请先在系统设置中允许。") }
         switch request.command {
         case .windows: return ControlReply(windows: try await windows())
@@ -158,12 +159,13 @@ enum ControlActions {
 
     private static func find(_ target: ControlRequest.Target) async throws -> Source {
         let snapshots = try await ScreenSnapshotter.captureAll()
-        guard let main = snapshots.first(where: { $0.screen == NSScreen.screens.first }) ?? snapshots.first else { throw ControlError("没有可用的屏幕。") }
+        guard let first = snapshots.first else { throw ControlError("没有可用的屏幕。") }
         switch target {
         case .screen(let number):
             let screens = NSScreen.screens
-            guard let number else { return .area(main, CGRect(origin: .zero, size: main.screen.frame.size)) }
-            guard screens.indices.contains(number - 1), let shot = snapshots.first(where: { $0.screen == screens[number - 1] }) else { throw ControlError("没有第 \(number) 块屏幕，现在共有 \(screens.count) 块。") }
+            let number = number ?? 1
+            guard number > 0, number <= screens.count else { throw ControlError("没有第 \(number) 块屏幕，现在共有 \(screens.count) 块。") }
+            guard let shot = snapshots.first(where: { $0.screen == screens[number - 1] }) else { throw ControlError("无法采集第 \(number) 块屏幕。") }
             return .area(shot, CGRect(origin: .zero, size: shot.screen.frame.size))
         case .region(let rect):
             let global = CGRect(x: rect.minX, y: (NSScreen.screens.first?.frame.maxY ?? 0) - rect.maxY, width: rect.width, height: rect.height)
@@ -171,12 +173,12 @@ enum ControlActions {
             return .area(shot, global.offsetBy(dx: -shot.screen.frame.minX, dy: -shot.screen.frame.minY))
         case .window(let id):
             guard let window = ScreenSnapshotter.orderedWindows().first(where: { $0.id == id }) else { throw ControlError("没有编号为 \(id) 的窗口，可以先用 snipgo windows 查看。") }
-            return .window(window, owner(of: window, in: snapshots) ?? main)
+            return .window(window, owner(of: window, in: snapshots) ?? first)
         case .app(let name):
             let list = try await windows()
             guard let match = list.first(where: { $0.app.localizedCaseInsensitiveCompare(name) == .orderedSame }) ?? list.first(where: { $0.app.localizedCaseInsensitiveContains(name) }),
                   let window = ScreenSnapshotter.orderedWindows().first(where: { $0.id == match.id }) else { throw ControlError("「\(name)」没有打开的窗口。") }
-            return .window(window, owner(of: window, in: snapshots) ?? main)
+            return .window(window, owner(of: window, in: snapshots) ?? first)
         }
     }
 
@@ -215,7 +217,7 @@ enum ControlActions {
         guard let seconds = request.seconds, (0.5...600).contains(seconds) else { throw ControlError("录制时长要在 0.5 到 600 秒之间。") }
         guard !RecordingSession.isRecording, !CaptureCoordinator.shared.isActive else { throw ControlError("SnipGo 正在截图或录屏，请稍后再试。") }
         let source = try await find(request.target)
-        guard !RecordingSession.isRecording else { throw ControlError("SnipGo 正在录屏，请稍后再试。") }
+        guard !RecordingSession.isRecording, !CaptureCoordinator.shared.isActive else { throw ControlError("SnipGo 正在截图或录屏，请稍后再试。") }
         let video: URL = try await withCheckedThrowingContinuation { done in
             let plan = RecordingSession.Plan(seconds: seconds, microphone: request.microphone == true) { done.resume(with: $0) }
             switch source {
@@ -223,7 +225,8 @@ enum ControlActions {
             case .window(let window, let shot):
                 RecordingSession.start(snapshot: shot, rect: window.rect.offsetBy(dx: -shot.screen.frame.minX, dy: -shot.screen.frame.minY), window: window, plan: plan)
             }
-            disconnected { RecordingSession.stopCurrent() }
+            // 断开通知可能已排在主线程队列里，不能误停之后新开的录制。
+            disconnected { [weak session = RecordingSession.current] in session?.stop() }
         }
         disconnected {}   // 已经录完，之后对方断开不能停掉别的录屏
         var result = video

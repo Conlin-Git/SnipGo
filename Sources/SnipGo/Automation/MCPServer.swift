@@ -114,7 +114,9 @@ final class MCPServer {
         case "list_windows":
             return [text(try CommandLineTool.json(try send(ControlRequest(command: .windows)).windows ?? []))]
         case "take_screenshot":
-            let output = try path(arguments), request = ControlRequest(command: .capture, target: try target(arguments)), reply = try send(request)
+            let output = try path(arguments), request = ControlRequest(command: .capture, target: try target(arguments))
+            try request.validate()
+            let reply = try send(request)
             guard let file = reply.path, let image = Self.shrink(URL(fileURLWithPath: file)) else { throw ControlError("读不到截图。") }
             var note = "原图 \(reply.width ?? 0)×\(reply.height ?? 0) 像素"
             if let output { note += "，已保存到 \(try CommandLineTool.deliver(reply, to: output, command: request).path)" }
@@ -123,6 +125,7 @@ final class MCPServer {
             guard let seconds = try Self.value(arguments, "seconds", "数字", { Self.number($0)?.doubleValue }), let output = try path(arguments) else { throw ControlError("要填 seconds 和 save_to。") }
             let microphone = try Self.value(arguments, "microphone", " true 或 false", { Self.isBool($0) ? $0 as? Bool : nil })
             let request = ControlRequest(command: .record, target: try target(arguments), seconds: seconds, microphone: microphone, gif: output.lowercased().hasSuffix(".gif"))
+            try request.validate()
             let reply = try send(request), file = try CommandLineTool.deliver(reply, to: output, command: request)
             return [text(String(format: "已保存到 %@，时长 %.1f 秒，%d×%d", file.path, reply.duration ?? 0, reply.width ?? 0, reply.height ?? 0))]
         default: throw ControlError("没有名为 \(name) 的工具。")

@@ -412,15 +412,25 @@ struct Shortcut: Equatable {
 
     /// 偏好设置里存的样子；缺项或数值不合理（文件损坏）时返回 nil
     init?(saved: [String: Any]) {
-        guard let code = (saved["keyCode"] as? Int).flatMap(UInt32.init(exactly:)), let mods = (saved["modifiers"] as? Int).flatMap(UInt.init(exactly:)),
-              let key = saved["key"] as? String else { return nil }
-        self.init(keyCode: code, modifiers: NSEvent.ModifierFlags(rawValue: mods), key: key)
+        func integer(_ name: String) -> Int? {
+            guard let n = saved[name] as? NSNumber, CFGetTypeID(n) != CFBooleanGetTypeID() else { return nil }
+            return n as? Int
+        }
+        guard let code = integer("keyCode").flatMap(UInt16.init(exactly:)), let mods = integer("modifiers").flatMap(UInt.init(exactly:)),
+              let key = saved["key"] as? String, !key.isEmpty else { return nil }
+        self.init(keyCode: UInt32(code), modifiers: NSEvent.ModifierFlags(rawValue: mods), key: key)
+        guard Self.isAllowed(code, modifiers) else { return nil }
+    }
+
+    private static func isAllowed(_ code: UInt16, _ modifiers: NSEvent.ModifierFlags) -> Bool {
+        !modifiers.intersection([.command, .control, .option]).isEmpty || isFunctionKey(code)
     }
 
     /// 刚按下的组合键。至少需要 ⌘ / ⌃ / ⌥ 之一；F1–F12（Mac 键盘上即 fn+F1…F12）可单独使用
     init?(recorded event: NSEvent) {
-        guard !event.modifierFlags.intersection([.command, .control, .option]).isEmpty || Self.isFunctionKey(event.keyCode) else { return nil }
-        self.init(keyCode: UInt32(event.keyCode), modifiers: event.modifierFlags, key: Self.keyName(for: event))
+        let key = Self.keyName(for: event)
+        guard Self.isAllowed(event.keyCode, event.modifierFlags), !key.isEmpty else { return nil }
+        self.init(keyCode: UInt32(event.keyCode), modifiers: event.modifierFlags, key: key)
     }
 
     var carbonModifiers: UInt32 {

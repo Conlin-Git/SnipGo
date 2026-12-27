@@ -71,7 +71,7 @@ public enum SensitiveText {
         // JSON 等带引号的键，值也要带引号；null、数字和占位的类型名不算
         Rule(.secret, secretName + #"["'“”‘’]\s*[:：=]\s*[¦\s]*["'“”‘’]([^\s¦"'“”‘’\u3000-\u303F\u4E00-\u9FFF\uFF00-\uFFEF]{4,})(?=["'“”‘’]|\s*$)"#, group: 1, accepts: { !placeholders.contains($0.lowercased()) }),
         Rule(.secret, #"\bauthorization["'“”‘’]?\s*[:：=]\s*["'“”‘’]?(?:bearer|basic|token)[¦\s]+([A-Z0-9._~+/=-]{8,})"#, group: 1, accepts: isCredential),
-        Rule(.email, #"[A-Z0-9._%+-]+@[A-Z0-9-]+(?:\.[A-Z0-9-]+)+"#),
+        Rule(.email, #"[A-Z0-9.．_%+-]+@[A-Z0-9-]+(?:[.．][A-Z0-9-]+)+"#),
         // 中国大陆手机、座机，带国家码的号码，北美写法
         Rule(.phone, #"(?<![0-9.])(?:\+?86[\s-]?)?1[3-9][0-9][\s-]?[0-9]{4}[\s-]?[0-9]{4}(?![0-9])"#),
         Rule(.phone, #"(?<![0-9-])0[0-9]{2,3}[-\s][0-9]{7,8}(?![0-9])"#),
@@ -80,15 +80,66 @@ public enum SensitiveText {
         Rule(.bankCard, #"(?<![0-9])[0-9]{4}(?:[\s-]?[0-9]{4}){2,3}(?:[\s-]?[0-9]{1,3})?(?![0-9])"#, accepts: isBankCard),
     ]
 
+    /// 只折叠字母、数字和号码、邮箱等用到的符号，等长替换以保留原文的 UTF-16 范围。
+    /// 中文标点要继续分隔字段，否则前一个值会吞下分组电话的开头，剩余数字反而漏遮。
+    /// 全角点只在邮箱规则内视作点，避免把列表序号后面的电话误当小数。
+    private static func halfWidth(_ text: String) -> String {
+        guard text.unicodeScalars.contains(where: { (0xFF01...0xFF5E).contains($0.value) }) else { return text }
+        var result = ""
+        for scalar in text.unicodeScalars {
+            switch scalar {
+            case "０"..."９", "Ａ"..."Ｚ", "ａ"..."ｚ", "＠", "＋", "－", "＿", "％", "（", "）", "＝", "＂", "＇":
+                result.unicodeScalars.append(Unicode.Scalar(scalar.value - 0xFEE0)!)
+            default:
+                result.unicodeScalars.append(scalar)
+            }
+        }
+        return result
+    }
+
     public static func matches(in text: String) -> [Match] {
         var found: [Match] = []
+        let normalized = halfWidth(text)
         let whole = NSRange(text.startIndex..., in: text)
         for rule in rules {
-            for result in rule.regex.matches(in: text, range: whole) {
-                guard let range = Range(result.range(at: rule.group), in: text), !range.isEmpty,
-                      rule.accepts(String(text[range])), !found.contains(where: { $0.range.overlaps(range) }) else { continue }
+            for result in rule.regex.matches(in: normalized, range: whole) {
+                let span = result.range(at: rule.group)
+                guard let range = Range(span, in: text), !range.isEmpty, let candidate = Range(span, in: normalized),
+                      rule.accepts(String(normalized[candidate])) else { continue }
+                // 分组卡号的后半截有时恰好也像座机。不能让较短的电话匹配留下明文前缀。
+                guard !found.contains(where: { $0.range.overlaps(range) && !(rule.kind == .bankCard && $0.kind == .phone) }) else { continue }
+                if rule.kind == .bankCard {
+                    found.removeAll { $0.kind == .phone && range.lowerBound <= $0.range.lowerBound && $0.range.upperBound <= range.upperBound }
+                }
                 found.append(Match(kind: rule.kind, range: range))
             }
+        }
+        return found.sorted { $0.range.lowerBound < $1.range.lowerBound }
+    }
+
+    /// 先按空格分隔的原行匹配，再补上跨越 OCR 断点的号码和邮箱。返回原行的字符位置。
+    private static func spans(in text: String, joining joins: Set<Int>) -> [(kind: Kind, range: Range<Int>)] {
+        func offsets(_ match: Match, in line: String) -> Range<Int> {
+            let lower = line.distance(from: line.startIndex, to: match.range.lowerBound)
+            let upper = line.distance(from: line.startIndex, to: match.range.upperBound)
+            return lower..<upper
+        }
+        var found = matches(in: text).map { (kind: $0.kind, range: offsets($0, in: text)) }
+        guard !joins.isEmpty else { return found }
+        var compact = "", positions: [Int] = []
+        for (index, character) in text.enumerated() where !joins.contains(index) {
+            compact.append(character)
+            positions.append(index)
+        }
+        guard compact.count == positions.count else { return found }
+        for match in matches(in: compact) where match.kind != .secret {
+            let span = offsets(match, in: compact)
+            let range = positions[span.lowerBound]..<(positions[span.upperBound - 1] + 1)
+            // 只有新匹配能覆盖原来的全部字符时才替换，防止连读反而漏遮。
+            guard range.count > span.count,
+                  !found.contains(where: { $0.range.overlaps(range) && $0.range.clamped(to: range) != $0.range }) else { continue }
+            found.removeAll { $0.range.overlaps(range) }
+            found.append((match.kind, range))
         }
         return found.sorted { $0.range.lowerBound < $1.range.lowerBound }
     }
@@ -98,12 +149,22 @@ public enum SensitiveText {
         var result: [Hit] = []
         for order in TextLayout.groupIndices(fragments) {
             let line = order.map { fragments[$0] }
+            let hasEmail = line.contains { $0.text.contains("@") || $0.text.contains("＠") }
+            var joins = Set<Int>()
             var text = "", owners: [(fragment: Int, character: Int)?] = []
             for (i, fragment) in line.enumerated() {
                 if i > 0 {
                     let previous = line[i - 1]
-                    let near = fragment.minX - previous.maxX < 1.5 * min(previous.height, fragment.height)
-                    text.append(near ? " " : gapMark)
+                    let gap = fragment.minX - previous.maxX, height = min(previous.height, fragment.height)
+                    // 号码或邮箱可能从任意字符断开。仅对几乎没有间隔的文字、邮箱标点旁的小间隔再试一次连读。
+                    if let a = previous.text.last, let b = fragment.text.first {
+                        let punctuation = "@.+_%-＠．＋＿％－"
+                        let touching = gap <= height * 0.1 && (a.isNumber || b.isNumber || hasEmail)
+                        if touching || hasEmail && gap < height * 0.5 && (punctuation.contains(a) || punctuation.contains(b)) {
+                            joins.insert(owners.count)
+                        }
+                    }
+                    text.append(gap < 1.5 * height ? " " : gapMark)
                     owners.append(nil)
                 }
                 for (n, character) in fragment.text.enumerated() {
@@ -113,11 +174,9 @@ public enum SensitiveText {
             }
             // 拼接可能让组合字符合并，长度对不上时宁可跳过，也不要打错位置
             guard text.count == owners.count else { continue }
-            for match in matches(in: text) {
-                let start = text.distance(from: text.startIndex, to: match.range.lowerBound)
-                let end = text.distance(from: text.startIndex, to: match.range.upperBound)
+            for match in spans(in: text, joining: joins) {
                 var pieces: [Piece] = []
-                for owner in owners[start..<end].compactMap({ $0 }) {
+                for owner in owners[match.range].compactMap({ $0 }) {
                     if let last = pieces.last, last.fragment == owner.fragment {
                         pieces[pieces.count - 1] = Piece(fragment: last.fragment, characters: last.characters.lowerBound..<(owner.character + 1))
                     } else {

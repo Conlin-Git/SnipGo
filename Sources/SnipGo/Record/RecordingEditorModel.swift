@@ -147,7 +147,11 @@ final class RecordingEditorModel: ObservableObject {
     func drag(to next: RecordingProject) { project = next }
 
     func finishDrag(from old: RecordingProject) {
-        guard project != old else { return }
+        guard project != old else {
+            // 若拖到一半存储过又回到起点，恢复草稿但不增加空的撤销步骤。
+            if package.project != project { package.project = project; writeSoon() }
+            return
+        }
         push(old)
         continuous = nil
         let next = project
@@ -378,14 +382,17 @@ final class RecordingEditorModel: ObservableObject {
 
     /// 导出并替换成片；done 在成功后调用
     func save(done: (() -> Void)? = nil) {
+        // 按住鼠标拖动时 package.project 还是上次松手的方案。输出和已存标记都用按下存储时的画面。
         let package = package, target = url, project = project
         run("正在存储…") { [weak self] report in
-            let draft = try await RecordingExporter.export(package, nextTo: target, progress: report)
+            let draft = try await RecordingExporter.export(package, project: project, nextTo: target, progress: report)
             defer { try? FileManager.default.removeItem(at: draft) }   // 取消或放不过去时不留下隐藏的大文件；已经换过去的不受影响
             try Task.checkCancellation()
             let place = try RecordingExporter.replace(target, with: draft, project: package.id)
             guard let self else { return }
             url = place
+            // 存储可能在松手之前完成。草稿保留当前编辑位置，成片只对应按下 ⌘S 时的方案。
+            self.package.project = self.project
             self.package.rendered = project
             needsWrite = true
             Task { await RecentRecordings.add(place) }
@@ -394,9 +401,9 @@ final class RecordingEditorModel: ObservableObject {
     }
 
     func exportGIF() {
-        let package = package, target = url
+        let package = package, target = url, project = project
         run("正在生成 GIF…") { report in
-            var silent = package.project
+            var silent = project
             silent.muted = true
             let draft = try await RecordingExporter.export(package, project: silent, nextTo: target, full: false) { report($0 * 0.5) }
             defer { try? FileManager.default.removeItem(at: draft) }

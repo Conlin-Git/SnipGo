@@ -60,13 +60,96 @@ struct StripCut: Equatable {
         return rows ? shown.minY >= low && shown.maxY <= high : shown.minX >= low && shown.maxX <= high
     }
 
+    /// 旋转后的框不能按未旋转的两个对角点判断。实心图形按实际轮廓剪开，保留两侧原有的遮挡。
+    private func shiftShape(_ item: Annotation) -> Annotation? {
+        // 已经剪开的填充轮廓在切换到描边后仍会保留。继续剪切时要同步更新，否则切回填充会拉伸旧轮廓。
+        let clipsFill = item.isFilled || item.clippedFill != nil
+        let shape = clipsFill ? item.fillPath : CGPath(rect: item.frameBox, transform: nil)
+        let path = CGMutablePath()
+        path.addPath(shape, transform: item.spin ?? .identity)
+        let bounds = path.boundingBoxOfPath
+        let start = rows ? bounds.minY : bounds.minX, end = rows ? bounds.maxY : bounds.maxX
+        let offset = CGPoint(x: rows ? 0 : -length, y: rows ? -length : 0)
+        if end <= low { return item }
+        if start >= high { return item.mapped(offset: offset, scale: 1) }
+        if start >= low && end <= high { return nil }
+
+        // 两段分别平移，再沿原角度求出新的外框，拖动、缩放和继续旋转时仍以同一标注为单位。
+        let local = CGMutablePath(), back = CGAffineTransform(rotationAngle: -item.rotation)
+        for upper in [false, true] {
+            let a = upper ? high : start - 1, b = upper ? end + 1 : low
+            guard b > a else { continue }
+            let clip = rows ? CGRect(x: bounds.minX - 1, y: a, width: bounds.width + 2, height: b - a)
+                            : CGRect(x: a, y: bounds.minY - 1, width: b - a, height: bounds.height + 2)
+            let part = path.intersection(CGPath(rect: clip, transform: nil))
+            local.addPath(part, transform: upper ? back.translatedBy(x: offset.x, y: offset.y) : back)
+        }
+        let box = local.boundingBoxOfPath
+        guard !box.isEmpty else { return nil }
+        let center = CGPoint(x: box.midX, y: box.midY).applying(back.inverted())
+        let frame = box.offsetBy(dx: center.x - box.midX, dy: center.y - box.midY)
+        var result = item
+        result.points = [CGPoint(x: frame.minX, y: frame.minY), CGPoint(x: frame.maxX, y: frame.maxY)]
+        if clipsFill {
+            var polygons: [[CGPoint]] = []
+            local.flattened(threshold: 0.02).applyWithBlock { element in
+                let e = element.pointee
+                if e.type == .moveToPoint { polygons.append([]) }
+                guard e.type != .closeSubpath, !polygons.isEmpty else { return }
+                let p = e.points[0]
+                polygons[polygons.count - 1].append(CGPoint(x: (p.x - box.minX) / box.width, y: (p.y - box.minY) / box.height))
+            }
+            result.clippedFill = polygons
+        }
+        return result
+    }
+
+    /// 斜着打码时剪口可能在两个采样点之间。先在实际笔迹上补齐交点，否则压缩端点会改变两侧的斜率。
+    private func brushPoints(_ points: [CGPoint]) -> [CGPoint] {
+        let path = AnnotationRenderer.smoothPath(points)
+        let bounds = path.boundingBoxOfPath
+        let a = rows ? bounds.minY : bounds.minX, b = rows ? bounds.maxY : bounds.maxX
+        guard a < low && b > low || a < high && b > high else { return points }
+        // 直线上只保留起止点，以免连续剪切时反复细分同一笔。
+        var line: [CGPoint] = []
+        path.flattened(threshold: 0.02).applyWithBlock { element in
+            guard element.pointee.type != .closeSubpath else { return }
+            let p = element.pointee.points[0]
+            guard p != line.last else { return }
+            if line.count >= 2 {
+                let a = line[line.count - 2], b = line[line.count - 1]
+                let dx = b.x - a.x, dy = b.y - a.y, ex = p.x - b.x, ey = p.y - b.y
+                if abs(dx * ey - dy * ex) < 1e-7, dx * ex + dy * ey > 0 { line.removeLast() }
+            }
+            line.append(p)
+        }
+        var samples: [CGPoint] = []
+        for p in line {
+            if let last = samples.last {
+                let start = rows ? last.y : last.x, end = rows ? p.y : p.x
+                for edge in (start < end ? [low, high] : [high, low]) where min(start, end) < edge && edge < max(start, end) {
+                    let t = (edge - start) / (end - start)
+                    samples.append(rows ? CGPoint(x: last.x + (p.x - last.x) * t, y: edge)
+                                        : CGPoint(x: edge, y: last.y + (p.y - last.y) * t))
+                }
+            }
+            if p != samples.last { samples.append(p) }
+        }
+        // 重复折点让 smoothPath 精确通过它们，剪口两侧不会被重新抹成弧线。
+        return samples.count > 1 ? samples.flatMap { [$0, $0] } : points
+    }
+
     /// 标注跟着内容挪；完全在剪掉范围里的不要了
     func shift(_ list: [Annotation]) -> [Annotation] {
         var kept: [Annotation] = list.compactMap { item in
+            if (item.tool == .rect || item.tool == .ellipse) && (item.rotation != 0 || item.clippedFill != nil || item.tool == .ellipse && item.isFilled) {
+                return shiftShape(item)
+            }
             func value(_ p: CGPoint) -> CGFloat { rows ? p.y : p.x }
             guard !(item.points.allSatisfy { value($0) > low && value($0) < high } && staysInside(item)) else { return nil }
             var moved = item
-            moved.points = item.points.map { p in
+            let points = item.tool.hides && item.brush ? brushPoints(item.points) : item.points
+            moved.points = points.map { p in
                 let v = value(p), next = v >= high ? v - length : min(v, low)
                 return rows ? CGPoint(x: p.x, y: next) : CGPoint(x: next, y: p.y)
             }
@@ -74,7 +157,10 @@ struct StripCut: Equatable {
             func thickness(_ a: Annotation) -> CGFloat { let box = AnnotationRenderer.rect(a.points.first ?? .zero, a.points.last ?? .zero); return min(box.width, box.height) }
             switch item.tool {
             case .rect, .ellipse, .spotlight, .magnifier,
-                 .mosaic where item.isArea, .blur where item.isArea: return thickness(moved) >= 1 || thickness(item) < 1 ? moved : nil   // 本来就画得很扁的不算
+                 .mosaic where item.isArea, .blur where item.isArea:
+                // Retina 上剩下不到 1 pt 也可能是一整行需要保护的像素。
+                if item.coversSource { return thickness(moved) > 0 ? moved : nil }
+                return thickness(moved) >= 1 || thickness(item) < 1 ? moved : nil   // 本来就画得很扁的不算
             case .line, .arrow, .ruler: return moved.isMeaningful ? moved : nil
             default: return moved
             }

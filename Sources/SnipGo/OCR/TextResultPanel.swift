@@ -238,6 +238,8 @@ final class TextPanelModel: ObservableObject {
             return
         }
         isTranslating = true
+        // 切换目标语言或重新提交原文时，旧译文不能再被复制或随截图导出。
+        if !translatedText.isEmpty || !translatedUnits.isEmpty { clearTranslation() }
         Task {
             var available: [(source: String, indices: [Int])] = [], skipped: [String] = []
             for group in groups {
@@ -333,6 +335,13 @@ final class TextPanelModel: ObservableObject {
     /// 切回识别结果（复用已识别的文字，不重新识别）
     func showRecognition() {
         mode = .recognize
+        if isTranslating {
+            translationRun += 1
+            sessionTask?.cancel()
+            job = nil
+            config = nil
+            isTranslating = false
+        }
     }
 
     func setTarget(_ id: String) {
@@ -345,10 +354,10 @@ final class TextPanelModel: ObservableObject {
 
     // MARK: 复制
 
-    func copy(_ text: String, hint message: String) {
+    func copy(_ text: String, hint message: String, to board: NSPasteboard = .general) {
         guard !text.isEmpty else { NSSound.beep(); return }
-        NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(text, forType: .string)
+        board.clearContents()
+        board.setString(text, forType: .string)
         hint = message
         hintTask?.cancel()
         hintTask = Task {
@@ -358,18 +367,20 @@ final class TextPanelModel: ObservableObject {
     }
 
     /// ⌘C 且没有选中文字时：翻译模式复制译文，识别模式复制全部识别结果
-    func copyPrimary() {
-        if mode == .recognize, viewingTable {
+    func copyPrimary(to board: NSPasteboard = .general) {
+        if mode == .translate {
+            guard !isTranslating, !translatedText.isEmpty else { return }
+            copy(translatedText, hint: "已复制译文", to: board)
+        } else if viewingTable {
             guard !isReadingTable else { return }
             let tsv = TextLayout.tabSeparated(table)
-            copy(tsv, hint: "已复制表格")
-            NSPasteboard.general.setString(tsv, forType: .tabularText)
-        } else if mode == .translate, !translatedText.isEmpty {
-            copy(translatedText, hint: "已复制译文")
-        } else if mode == .recognize, !hasText {
-            copy(codes.joined(separator: "\n"), hint: "已复制")
+            guard !tsv.isEmpty else { return }
+            copy(tsv, hint: "已复制表格", to: board)
+            board.setString(tsv, forType: .tabularText)
+        } else if !hasText {
+            copy(codes.joined(separator: "\n"), hint: "已复制", to: board)
         } else {
-            copy(sourceText, hint: "已复制")
+            copy(sourceText, hint: "已复制", to: board)
         }
     }
 }
@@ -560,7 +571,7 @@ struct TextCardView: View {
     }
 
     private var footer: some View {
-        let canCopy = model.mode == .recognize ? (model.viewingTable ? !model.isReadingTable && !model.table.isEmpty : model.hasText || !model.codes.isEmpty) : !model.translatedText.isEmpty
+        let canCopy = model.mode == .recognize ? (model.viewingTable ? !model.isReadingTable && !model.table.isEmpty : model.hasText || !model.codes.isEmpty) : !model.isTranslating && !model.translatedText.isEmpty
         return HStack {
             if let hint = model.hint {
                 Label(hint, systemImage: "checkmark.circle.fill").font(.system(size: 12)).foregroundStyle(.green)

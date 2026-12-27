@@ -53,6 +53,8 @@ public final class ScrollStitcher: @unchecked Sendable {
     private var stripRows = 0
     private var looseStrips = 0
     private var rejected = 0
+    private var lastStep = 0
+    private var sameStepCount = 0
     private var initialFooter = 0
     /// 最近一帧逐行看都和上一次接上的画面一样。整行内容只要动了就不算，包括只有一小块在横着滚
     public private(set) var isStill = false
@@ -143,19 +145,30 @@ public final class ScrollStitcher: @unchecked Sendable {
             offset = findOffset(feats, prev, top: top, bottom: bottom) == nil ? rowOffset : nil
         } else {
             offset = contentOffset(prev, feats, top: top, bottom: bottom, rowOffset: rowOffset)
-            // 滚到一半才出现的吸顶、吸底栏会让整行对不上。认出来后按固定栏处理，否则吸底栏会跟着每一段重复拼进去
-            if let dy = offset, dy > 0, dy != rowOffset, stripRows > 0, rejected < 2 {
-                let fixed = detectFixed(prev, feats)
-                if fixed.0 + fixed.1 <= H / 3 {
-                    (top, bottom) = (max(top, fixed.0), max(bottom, fixed.1))
-                }
-            }
         }
-        guard let dy = offset else {
+        guard let dy = offset ?? emptyTableOffset(prev, feats, top: top, bottom: bottom) else {
             rejected += 1
+            sameStepCount = 0
             return .rejected
         }
         if dy == 0 { return .unchanged }
+
+        // 滚到一半才出现的固定栏。慢滚时可能只有几行对不上，仍在整行匹配的容差里。
+        if stripRows > 0, rejected < 2 {
+            let fixed = detectFixed(prev, feats)
+            if fixed.0 + fixed.1 <= H / 3 {
+                if dy != rowOffset { top = max(top, fixed.0) }
+                bottom = max(bottom, fixed.1)
+            }
+        }
+        // 滚动恰好一条记录时，空表格的横线在原处也完全相同。首对帧和中途新增的底栏
+        // 都要有不随正文移动的证据，否则下一帧会把这部分真正滚动的内容排除在匹配区外。
+        if bottom > fixedBottom {
+            let extra = max(dy, H - bottom)..<(H - fixedBottom)
+            if !extra.contains(where: { rowDiff(prev, $0, feats, $0 - dy) >= rowThreshold }) {
+                bottom = fixedBottom
+            }
+        }
 
         let end = H - bottom
         // 吸底栏比之前高，说明上一段末尾这几行就是它（两帧里位置和内容都一样），撤下来从这一帧重新接。
@@ -176,6 +189,8 @@ public final class ScrollStitcher: @unchecked Sendable {
             else { return .rejected }
             footer = nextFooter
         } else { footer = nil }
+        sameStepCount = dy == lastStep && top == fixedTop && bottom == fixedBottom ? sameStepCount + 1 : 1
+        lastStep = dy
         rejected = 0
         removeTail(baked)
         if isFirst { initialFooter = bottom }
@@ -413,10 +428,32 @@ public final class ScrollStitcher: @unchecked Sendable {
         }
         var bottom = 0, bottomInfo = false
         while bottom < cap, unchanged(H - 1 - bottom) {
-            if a.detail[H - 1 - bottom] { bottomInfo = true }
+            let y = H - 1 - bottom
+            // 带横向分隔线的纯色底栏每行都没有左右亮度差，栏内的上下亮度差也能作证。
+            if a.detail[y] || (bottom > 0 && rowDiff(a, y, a, y + 1) > 4) { bottomInfo = true }
             bottom += 1
         }
         return (topInfo ? top : 0, bottomInfo ? bottom : 0)
+    }
+
+    /// 匀速滚入空表格时，最后一条记录刚移出，重叠区可能只剩横线和不到三行文字。
+    /// 仅在连续三次步长相同、重叠区每一块都完全吻合、且有连续等距横线时才继续。
+    private func emptyTableOffset(_ prev: Features, _ cur: Features, top: Int, bottom: Int) -> Int? {
+        let step = lastStep
+        guard sameStepCount >= 3, top == 0, bottom == 0, fixedTop == 0, fixedBottom == 0,
+              step >= 8, step * 4 <= prev.rows,
+              prev.detail.prefix(step).contains(true),
+              prev.detail.dropFirst(step).filter({ $0 }).count < 3 else { return nil }
+        let cells = step * Features.blocks
+        guard prev.values.dropFirst(cells).elementsEqual(cur.values.dropLast(cells)) else { return nil }
+        // 首条横线及其后至少两条都要对上。纯空白不能提供位移依据。
+        let end = prev.rows - step
+        guard let edge = (1...step).first(where: { rowDiff(cur, $0 - 1, cur, $0) > 4 }),
+              edge + 2 * step < end else { return nil }
+        for y in stride(from: edge + step, to: end, by: step) {
+            guard rowDiff(cur, y - 1, cur, y) > 4, rowDiff(cur, y, cur, edge) < rowThreshold else { return nil }
+        }
+        return step
     }
 
     /// 在中间带内寻找位移 dy：当前帧第 i 行 ↔ 上一帧第 i+dy 行
@@ -485,7 +522,7 @@ public final class ScrollStitcher: @unchecked Sendable {
 
     /// 表格各行往往只差编号、金额几个字，整行平均后看不出来。逐块再看一遍：对不上、又不是停在原处不动的内容，
     /// 超过一成半的行都有就不是同一段。正确的位移上几乎没有这样的行。
-    private func conflicts(_ prev: Features, _ cur: Features, dy: Int, from start: Int, to end: Int) -> Bool {
+    private func conflicts(_ prev: Features, _ cur: Features, dy: Int, from start: Int, to end: Int, alternative: Int? = nil) -> Bool {
         let blocks = Features.blocks
         let a = prev.values, b = cur.values
         var rows = 0, strange = 0
@@ -494,7 +531,11 @@ public final class ScrollStitcher: @unchecked Sendable {
             // 略去最外侧列块，避免滚动条影响判断
             for x in 1..<(blocks - 1) {
                 let value = b[i * blocks + x]
-                if abs(value - a[(i + dy) * blocks + x]) > 6, abs(value - a[i * blocks + x]) > 6 { strange += 1; break }
+                guard abs(value - a[(i + dy) * blocks + x]) > 6, abs(value - a[i * blocks + x]) > 6 else { continue }
+                // 比较两个候选时，变色标记等局部动画可能两边都对不上，不能算作支持短位移的证据。
+                if let alternative, abs(value - a[(i + alternative) * blocks + x]) > 6 { continue }
+                strange += 1
+                break
             }
         }
         return strange > 6 && strange * 100 > rows * 15
@@ -568,7 +609,13 @@ public final class ScrollStitcher: @unchecked Sendable {
         }
         // 两组表单相隔一个固定距离。反向错开一组可能重叠更长、匹配点更多，
         // 却对不上标题和编号。优先采用几乎全对且有足够样本的位移，保留其方向。
-        if preciseCount >= 24, preciseCount * 3 >= bestCount { bestShift = preciseShift }
+        if preciseCount >= 24, preciseCount * 3 >= bestCount {
+            // 新底栏遮住部分正文时，错开数条记录的远处候选可能恰好避过不同的编号。
+            // 它若要替换匹配点更多的短位移，先用整个重叠区核对，冲突时等下一帧。
+            if bestShift > 0, preciseShift > bestShift,
+               conflicts(prev, cur, dy: preciseShift, from: top, to: end - preciseShift, alternative: bestShift) { return nil }
+            bestShift = preciseShift
+        }
         guard bestShift > 0, let best = rates.first(where: { $0.dy == bestShift }) else { return nil }
         // 表格里每行都有相同的字，错开整数行也有六到九成对得上，要再看几样，都不满足就不拼，由用户滚回去重接：
         // 几乎全对得上；明显好过别的位移；或者对不上的集中在一处（动画、视频），别处连着一大片都对得上。

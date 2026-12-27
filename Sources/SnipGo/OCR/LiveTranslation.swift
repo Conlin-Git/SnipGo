@@ -74,7 +74,17 @@ final class LiveTranslationModel: ObservableObject {
     @Published private(set) var layer: CGImage?
     @Published private(set) var problem: String?
     @Published private(set) var target: String
-    @Published var paused = false
+    @Published var paused = false {
+        didSet {
+            guard paused, !oldValue else { return }
+            // 保留暂停前的字幕，废弃已经在识别、翻译或渲染的帧。恢复时即使画面静止也重新取帧。
+            revision += 1
+            signature = []
+            source = ""
+            pending = nil
+            delay = 0
+        }
+    }
     @Published var covers = AppSettings.defaults.bool(forKey: "liveTranslateCovers") {
         didSet { AppSettings.defaults.set(covers, forKey: "liveTranslateCovers"); redo() }
     }
@@ -124,6 +134,7 @@ final class LiveTranslationModel: ObservableObject {
     }
 
     func setTarget(_ id: String) {
+        if id != target { text = ""; problem = nil }
         userTarget = id
         target = id
         AppSettings.defaults.set(id, forKey: SettingsKey.translateTarget)
@@ -141,34 +152,43 @@ final class LiveTranslationModel: ObservableObject {
     }
 
     func tick() async {
+        guard !paused, !Task.isCancelled else { return }
+        let started = revision
         do {
             // 截图可能有上千万像素，缩小、排版和比较都放到后台，译文条才不会一卡一卡
             let image = try await capture(), now = await Task.detached(priority: .userInitiated) { Self.signature(image) }.value
+            guard !Task.isCancelled, started == revision else { return }
             guard Self.changed(signature, now) else {
                 // 画面没变就不再识别，只把上次没译成的段落再试一次
                 if let pending, pending.time <= Date() { await show(pending.text, on: image) }
                 return
             }
-            let fragments = try await TextRecognizer.recognize(image), started = revision, before = source
+            let fragments = try await TextRecognizer.recognize(image), before = source
             let (recognized, alike) = await Task.detached(priority: .userInitiated) { () -> (RecognizedText, Bool) in
                 let text = TextLayout.analyze(fragments)
                 return (text, Self.isSame(before, text.text))
             }.value
+            guard !Task.isCancelled, started == revision else { return }
             signature = now
             recognitions += 1
             guard !recognized.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
                 // 字幕切换时会有一瞬间没有文字，连续两次都没有才清空
                 empties += 1
-                if empties > 1 { text = ""; layer = nil; source = ""; pending = nil } else { signature = [] }
+                if empties > 1 { text = ""; layer = nil; source = ""; pending = nil; problem = nil; delay = 0 } else { signature = [] }
                 return
             }
             empties = 0
-            let same = alike && started == revision   // 比较的时候换了语言，就要重新翻译
-            if !same { pending = nil; delay = 0 }
-            if same, !covers, (pending?.time ?? .distantFuture) > Date() { return }
+            if !alike { pending = nil; delay = 0 }
+            if alike, !covers, (pending?.time ?? .distantFuture) > Date() { return }
             await show(recognized, on: image)
         } catch is CancellationError {
-        } catch { problem = error.localizedDescription; signature = []; source = "" }
+        } catch {
+            guard !Task.isCancelled, started == revision else { return }
+            problem = error.localizedDescription
+            signature = []
+            source = ""
+            layer = nil
+        }
     }
 
     /// 翻译并显示。某种语言翻译不了或暂时失败时保留那几段的原文，其他段照常翻译。
@@ -180,16 +200,20 @@ final class LiveTranslationModel: ObservableObject {
         if userTarget == nil { target = TranslateLanguages.defaultTarget(forSource: main) }
         let target = target
         var done = Set<Int>(), unsupported: [String] = [], failed = Set<String>(), failure: String?
+        // 在统计缺失项前淘汰，避免同一帧原本命中的译文在请求返回时被一并清掉。
+        if cache.count > 800 { cache.removeAll() }
         for language in Set(languages.compactMap { $0 }).sorted() where language != target {
+            guard !Task.isCancelled, revision == self.revision else { return }
             let indices = languages.indices.filter { languages[$0] == language }
             let missing = indices.filter { cache[Self.key(language, target, units[$0].text)] == nil }
             if !missing.isEmpty {
                 if waiting.contains(language) { failed.insert(language) }
                 else if await !supports(language, target) { unsupported.append(language) }
                 else {
+                    guard !Task.isCancelled, revision == self.revision else { return }
                     do {
                         let replies = try await translate(missing.map { units[$0].text }, language, target)
-                        if cache.count > 800 { cache.removeAll() }
+                        guard !Task.isCancelled, revision == self.revision else { return }
                         for (i, reply) in zip(missing, replies) { cache[Self.key(language, target, units[i].text)] = reply }
                     } catch {
                         guard !Task.isCancelled else { return }

@@ -245,8 +245,8 @@ final class SelectionView: NSView {
         }
     }
 
-    private func base(exact: Bool) -> AnnotationRenderer.Base {
-        .init(image: snapshot.image, rect: imageRect, overlay: canvas.translation, texture: { [unowned self] in texture($0) },
+    private func base(exact: Bool, translated: Bool) -> AnnotationRenderer.Base {
+        .init(image: snapshot.image, rect: imageRect, overlay: translated ? canvas.translation : nil, texture: { [unowned self] in texture($0) },
               patch: { [unowned self] in patch($0, exact: exact) })
     }
 
@@ -272,8 +272,8 @@ final class SelectionView: NSView {
     }
 
     /// exact：导出时始终按原尺寸，哪怕正拖到一半
-    private func draw(_ list: [Annotation], in ctx: CGContext, selection: CGRect, exact: Bool = false) {
-        AnnotationRenderer.draw(list, in: ctx, selection: selection, base: base(exact: exact))
+    private func draw(_ list: [Annotation], in ctx: CGContext, selection: CGRect, exact: Bool = false, translated: Bool = true) {
+        AnnotationRenderer.draw(list, in: ctx, selection: selection, base: base(exact: exact, translated: translated))
     }
 
     // MARK: - 绘制
@@ -319,7 +319,9 @@ final class SelectionView: NSView {
             if let translation = canvas.translation { ctx.draw(translation.image, in: translation.rect) }
             // 聚光灯会压暗整个选区，放大镜要重画马赛克，都不能单独叠加
             let together = current.map { current in
-                current.tool == .spotlight || annotations.contains { $0.tool == .spotlight || current.tool == .magnifier && $0.tool.hides }
+                current.tool == .spotlight || annotations.contains {
+                    $0.tool == .spotlight || current.tool == .magnifier && $0.coversSource || current.coversSource && $0.tool == .magnifier
+                }
             } ?? false
             if let current, together { draw(canvas.visibleAnnotations + [current], in: ctx, selection: sel) }
             else if dirtyRect.intersects(toView(sel)) { drawCommitted(in: ctx, selection: sel) }
@@ -997,8 +999,13 @@ final class SelectionView: NSView {
         switch drag {
         case .none:
             return
-        case .creating(let start):
-            var clamped = CGPoint(x: min(max(p.x, lim.minX), lim.maxX), y: min(max(p.y, lim.minY), lim.maxY))
+        case .creating(let origin):
+            // 继续编辑时也能从图片外的灰色区域重新框选，起点和终点都要限制在底图内。
+            func clamp(_ point: CGPoint) -> CGPoint {
+                CGPoint(x: min(max(point.x, lim.minX), lim.maxX), y: min(max(point.y, lim.minY), lim.maxY))
+            }
+            let start = clamp(origin)
+            var clamped = clamp(p)
             canvas.cursor = clamped
             defer { lastDragPoint = p }
             if didDrag, CGEventSource.keyState(.combinedSessionState, key: 49), let sel = selection {
@@ -1009,7 +1016,7 @@ final class SelectionView: NSView {
                 selection = sel.offsetBy(dx: dx, dy: dy)
                 return
             }
-            if !didDrag, hypot(p.x - start.x, p.y - start.y) < 3 { return }
+            if !didDrag, hypot(p.x - origin.x, p.y - origin.y) < 3 { return }
             if !didDrag { delegate?.selectionViewDidBegin(self) }
             didDrag = true
             if let ratio = event.modifierFlags.contains(.shift) ? 1 : CaptureCanvas.ratio {
@@ -1283,7 +1290,7 @@ final class SelectionView: NSView {
         case 36, 76: // Enter
             if selection != nil { delegate?.selectionView(self, perform: mode == .record ? .startRecord : .copy) }
         case 123, 124, 125, 126: // 方向键微调
-            guard var s = selection, tool == nil, !canvas.recordAreaIsFixed else { return }
+            guard !isScrolling, var s = selection, tool == nil, !canvas.recordAreaIsFixed else { return }
             let lim = canvas.unionRect
             let step: CGFloat = event.modifierFlags.contains(.shift) ? 10 : 1
             switch Int(event.keyCode) {
@@ -1359,6 +1366,14 @@ final class SelectionView: NSView {
         }
         guard !canvas.hasPendingText, event.modifierFlags.contains(.command), selection != nil else {
             return super.performKeyEquivalent(with: event)
+        }
+        // 长图采集范围已经固定，只接受交付快捷键，避免操作隐藏的标注或选区。
+        if isScrolling {
+            switch event.charactersIgnoringModifiers?.lowercased() {
+            case "c": delegate?.selectionView(self, perform: .copy); return true
+            case "s": delegate?.selectionView(self, perform: .save); return true
+            default: return super.performKeyEquivalent(with: event)
+            }
         }
         if mode == .screenshot, case .none = drag, handleEditKey(event) { return true }
         switch event.charactersIgnoringModifiers?.lowercased() {
@@ -2017,7 +2032,7 @@ final class SelectionView: NSView {
             // 马赛克、放大镜的底图按屏取用，逐屏裁剪绘制
             ctx.saveGState()
             if parts.count > 1 { ctx.clip(to: v.bounds) }
-            v.draw(marks, in: ctx, selection: sel, exact: true)
+            v.draw(marks, in: ctx, selection: sel, exact: true, translated: translated)
             ctx.restoreGState()
         }
         return ctx.makeImage()

@@ -105,6 +105,8 @@ struct Annotation {
     var picture: StickerImage?
     var textStyle: TextStyle = []
     var alignment = Alignment.left
+    /// 斜框、椭圆被剪开后仍是一个可编辑的色块。各片的轮廓用旋转前外框内的相对坐标表示。
+    var clippedFill: [[CGPoint]]?
 
     /// 默认是粗体，所以记的是「常规粗细」
     struct TextStyle: OptionSet {
@@ -135,6 +137,20 @@ struct Annotation {
     var isErase: Bool { tool == .mosaic && variant == 2 }
     private var isDashed: Bool { [.rect, .ellipse, .arrow].contains(tool) && variant == 2 || tool == .line && variant == 1 }
     var isFilled: Bool { [.rect, .ellipse].contains(tool) && variant == 1 }
+    var coversSource: Bool { tool.hides || isFilled }
+
+    var fillPath: CGPath {
+        let box = frameBox
+        guard let clippedFill else {
+            return tool == .ellipse ? CGPath(ellipseIn: box, transform: nil) : CGPath(rect: box, transform: nil)
+        }
+        let path = CGMutablePath()
+        for polygon in clippedFill where polygon.count >= 3 {
+            path.addLines(between: polygon.map { CGPoint(x: box.minX + $0.x * box.width, y: box.minY + $0.y * box.height) })
+            path.closeSubpath()
+        }
+        return path
+    }
     /// 圆角矩形的半径，随粗细变化
     var cornerRadius: CGFloat {
         guard tool == .rect, variant == 3, let a = points.first, let b = points.last else { return 0 }
@@ -344,6 +360,12 @@ struct Annotation {
         let path: CGPath
         // 填充、框选和放大镜整块都能点中；聚光灯只认边缘，亮区里还要继续标注
         if isArea || isFilled || tool == .magnifier {
+            if isFilled, clippedFill != nil {
+                // 拖动吸附会从命中框扣掉容差。沿剪后的轮廓外扩，保留两片之间的空隙。
+                let shape = fillPath
+                let edge = shape.copy(strokingWithWidth: 2 * tolerance, lineCap: .round, lineJoin: .round, miterLimit: 10)
+                return shape.union(edge)
+            }
             let area = box.insetBy(dx: -tolerance, dy: -tolerance)
             return tool == .ellipse || tool == .magnifier ? CGPath(ellipseIn: area, transform: nil) : CGPath(rect: area, transform: nil)
         }
@@ -485,7 +507,8 @@ enum AnnotationRenderer {
     static func draw(_ list: [Annotation], in ctx: CGContext, selection: CGRect, base: Base) {
         // 聚光灯合成一层压暗。放在最后一块马赛克之后，暗处的马赛克不会显得更亮
         let lights = list.filter { $0.tool == .spotlight }
-        let position = max(list.firstIndex { $0.tool == .spotlight } ?? -1, list.lastIndex { $0.tool.hides } ?? -1), masks = list.filter { $0.tool.hides }
+        let position = max(list.firstIndex { $0.tool == .spotlight } ?? -1, list.lastIndex { $0.tool.hides } ?? -1)
+        let masks = list.filter(\.coversSource)
         for (i, a) in list.enumerated() {
             if a.tool != .spotlight { draw(a, in: ctx, masks: masks, base: base) }
             if i == position, !lights.isEmpty { drawSpotlights(lights, in: ctx, selection: selection) }
@@ -508,14 +531,16 @@ enum AnnotationRenderer {
 
         guard let p0 = a.points.first, let p1 = a.points.last else { return }
         switch a.tool {
+        case .rect where a.isFilled, .ellipse where a.isFilled:
+            ctx.addPath(a.fillPath)
+            ctx.fillPath()
         case .rect:
-            if a.isFilled { ctx.fill(rect(p0, p1)) }
-            else if a.cornerRadius > 0 {
+            if a.cornerRadius > 0 {
                 ctx.addPath(CGPath(roundedRect: rect(p0, p1), cornerWidth: a.cornerRadius, cornerHeight: a.cornerRadius, transform: nil))
                 ctx.strokePath()
             } else { ctx.stroke(rect(p0, p1)) }
         case .ellipse:
-            if a.isFilled { ctx.fillEllipse(in: rect(p0, p1)) } else { ctx.strokeEllipse(in: rect(p0, p1)) }
+            ctx.strokeEllipse(in: rect(p0, p1))
         case .line:
             if let curve = a.curve { ctx.addPath(curve.path) } else {
                 ctx.move(to: p0)
@@ -598,7 +623,7 @@ enum AnnotationRenderer {
         ctx.restoreGState()
     }
 
-    /// 圆内显示中心处放大后的画面。被马赛克或模糊遮住的内容放大后仍然遮住。
+    /// 圆内重新取样时也要重画马赛克、模糊和实心色块，以免放大原来遮住的内容。
     private static func drawMagnifier(_ a: Annotation, in ctx: CGContext, masks: [Annotation], base: Base) {
         let box = rect(a.points[0], a.points[a.points.count - 1])
         guard box.width > 1, box.height > 1 else { return }

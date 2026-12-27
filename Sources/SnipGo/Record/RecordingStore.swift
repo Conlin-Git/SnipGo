@@ -22,6 +22,7 @@ enum RecordingStore {
         return base.appendingPathComponent("SnipGo/Projects", isDirectory: true)
     }()
     private static let attribute = "local.snipgo.project"
+    private static let ownerKeys: Set<URLResourceKey> = [.volumeSupportsPersistentIDsKey, .volumeUUIDStringKey, .fileIdentifierKey]
 
     /// 由录像新建工程。同一磁盘上复制不占额外空间（APFS 克隆），成片改动后才各占一份。
     static func create(from video: URL, camera: URL? = nil, info: RecordingInfo, edit: (inout RecordingProject) -> Void = { _ in }) async throws -> RecordingPackage {
@@ -60,22 +61,41 @@ enum RecordingStore {
     }
 
     /// 拷贝文件时扩展属性也会被复制。书签只在本机工程内保存，用它区分改名与副本。
-    private static func linkedID(_ video: URL) -> UUID? {
+    private static func linkedID(_ video: URL, allowLegacy: Bool = true) -> UUID? {
         var buffer = [UInt8](repeating: 0, count: 64)
         let count = getxattr(video.path, attribute, &buffer, buffer.count, 0, 0)
         guard count > 0, let id = UUID(uuidString: String(decoding: buffer[..<count], as: UTF8.self)) else { return nil }
         let owner = directory.appendingPathComponent(id.uuidString).appendingPathComponent("owner.bookmark")
-        if let data = try? Data(contentsOf: owner) {
-            var stale = false
-            if let original = try? URL(resolvingBookmarkData: data, options: [.withoutUI, .withoutMounting], bookmarkDataIsStale: &stale),
-               let identity = try? original.resourceValues(forKeys: [.fileResourceIdentifierKey]).fileResourceIdentifier,
-               let current = try? video.resourceValues(forKeys: [.fileResourceIdentifierKey]).fileResourceIdentifier,
-               !identity.isEqual(current) { return nil }
+        // 旧工程还没有书签。已有书签却找不到原件时，不能把副本认作原件，带出未导出的内容。
+        let data: Data
+        do { data = try Data(contentsOf: owner) }
+        catch let error as CocoaError where error.code == .fileReadNoSuchFile { return allowLegacy ? id : nil }
+        catch { return nil }
+        // fileResourceIdentifier 可能在重启后改变。只在支持持久编号的卷上跨会话比较卷 UUID 和文件编号。
+        let url = URL(fileURLWithPath: video.path)
+        if let saved = URL.resourceValues(forKeys: ownerKeys, fromBookmarkData: data),
+           saved.volumeSupportsPersistentIDs == true, let volume = saved.volumeUUIDString, let file = saved.fileIdentifier {
+            guard let current = try? url.resourceValues(forKeys: ownerKeys), current.volumeSupportsPersistentIDs == true,
+                  current.volumeUUIDString == volume, current.fileIdentifier == file else { return nil }
+            return id
+        }
+        // 旧版书签或没有持久编号的卷只比较本次解析的标识。过期后仍指向原路径，可能是同名副本。
+        var stale = false
+        guard let original = try? URL(resolvingBookmarkData: data, options: [.withoutUI, .withoutMounting], bookmarkDataIsStale: &stale),
+              let current = try? url.resourceValues(forKeys: [.fileResourceIdentifierKey]).fileResourceIdentifier,
+              let identity = try? original.resourceValues(forKeys: [.fileResourceIdentifierKey]).fileResourceIdentifier,
+              identity.isEqual(current) else { return nil }
+        if stale {
+            guard let path = URL.resourceValues(forKeys: [.pathKey], fromBookmarkData: data)?.path,
+                  URL(fileURLWithPath: path).standardizedFileURL != original.standardizedFileURL else { return nil }
         }
         return id
     }
 
     static func package(for video: URL) -> RecordingPackage? { linkedID(video).flatMap(load) }
+
+    /// 旧工程首次打开时会补书签，覆盖文件前则必须能核实归属。
+    static func owns(_ video: URL, project id: UUID) -> Bool { linkedID(video, allowLegacy: false) == id }
 
     /// 搜索字幕不需要读取完整鼠标轨迹和上次渲染方案。
     static func captions(for video: URL) -> String {
@@ -91,7 +111,7 @@ enum RecordingStore {
     static func forEditing(_ video: URL, info: RecordingInfo) async throws -> RecordingPackage {
         if let existing = package(for: video) {
             let owner = existing.folder.appendingPathComponent("owner.bookmark")
-            if !FileManager.default.fileExists(atPath: owner.path) { rememberOwner(video, in: owner) }
+            rememberOwner(video, in: owner)
             return existing
         }
         let created = try await create(from: video, info: info)
@@ -100,7 +120,7 @@ enum RecordingStore {
     }
 
     private static func rememberOwner(_ video: URL, in file: URL) {
-        guard let data = try? video.bookmarkData() else { return }
+        guard let data = try? URL(fileURLWithPath: video.path).bookmarkData(options: [], includingResourceValuesForKeys: ownerKeys, relativeTo: nil) else { return }
         try? data.write(to: file, options: .atomic)
     }
 
@@ -183,8 +203,14 @@ enum RecordingExporter {
         let files = FileManager.default
         var place = target
         do {
-            if files.fileExists(atPath: target.path) { try files.trashItem(at: target, resultingItemURL: nil) }
-            try files.moveItem(at: draft, to: place)
+            // 剪辑期间原件可能被移动，原路径也可能已有其他文件。只替换仍属于本工程的成片。
+            let exists = files.fileExists(atPath: target.path)
+            if exists, !RecordingStore.owns(target, project: id) {
+                place = try publish(draft, to: target)
+            } else {
+                if exists { try files.trashItem(at: target, resultingItemURL: nil) }
+                try files.moveItem(at: draft, to: target)
+            }
         } catch {
             place = ImageOutput.uniqueURL(ext: "mp4")
             try files.moveItem(at: draft, to: place)

@@ -19,6 +19,23 @@ struct ControlRequest: Codable, Equatable {
     var seconds: Double?
     var microphone: Bool?
     var gif: Bool?
+
+    /// 客户端与接收端共用的检查。先核对编号，再减一取屏幕，避免越界和整数溢出。
+    func validate() throws {
+        switch target {
+        case .screen(let number?) where number < 1: throw ControlError("屏幕编号从 1 开始。")
+        case .window(0): throw ControlError("请选择有效的窗口编号。")
+        case .app(let name) where name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty:
+            throw ControlError("请填写应用名称。")
+        case .region(let rect):
+            guard rect.size.width >= 1, rect.size.height >= 1, rect.origin.x.isFinite, rect.origin.y.isFinite,
+                  rect.maxX.isFinite, rect.maxY.isFinite else { throw ControlError("区域宽高至少为 1，坐标必须是有限数。") }
+        default: break
+        }
+        if command == .record {
+            guard let seconds, (0.5...600).contains(seconds) else { throw ControlError("录制时长要在 0.5 到 600 秒之间。") }
+        }
+    }
 }
 
 struct ControlReply: Codable, Equatable {

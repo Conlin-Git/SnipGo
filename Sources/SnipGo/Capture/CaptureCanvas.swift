@@ -24,7 +24,13 @@ final class CaptureCanvas {
     func setTextLines(_ rects: [CGRect], in selection: CGRect) { lines = (selection, rects) }
 
     /// 盖在原图上的译文，位于标注之下
-    var translation: (rect: CGRect, image: CGImage)? { didSet { redraw() } }
+    var translation: (rect: CGRect, image: CGImage)? {
+        didSet {
+            // 放大镜也会取用译文层，开关或更换译文时不能沿用之前的标注位图。
+            revision &+= 1
+            redraw()
+        }
+    }
     /// 单击选中的窗口及其轮廓；选区一旦移动或调整就按普通矩形处理
     private var window: (rect: CGRect, selection: CGRect, mask: Task<CGImage?, Never>)?
 

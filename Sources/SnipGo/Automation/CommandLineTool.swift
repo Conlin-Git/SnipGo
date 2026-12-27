@@ -93,6 +93,7 @@ enum CommandLineTool {
             guard options.request.seconds != nil else { throw ControlError("录屏要用 -t 指定秒数。") }
             options.request.gif = options.output?.lowercased().hasSuffix(".gif") == true
         }
+        try options.request.validate()
         return options
     }
 
