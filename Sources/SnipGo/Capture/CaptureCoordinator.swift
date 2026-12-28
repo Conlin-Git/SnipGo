@@ -79,7 +79,8 @@ final class CaptureCoordinator: SelectionViewDelegate {
         guard let view = canvas.views.first, let sel = canvas.selection, let base = view.renderResult(annotated: false), keepLastCut(in: view) else { return }
         let zoom = view.snapshot.zoom, size = CGSize(width: sel.width / zoom, height: sel.height / zoom)
         let annotations = canvas.annotations.map { $0.mapped(offset: CGPoint(x: -sel.minX, y: -sel.minY), scale: 1 / zoom) }
-        reopen(EditSource(base: base, record: EditRecord(size: size, annotations: annotations, backdrop: canvas.backdrop)))
+        let undo = canvas.undoSteps { $0.mapped(offset: CGPoint(x: -sel.minX, y: -sel.minY), scale: 1 / zoom) }
+        reopen(EditSource(base: base, record: EditRecord(size: size, annotations: annotations, backdrop: canvas.backdrop)), undo: undo)
         self.canvas?.flash("显示器有变化，在这里接着改")
     }
 
@@ -116,7 +117,7 @@ final class CaptureCoordinator: SelectionViewDelegate {
                 guard !snapshots.isEmpty else { throw NSError(domain: "SnipGo", code: 1, userInfo: [NSLocalizedDescriptionKey: "没有可用的显示器"]) }
                 if intent == .fullScreen {
                     let mouse = NSEvent.mouseLocation
-                    let shot = snapshots.first { $0.screen.frame.contains(mouse) } ?? snapshots[0]
+                    let shot = snapshots.first { $0.screen.hasMouse(at: mouse) } ?? snapshots[0]
                     self.isActive = false
                     self.deliver(shot.image, pointSize: shot.screen.frame.size)
                     return
@@ -183,6 +184,7 @@ final class CaptureCoordinator: SelectionViewDelegate {
 
     private func edit(_ load: @escaping @MainActor () async -> EditSource?) {
         guard !isActive, !isOutputInProgress, deliveries == 0, !Self.dialogIsOpen() else { return }
+        ScreenRuler.current?.close()
         RecentCaptures.shared.dismissThumbnail()
         isActive = true
         mode = .screenshot
@@ -203,8 +205,7 @@ final class CaptureCoordinator: SelectionViewDelegate {
 
     /// 鼠标所在的屏幕；合盖、插拔显示器的瞬间可能一块都没有
     private static var mouseScreen: NSScreen? {
-        let mouse = NSEvent.mouseLocation
-        return NSScreen.screens.first { $0.frame.contains(mouse) } ?? NSScreen.main ?? NSScreen.screens.first
+        NSScreen.with(NSEvent.mouseLocation) ?? NSScreen.main ?? NSScreen.screens.first
     }
 
     /// 图片在屏幕上的显示范围：四周留出工具栏，放不下时缩小；原点对齐像素，导出时不重采样
@@ -227,8 +228,9 @@ final class CaptureCoordinator: SelectionViewDelegate {
         original.low /= zoom
         original.high /= zoom
         guard let result = original.apply(to: base, size: size) else { canvas.flash("这一条剪不了，请换个范围"); return }
-        guard keepLastCut(in: view), let before = BeforeCut(base, pixels: result.pixels, rows: strip.rows, record: EditRecord(size: size, annotations: annotations, backdrop: nil))
+        guard keepLastCut(in: view), var before = BeforeCut(base, pixels: result.pixels, rows: strip.rows, record: EditRecord(size: size, annotations: annotations, backdrop: nil))
         else { canvas.flash("这一条剪不了，请换个范围"); return }
+        before.undo = canvas.undoSteps { $0.mapped(offset: CGPoint(x: -sel.minX, y: -sel.minY), scale: 1 / zoom) }
         beforeCuts.append(before)
         if beforeCuts.count > 10 { beforeCuts.removeFirst() }
         reopen(EditSource(base: result.image, record: EditRecord(size: result.size, annotations: result.cut.shift(annotations), backdrop: nil)))
@@ -242,27 +244,28 @@ final class CaptureCoordinator: SelectionViewDelegate {
         return true
     }
 
-    /// 换一张底图继续编辑：先铺好新的再撤下旧的，中间不露出桌面
-    private func reopen(_ source: EditSource) {
+    /// 换一张底图继续编辑：先铺好新的再撤下旧的，中间不露出桌面。undo 为换图之前还能撤销的各步，坐标与 source 一致
+    private func reopen(_ source: EditSource, undo: [[Annotation]] = []) {
         guard let screen = Self.mouseScreen else { return }   // 原来的画面还在，屏幕回来后接着改
         let old = overlays, oldCanvas = canvas
         overlays.removeAll()
         contents.removeAll()
         intent = .select
-        presentEditor(source, on: screen)
+        presentEditor(source, on: screen, undo: undo)
         canvas?.canRestoreCut = !beforeCuts.isEmpty
         canvas?.refreshBars()
         old.forEach { $0.orderOut(nil); $0.close() }
         oldCanvas?.detachViews()
     }
 
-    private func presentEditor(_ source: EditSource, on screen: NSScreen) {
+    private func presentEditor(_ source: EditSource, on screen: NSScreen, undo: [[Annotation]] = []) {
         let (area, zoom) = Self.editorArea(image: CGSize(width: source.base.width, height: source.base.height), size: source.record.size, visible: screen.visibleFrame)
         let canvas = CaptureCanvas(mode: .screenshot)
         canvas.isShaped = source.base.hasTransparentCorner
         show([ScreenSnapshot(screen: screen, image: source.base, area: area, zoom: zoom)], on: canvas)
         canvas.selection = area
-        canvas.load(source.record.annotations.map { $0.mapped(offset: .zero, scale: zoom).mapped(offset: area.origin, scale: 1) })
+        func placed(_ list: [Annotation]) -> [Annotation] { list.map { $0.mapped(offset: .zero, scale: zoom).mapped(offset: area.origin, scale: 1) } }
+        canvas.load(placed(source.record.annotations), undo: undo.map(placed))
         if let backdrop = source.record.backdrop {
             Backdrop.saved = backdrop
             contents.first?.selectionView.toggleBackdrop()
@@ -309,7 +312,7 @@ final class CaptureCoordinator: SelectionViewDelegate {
             overlays.append(w)
             contents.append(content)
             w.orderFrontRegardless()
-            if snap.screen.frame.contains(mouse) { keyWindow = w }
+            if snap.screen.hasMouse(at: mouse) { keyWindow = w }
         }
         NSApp.activate(ignoringOtherApps: true)
         let kw = keyWindow ?? overlays.first
@@ -352,18 +355,27 @@ final class CaptureCoordinator: SelectionViewDelegate {
         restoreFocus()
     }
 
+    /// 把焦点还给之前的应用；测试时替换
+    var activate: (NSRunningApplication) -> Void = { $0.activate() }
+
     func restoreFocus() {
-        let otherVisible = NSApp.windows.contains { $0.isVisible && !($0 is OverlayWindow) && !($0 is RecordingBoundary) && !($0 is FloatingPanel) && !($0 is RecentThumbnailPanel) && $0.className != "NSStatusBarWindow" }
-        if !otherVisible {
-            if let app = previousApp {
-                app.activate()
-            } else if RecordingSession.isRecording {
-                NSApp.deactivate()
-            } else {
-                NSApp.hide(nil)
-            }
+        if let app = previousApp {
+            // 原来在用别的应用，就算 SnipGo 还开着钉图、设置或剪辑窗口也要还回去，否则截完图键盘还在 SnipGo 手里
+            activate(app)
+        } else if !Self.hasOwnWindows {
+            // 录屏、钉图和屏幕翻译还浮在桌面上时只让出焦点，隐藏应用会把它们一起收走
+            let floats = RecordingSession.isRecording || LiveTranslation.current != nil || NSApp.windows.contains { $0.isVisible && ($0 is PinWindow || $0 is LivePinPanel) }
+            if floats { NSApp.deactivate() } else { NSApp.hide(nil) }
         }
         previousApp = nil
+    }
+
+    /// 设置、剪辑这类要用键盘的窗口。遮罩、提示和钉图只是浮在上面，不算
+    private static var hasOwnWindows: Bool {
+        NSApp.windows.contains { window in
+            window.isVisible && window.className != "NSStatusBarWindow" && !(window is OverlayWindow || window is RecordingBoundary || window is FloatingPanel
+                || window is RecentThumbnailPanel || window is PinWindow || window is LivePinPanel)
+        }
     }
 
     // MARK: - SelectionViewDelegate
@@ -382,8 +394,7 @@ final class CaptureCoordinator: SelectionViewDelegate {
         case .scroll: startScroll(view)
         case .livePin:
             guard let canvas, let sel = canvas.selection else { return }
-            let center = CGPoint(x: sel.midX, y: sel.midY)
-            guard let window = canvas.windows.first(where: { $0.rect.contains(center) }) else {
+            guard let window = canvas.windowForSelection else {
                 canvas.selection = nil
                 intent = .livePin
                 canvas.flash("这里没有窗口，请重新选择")
@@ -610,7 +621,7 @@ final class CaptureCoordinator: SelectionViewDelegate {
         case .restoreCut:
             guard let last = beforeCuts.last, let base = last.image(after: view.snapshot.image) else { return }
             beforeCuts.removeLast()
-            reopen(EditSource(base: base, record: last.record))
+            reopen(EditSource(base: base, record: last.record), undo: last.undo)
         case .scroll:
             startScroll(view)
         case .startRecord:

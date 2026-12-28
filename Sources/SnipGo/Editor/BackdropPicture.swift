@@ -162,8 +162,7 @@ struct BackdropSwatches: View {
     private func useWallpaper() {
         let before = (value.preset, value.picture)
         Task { @MainActor in
-            let mouse = NSEvent.mouseLocation
-            guard let screen = NSScreen.screens.first(where: { $0.frame.contains(mouse) }) ?? NSScreen.main else { return }
+            guard let screen = NSScreen.with(NSEvent.mouseLocation) ?? NSScreen.main else { return }
             do {
                 let image = try await BackdropPicture.wallpaper(of: screen)
                 let id = try await Task.detached(priority: .userInitiated) { try BackdropPicture.add(image) }.value

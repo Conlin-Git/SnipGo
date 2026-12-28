@@ -13,6 +13,12 @@ struct ScreenSnapshot {
     var zoom: CGFloat = 1
 }
 
+extension NSScreen {
+    /// 鼠标顶到屏幕最上沿时，位置正好等于屏幕上边界。CGRect 的上边不算在内，会认成别的屏幕，要用系统判断鼠标的规则
+    func hasMouse(at point: CGPoint) -> Bool { NSMouseInRect(point, frame, false) }
+    static func with(_ point: CGPoint) -> NSScreen? { screens.first { $0.hasMouse(at: point) } }
+}
+
 /// 一块显示器的编号、位置、尺寸和缩放。进出全屏、改程序坞大小也会收到屏幕变化的通知，要靠它判断是不是真的变了
 struct ScreenPlace: Equatable {
     let id: CGDirectDisplayID?

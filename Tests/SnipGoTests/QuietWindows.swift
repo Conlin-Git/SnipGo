@@ -1,5 +1,6 @@
 import AppKit
 import ObjectiveC
+@testable import SnipGo
 
 /// 后台静默：窗口都放到桌面之下（按窗口截图仍能拍到），不激活应用、不抢焦点
 @MainActor
@@ -8,6 +9,7 @@ enum QuietWindows {
 
     static func install() {
         NSApplication.shared.setActivationPolicy(.prohibited)
+        CaptureCoordinator.shared.activate = { _ in }   // 截图结束时不去激活用户正在用的应用
         guard !installed else { return }
         installed = true
         for (old, new) in [(#selector(NSWindow.makeKeyAndOrderFront(_:)), #selector(NSWindow.quiet_makeKeyAndOrderFront(_:))),

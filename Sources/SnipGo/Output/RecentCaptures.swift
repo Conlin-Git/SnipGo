@@ -258,7 +258,7 @@ final class RecentCaptures: NSObject, NSTableViewDataSource, NSTableViewDelegate
         indexTexts()
         refresh()
         dismissThumbnail()
-        guard showsThumbnail, let screen = NSScreen.screens.first(where: { $0.frame.contains(NSEvent.mouseLocation) }) ?? NSScreen.main else { return }
+        guard showsThumbnail, let screen = NSScreen.with(NSEvent.mouseLocation) ?? NSScreen.main else { return }
         let thumbnail = RecentThumbnailPanel(image: previewImage(file), screen: screen,
             export: { [weak self] in self?.beginDrag([file]); return file.url as NSURL },
             dropped: { [weak self] in self?.endDrag() },

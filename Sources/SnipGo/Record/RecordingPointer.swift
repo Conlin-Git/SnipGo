@@ -29,7 +29,8 @@ final class RecordingPointer {
     }
 
     func state(at point: CGPoint) -> State {
-        guard region.width > 0, region.height > 0, region.contains(point) else { return State() }
+        // 点菜单栏时鼠标常顶在屏幕最上沿，正好落在范围的上边界上，也要算在内
+        guard region.width > 0, region.height > 0, NSMouseInRect(point, region, false) else { return State() }
         return State(position: CGPoint(x: point.x - region.minX, y: point.y - region.minY), regionSize: region.size)
     }
 

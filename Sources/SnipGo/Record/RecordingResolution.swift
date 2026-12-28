@@ -23,6 +23,18 @@ enum RecordingResolution: String, CaseIterable {
         }
     }
 
+    /// 编码器只收偶数像素。范围是奇数时，系统会把整个画面缩掉一个像素去凑，文字和细线都会发虚，
+    /// 所以少录一行或一列，其余逐像素不变。以左上角为准。
+    static func evenRegion(_ rect: CGRect, scale: CGFloat) -> CGRect {
+        guard scale > 0 else { return rect }
+        func even(_ length: CGFloat) -> CGFloat {
+            let pixels = (length * scale).rounded()
+            return pixels < 2 ? length : (pixels / 2).rounded(.down) * 2 / scale   // 不足两个像素时不放大，免得超出范围
+        }
+        let size = CGSize(width: even(rect.width), height: even(rect.height))
+        return CGRect(x: rect.minX, y: rect.maxY - size.height, width: size.width, height: size.height)
+    }
+
     func outputSize(for nativeSize: CGSize) -> CGSize {
         func evenPixels(_ value: CGFloat) -> CGFloat { max(2, (value / 2).rounded(.down) * 2) }
         let width = evenPixels(nativeSize.width.rounded())

@@ -159,7 +159,7 @@ final class RecordingSession: NSObject, SCStreamDelegate {
         windowFrame = window?.rect
         self.snapshot = snapshot
         self.display = display
-        self.rect = rect
+        self.rect = window == nil ? RecordingResolution.evenRegion(rect, scale: snapshot.screen.backingScaleFactor) : rect
         let directory = plan == nil ? AppSettings.saveDirectory : FileManager.default.temporaryDirectory
         try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         self.rawURL = directory.appendingPathComponent(".snipgo-\(UUID().uuidString).mp4")
@@ -347,7 +347,7 @@ final class RecordingSession: NSObject, SCStreamDelegate {
     }
 
     private func noteClick(_ point: CGPoint) {
-        guard let clock, !isDrawing, region.contains(point), isOver(point) else { return }
+        guard let clock, !isDrawing, NSMouseInRect(point, region, false), isOver(point) else { return }
         let at = CGPoint(x: (point.x - region.minX) / region.width, y: (point.y - region.minY) / region.height)
         info.clicks.append(RecordedClick(time: clock, point: placement?.place(at) ?? at))
     }
@@ -355,7 +355,7 @@ final class RecordingSession: NSObject, SCStreamDelegate {
     /// 鼠标下面确实是录制的窗口，而不是挡在上面的其他窗口
     private func isOver(_ point: CGPoint) -> Bool {
         guard let window else { return true }
-        return region.contains(point) && NSWindow.windowNumber(at: point, belowWindowWithWindowNumber: 0) == Int(window.id)
+        return NSMouseInRect(point, region, false) && NSWindow.windowNumber(at: point, belowWindowWithWindowNumber: 0) == Int(window.id)
     }
 
     /// 窗口移动后，点击和指针的位置要跟着换算

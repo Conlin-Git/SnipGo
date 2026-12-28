@@ -4,9 +4,8 @@ import AppKit
 @MainActor
 enum CaptureCountdown {
     static func run(seconds: Int) async throws {
-        let mouse = NSEvent.mouseLocation
         // 合盖、插拔显示器的瞬间可能一块屏幕都没有
-        guard let screen = NSScreen.screens.first(where: { $0.frame.contains(mouse) }) ?? NSScreen.main ?? NSScreen.screens.first
+        guard let screen = NSScreen.with(NSEvent.mouseLocation) ?? NSScreen.main ?? NSScreen.screens.first
         else { throw NSError(domain: "SnipGo", code: 1, userInfo: [NSLocalizedDescriptionKey: "没有可用的显示器"]) }
         let size = NSSize(width: 150, height: 92)
         let panel = FloatingPanel(rect: NSRect(x: screen.visibleFrame.midX - size.width / 2, y: screen.visibleFrame.minY + 48,

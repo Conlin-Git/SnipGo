@@ -350,6 +350,9 @@ final class LiveTranslation {
         frame.contentView = outline
         frame.hasShadow = false
         frame.ignoresMouseEvents = true
+        // 应用被隐藏时翻译还在进行，浮窗不能跟着消失
+        frame.canHide = false
+        bar.canHide = false
         let visible = screen.visibleFrame
         let host = NSHostingView(rootView: LiveTranslationBar(model: model, translator: translator, width: width) { [weak self] size in self?.place(size, in: visible) } onLayer: { [weak self] in self?.show($0) }
             onClose: { [weak self] in self?.close() })

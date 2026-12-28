@@ -168,19 +168,20 @@ public final class ScrollStitcher: @unchecked Sendable {
                 (top, bottom, offset) = (start, tail, step)
             }
         }
-        guard let dy = offset ?? emptyTableOffset(prev, feats, top: top, bottom: bottom) else {
+        guard let found = offset ?? emptyTableOffset(prev, feats, top: top, bottom: bottom) else {
             rejected += 1
             sameStepCount = 0
             return .rejected
         }
-        if dy == 0 { return .unchanged }
+        if found == 0 { return .unchanged }
+        let dy = refined(found, prev, feats, top: top, bottom: bottom)
 
         // 滚到一半才出现的固定栏。慢滚时可能只有几行对不上，仍在整行匹配的容差里。
         // 纯色底边没有纹理，不能据此缩小查找位移的范围。位移已知后，首对帧也要
         // 核对这段留白是否遮住了滚动正文，否则慢滚时会不断把空白接进长图。
         if rejected < 2 {
             let fixed = detectFixed(prev, feats, allowPlainBottom: true)
-            if fixed.0 + fixed.1 <= H / 3, stripRows > 0, dy != rowOffset { top = max(top, fixed.0) }
+            if fixed.0 + fixed.1 <= H / 3, stripRows > 0, found != rowOffset { top = max(top, fixed.0) }
             if fixed.0 + fixed.1 <= H / 3 || (fixed.0 == top && fixed.1 < H / 3 && fixed.0 + fixed.1 <= H / 2) {
                 bottom = max(bottom, fixed.1)
             }
@@ -745,6 +746,42 @@ public final class ScrollStitcher: @unchecked Sendable {
         }
         if ambiguous.first == 0 { return 0 }
         return nil
+    }
+
+    /// 渐变和照片上下错开一两行，每行的平均亮度差不了多少，都在匹配阈值以内，重叠多一行的错误位移反而占优，接缝处会少几行。
+    /// 真正的位移上每一行都是原样照搬的，所以在附近逐步挪动，几乎处处更吻合才挪；挪完要几乎每一行都对得上才采用，否则维持原来的位移。
+    private func refined(_ found: Int, _ prev: Features, _ cur: Features, top: Int, bottom: Int) -> Int {
+        let end = prev.rows - bottom, blocks = Features.blocks
+        /// 当前帧第 y 行与上一帧第 y+dy 行的差。停在原处没动的列（固定侧栏、按钮）不算，它们总是位移越小越吻合
+        func difference(_ y: Int, _ dy: Int) -> Float {
+            var sum: Float = 0
+            for i in (y * blocks)..<((y + 1) * blocks) where abs(cur.values[i] - prev.values[i]) > 0.01 { sum += abs(cur.values[i] - prev.values[i + dy * blocks]) }
+            return sum / Float(blocks)
+        }
+        func isBetter(_ next: Int, than now: Int) -> Bool {
+            guard next > 0, end - max(next, now) - top >= 24 else { return false }
+            var better = 0, worse = 0
+            for y in top..<(end - max(next, now)) {
+                let gain = difference(y, now) - difference(y, next)
+                if gain > 0.05 { better += 1 } else if gain < -0.05 { worse += 1 }
+            }
+            return better >= 8 && worse * 10 <= better
+        }
+        guard (top..<(end - found)).contains(where: { difference($0, found) > 0.05 }) else { return found }
+        var dy = found
+        for _ in 0..<8 {
+            // 渐变里的抖动纹每隔几行重复，只看相邻一两行会停在半路
+            guard let next = (1...12).lazy.flatMap({ [dy + $0, dy - $0] }).first(where: { isBetter($0, than: dy) }) else { break }
+            dy = next
+        }
+        guard dy != found else { return found }
+        let rows = top..<(end - dy)
+        guard rows.filter({ difference($0, dy) > 0.05 }).count * 10 <= rows.count else { return found }
+        // 正文稀疏时整行的票数由别的内容决定，比如正在移动的侧栏。只要有一块原来原样吻合、换过去就对不上，原来的位移就是对的
+        let broken = ((top * blocks)..<((end - max(dy, found)) * blocks)).contains {
+            abs(cur.values[$0] - prev.values[$0 + found * blocks]) < 0.05 && abs(cur.values[$0] - prev.values[$0 + dy * blocks]) > 1
+        }
+        return broken ? found : dy
     }
 
     /// 表格各行往往只差编号、金额几个字，整行平均后看不出来。逐块再看一遍：对不上、又不是停在原处不动的内容，

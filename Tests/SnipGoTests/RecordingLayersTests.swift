@@ -31,6 +31,32 @@ final class RecordingLayersTests: XCTestCase {
         return buffer!
     }
 
+    /// 成片还是两条音轨（混音失败过）时，没有改动也能按 ⌘S 混成一条；混好以后再按就不重新导出
+    @MainActor
+    func testSaveShortcutMixesSeparateTracks() async throws {
+        QuietWindows.install()
+        let oldRecent = RecentRecordings.file
+        RecentRecordings.file = folder.appendingPathComponent("recordings.json")
+        defer { RecentRecordings.file = oldRecent }
+        let url = try await makeVideo(1, sounds: [{ _ in 0.2 }, { _ in 0.1 }]) { ctx, _ in ctx.setFillColor(.white); ctx.fill(CGRect(x: 0, y: 0, width: 4, height: 4)) }
+        RecordingEditor.open(try await RecordingStore.forEditing(url, info: RecordingInfo()), url: url)
+        let window = try XCTUnwrap(NSApp.windows.first { $0.representedURL == url })
+        defer { window.close() }
+        let save = try XCTUnwrap(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: .command, timestamp: 0, windowNumber: 0, context: nil, characters: "s", charactersIgnoringModifiers: "s", isARepeat: false, keyCode: 1))
+        func tracks() async -> Int { (try? await AVURLAsset(url: url).loadTracks(withMediaType: .audio))?.count ?? 0 }
+        let before = await tracks()
+        XCTAssertEqual(before, 2)
+        var left = 100
+        while await tracks() != 1, left > 0 { XCTAssertTrue(window.performKeyEquivalent(with: save)); try await Task.sleep(for: .milliseconds(100)); left -= 1 }
+        let after = await tracks()
+        XCTAssertEqual(after, 1)
+        try await Task.sleep(for: .milliseconds(500))
+        let mixed = ControlFileIdentity(url.path)
+        XCTAssertTrue(window.performKeyEquivalent(with: save))
+        try await Task.sleep(for: .milliseconds(500))
+        XCTAssertEqual(ControlFileIdentity(url.path), mixed)
+    }
+
     /// 30 帧的视频，声音由各条音轨的波形函数给出
     private func makeVideo(_ seconds: Double, sounds: [@Sendable (Double) -> Float] = [], _ draw: (CGContext, Double) -> Void) async throws -> URL {
         let url = folder.appending(path: "\(UUID().uuidString).mp4"), writer = try AVAssetWriter(outputURL: url, fileType: .mp4)

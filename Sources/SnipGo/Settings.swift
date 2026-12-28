@@ -499,7 +499,23 @@ struct Shortcut: Equatable {
         case kVK_F10: return "F10"
         case kVK_F11: return "F11"
         case kVK_F12: return "F12"
+        case kVK_F13: return "F13"
+        case kVK_F14: return "F14"
+        case kVK_F15: return "F15"
+        case kVK_F16: return "F16"
+        case kVK_F17: return "F17"
+        case kVK_F18: return "F18"
+        case kVK_F19: return "F19"
+        case kVK_F20: return "F20"
+        case kVK_ForwardDelete: return "⌦"
+        case kVK_ANSI_KeypadEnter: return "⌅"
+        case kVK_Home: return "↖"
+        case kVK_End: return "↘"
+        case kVK_PageUp: return "⇞"
+        case kVK_PageDown: return "⇟"
         default:
+            // 系统说的「忽略修饰键」不包括 ⇧，⇧⌘2 会得到 @
+            if event.modifierFlags.contains(.shift), let text = event.characters(byApplyingModifiers: []), !text.isEmpty { return text.uppercased() }
             return (event.charactersIgnoringModifiers ?? "?").uppercased()
         }
     }

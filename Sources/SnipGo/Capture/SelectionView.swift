@@ -626,7 +626,7 @@ final class SelectionView: NSView {
     }
 
     private func magnifierFrame(at p: CGPoint) -> CGRect? {
-        guard showsMagnifier, bounds.contains(p) else { return nil }
+        guard showsMagnifier, NSMouseInRect(p, bounds, false) else { return nil }
         let w = Self.magSide, h = Self.magSide + Self.magInfoHeight
         var x = p.x + 20, y = p.y - 20 - h
         if x + w > bounds.maxX - 4 { x = p.x - 20 - w }
@@ -821,7 +821,7 @@ final class SelectionView: NSView {
     }
 
     override func mouseExited(with event: NSEvent) {
-        if let c = canvas.cursor, bounds.contains(c), case .none = drag { canvas.cursor = nil }
+        if let c = canvas.cursor, NSMouseInRect(c, bounds, false), case .none = drag { canvas.cursor = nil }
     }
 
     override func rightMouseDown(with event: NSEvent) {
@@ -973,7 +973,9 @@ final class SelectionView: NSView {
                     return
                 }
                 if tool == .text {
-                    beginText(at: p)
+                    // 点在已有文字上接着改它，不在上面再叠一个空输入框
+                    let index = canvas.annotationIndex(at: p).flatMap { annotations[$0].tool == .text ? $0 : nil }
+                    beginText(at: p, editing: index)
                     return
                 }
                 let size = AppSettings.annotationSize
@@ -1196,8 +1198,9 @@ final class SelectionView: NSView {
         switch drag {
         case .none:
             return
-        case .creating:
+        case .creating(let start):
             created = true
+            canvas.clickedWindow = didDrag ? nil : canvas.windows.first { $0.rect.contains(start) }
             if !didDrag {
                 // 单击：选择鼠标下的窗口（无窗口则整屏）
                 delegate?.selectionViewDidBegin(self)
@@ -1280,6 +1283,13 @@ final class SelectionView: NSView {
         canvas.isCutting = false
         textBar?.setActive(nil)
         showBars()
+    }
+
+    /// 挑到一半改用别的功能：先退出剪取，否则之后在图上一拖又会剪掉一段
+    private func leaveCutting() {
+        guard canvas.isCutting else { return }
+        canvas.isCutting = false
+        canvas.views.forEach { $0.textBar?.setActive(nil) }
     }
 
     /// 整屏像素，拖选区时用来找边界；第一次按下鼠标前在后台准备好
@@ -1381,7 +1391,9 @@ final class SelectionView: NSView {
         case ("-", .command): magnify(to: magnification / 1.5, at: anchor)
         case ("0", .command): resetMagnification()
         case ("a", .command) where !annotations.isEmpty && textCard == nil: setTool(nil); canvas.select(Array(annotations.indices)); showBars()
-        case ("c", [.command, .shift]) where canvas.selectedIndex != nil: copyAnnotations()
+        case ("c", [.command, .shift]):
+            // 没选中标注时不能当成 ⌘C，那会复制整张图并退出截图
+            if canvas.selectedIndex != nil { copyAnnotations() } else { canvas.flash("请先选中要拷贝的标注") }
         case ("v", .command) where !CaptureCanvas.clipboard.isEmpty && textCard == nil: pasteAnnotations()
         case ("]", .command) where canvas.selectedIndex != nil: canvas.moveSelected(.forward)
         case ("[", .command) where canvas.selectedIndex != nil: canvas.moveSelected(.backward)
@@ -1550,6 +1562,7 @@ final class SelectionView: NSView {
 
     private func showTextCard(translate: Bool) {
         guard let sel = selection else { return }
+        leaveCutting()
         resetMagnification()   // 卡片和图上选字按原位置摆放
         if let card = textCard, card.anchor == sel {
             // 同一选区：复用已识别的文字，只切换显示内容
@@ -1614,6 +1627,7 @@ final class SelectionView: NSView {
     func toggleBackdrop() {
         if backdropCard != nil { closeBackdropCard(); return }
         guard selection != nil else { return }
+        leaveCutting()
         resetMagnification()
         closeTextCard()
         let card = BackdropCard()
@@ -1868,17 +1882,23 @@ final class SelectionView: NSView {
 
     /// 荧光笔要贴合文字，选中工具时先在后台认出各行的位置
     private func findTextLines() {
-        guard let sel = selection, canvas.textLines(in: sel) == nil, let image = renderResult(translated: false, annotated: false) else { return }
-        Task { [weak self] in
-            guard let fragments = try? await TextRecognizer.recognize(image) else { return }
+        guard let sel = selection, canvas.textLines(in: sel) == nil, canvas.lineSearch?.selection != sel,
+              let image = renderResult(translated: false, annotated: false) else { return }
+        canvas.lineSearch = (sel, Task { [weak canvas] in
+            let fragments = try? await TextRecognizer.recognize(image)
+            guard !Task.isCancelled, let canvas else { return }
             let k = sel.width / CGFloat(image.width)
-            self?.canvas.setTextLines(fragments.map { CGRect(x: sel.minX + $0.minX * k, y: sel.maxY - $0.maxY * k, width: ($0.maxX - $0.minX) * k, height: ($0.maxY - $0.minY) * k) }, in: sel)
-        }
+            if let fragments {
+                canvas.setTextLines(fragments.map { CGRect(x: sel.minX + $0.minX * k, y: sel.maxY - $0.maxY * k, width: ($0.maxX - $0.minX) * k, height: ($0.maxY - $0.minY) * k) }, in: sel)
+            }
+            canvas.lineSearch = nil   // 没认出来时，下次选荧光笔再试
+        })
     }
 
     private func setTool(_ t: AnnotationTool?) {
         if t == .highlighter { findTextLines() }
         if t == .blur { canvas.views.forEach { $0.prepareBlur() } }
+        leaveCutting()
         canvas.commitPendingText()
         canvas.selectedIndex = nil
         tool = t

@@ -42,7 +42,7 @@ final class ScreenRuler {
             window.orderFrontRegardless()
         }
         NSApp.activate(ignoringOtherApps: true)
-        let key = windows.first { $0.frame.contains(mouse) } ?? windows.first
+        let key = windows.first { NSMouseInRect(mouse, $0.frame, false) } ?? windows.first
         key?.makeKeyAndOrderFront(nil)
         key?.makeFirstResponder(key?.contentView)
     }
@@ -129,7 +129,7 @@ final class RulerView: NSView {
     private var cursor: CGPoint?
 
     private func measure(at p: CGPoint) -> Measure? {
-        guard let finder, bounds.contains(p) else { return nil }
+        guard let finder, NSMouseInRect(p, bounds, false) else { return nil }
         let x = Int(p.x * scale), y = Int((bounds.height - p.y) * scale), gap = finder.gap(atX: x, y: y, tolerance: tolerance)
         return Measure(rect: view(CGRect(x: gap.x.lowerBound, y: gap.y.lowerBound, width: gap.x.count, height: gap.y.count)), isGap: true, center: p,
                        pixels: CGSize(width: gap.x.count, height: gap.y.count))

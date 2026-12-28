@@ -14,7 +14,7 @@ enum CopyToast {
         let content = ToastView(text: text, swatch: swatch, success: success)
         let size = content.frame.size
         // 放在鼠标右下方，超出屏幕时翻到另一侧
-        let screen = NSScreen.screens.first { $0.frame.contains(point) } ?? NSScreen.main
+        let screen = NSScreen.with(point) ?? NSScreen.main
         let visible = screen?.frame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
         var origin = CGPoint(x: point.x + 16, y: point.y - 16 - size.height)
         if origin.x + size.width > visible.maxX - 8 { origin.x = point.x - 16 - size.width }

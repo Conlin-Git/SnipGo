@@ -173,6 +173,8 @@ struct StripCut: Equatable {
 /// 剪之前的样子，供撤销。整张图很占内存，只留剪掉的那一条，撤销时和剪完的图拼回去
 struct BeforeCut {
     let record: EditRecord
+    /// 剪之前还能撤销的各步标注，坐标与 record 一致；撤销剪取后接着往前撤
+    var undo: [[Annotation]] = []
     private let rows: Bool
     /// 剪掉的那一条在原图里的位置（像素，左下角为原点）；nil 表示 picture 就是整张
     private let start: Int?
@@ -202,7 +204,13 @@ struct BeforeCut {
     }
 
     /// 剪完的图即将换掉，趁现在拼好留整张
-    func whole(after: CGImage) -> BeforeCut? { image(after: after).map { BeforeCut(whole: $0, record: record) } }
+    func whole(after: CGImage) -> BeforeCut? {
+        image(after: after).map {
+            var kept = BeforeCut(whole: $0, record: record)
+            kept.undo = undo
+            return kept
+        }
+    }
 
     private static func compose(_ w: Int, _ h: Int, like image: CGImage, _ pieces: [(image: CGImage, x: Int, y: Int)]) -> CGImage? {
         guard let ctx = CGContext(data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: 0, space: AnnotationRenderer.textureColorSpace(image),

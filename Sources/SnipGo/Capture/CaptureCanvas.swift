@@ -24,6 +24,8 @@ final class CaptureCanvas {
     private var lines: (selection: CGRect, rects: [CGRect])?
     func textLines(in selection: CGRect?) -> [CGRect]? { lines?.selection == selection ? lines?.rects : nil }
     func setTextLines(_ rects: [CGRect], in selection: CGRect) { lines = (selection, rects) }
+    /// 正在认的各行文字。反复开关荧光笔时同一个选区只认一次，截图结束就停下，不拖慢之后的识字
+    var lineSearch: (selection: CGRect, task: Task<Void, Never>)? { didSet { oldValue?.task.cancel() } }
 
     /// 盖在原图上的译文，位于标注之下
     var translation: (rect: CGRect, image: CGImage)? {
@@ -92,6 +94,14 @@ final class CaptureCanvas {
         guard pendingAction == nil || editing else { flash("正在绘制译文，请稍候"); return }
         pendingAction = action
     }
+    /// 单击时鼠标下的窗口。叠在一起的窗口，只看选区中心会认成盖在它上面的那个
+    var clickedWindow: CapturableWindow?
+    /// 选区对应的窗口：单击的就是那一个，拖出的区域取中心所在的
+    var windowForSelection: CapturableWindow? {
+        guard let selection else { return nil }
+        return clickedWindow ?? windows.first { $0.rect.contains(CGPoint(x: selection.midX, y: selection.midY)) }
+    }
+
     /// 单击选中的窗口及其轮廓；选区一旦移动或调整就按普通矩形处理
     private var window: (rect: CGRect, selection: CGRect, mask: Task<CGImage?, Never>)?
 
@@ -384,14 +394,22 @@ final class CaptureCanvas {
     /// 背景美化；背景卡片打开时才有值
     var backdrop: Backdrop? { didSet { if oldValue != backdrop { invalidatePendingAction() } } }
 
-    /// 载入已有的标注，不计入撤销
-    func load(_ list: [Annotation]) { annotations = list }
+    /// 载入已有的标注，不计入撤销；undo 为换底图之前留下的撤销步骤
+    func load(_ list: [Annotation], undo: [[Annotation]] = []) {
+        annotations = list
+        undoHistory = undo
+        redoHistory.removeAll()
+    }
+
+    /// 还能撤销的各步，换算到另一套坐标，换底图时带过去
+    func undoSteps(_ change: (Annotation) -> Annotation) -> [[Annotation]] { undoHistory.map { $0.map(change) } }
 
     func add(_ view: SelectionView) { views.append(view) }
 
     func detachViews() {
         pendingAction = nil
         cancelTranslation()
+        lineSearch = nil
         picker.stop()
         messageTask?.cancel()
         views.removeAll()
@@ -408,7 +426,10 @@ final class CaptureCanvas {
     /// 所有屏幕的外接矩形，供选区跨屏移动和调整
     var unionRect: CGRect { views.reduce(CGRect.null) { $0.union($1.imageRect) } }
 
-    func view(containing p: CGPoint) -> SelectionView? { views.first { $0.bounds.contains(p) } }
+    func view(containing p: CGPoint) -> SelectionView? {
+        // 鼠标顶到最上沿时正好落在上边界，见 NSScreen.hasMouse
+        views.first { NSMouseInRect(p, $0.bounds, false) } ?? views.first { $0.bounds.contains(p) }
+    }
 
     /// 选区涉及的屏幕
     func views(intersecting r: CGRect) -> [SelectionView] {

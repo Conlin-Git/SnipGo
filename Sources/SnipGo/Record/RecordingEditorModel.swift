@@ -27,6 +27,8 @@ final class RecordingEditorModel: ObservableObject {
     /// 音轨数量；0 为没有声音
     @Published private(set) var soundCount = 0
     var hasAudio: Bool { soundCount > 0 }
+    /// 成片里系统声音和麦克风还是两条音轨（混音失败过，或异常退出后找回的）。没有改动也可以再存一次来混音
+    private(set) var isUnmixed = false
     /// 刚完成的操作说明，显示在底部
     @Published private(set) var notice: String?
     @Published private(set) var thumbnails: [CGImage] = []
@@ -87,6 +89,7 @@ final class RecordingEditorModel: ObservableObject {
 
     private func loadMedia() async {
         soundCount = (try? await asset.loadTracks(withMediaType: .audio))?.count ?? 0
+        if soundCount > 1 { isUnmixed = ((try? await AVURLAsset(url: url).loadTracks(withMediaType: .audio))?.count ?? 0) > 1 }
         let generator = AVAssetImageGenerator(asset: asset)
         generator.appliesPreferredTrackTransform = true
         generator.maximumSize = CGSize(width: 0, height: 96)
@@ -396,6 +399,7 @@ final class RecordingEditorModel: ObservableObject {
             // 存储可能在松手之前完成。草稿保留当前编辑位置，成片只对应按下 ⌘S 时的方案。
             self.package.project = self.project
             self.package.rendered = project
+            isUnmixed = false
             needsWrite = true
             RecentRecordings.enqueue(place)
             if writeNow() { done?() }

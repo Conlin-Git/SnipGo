@@ -29,38 +29,56 @@ enum TextRecognizer {
         }
     }
 
+    /// Vision 会一直占着调用它的线程，自己内部又要用 Swift 并发的线程。放在 Task 里跑时，同时识别的张数一到核数，
+    /// 两边就互相等死，之后所有后台任务（包括复制和保存）都不再执行，所以单独排队，不占并发的线程。
+    private static let queue: OperationQueue = {
+        let queue = OperationQueue()
+        queue.name = "snipgo.recognize"
+        queue.maxConcurrentOperationCount = 8
+        return queue
+    }()
+
     /// 在后台识别。调用方的任务取消时（比如关掉了卡片）停下正在跑的请求，剩下的分段也不再识别
     private static func run<T: Sendable>(_ job: Job, priority: TaskPriority = .userInitiated, _ work: @escaping @Sendable () throws -> T) async throws -> T {
-        let task = Task.detached(priority: priority) {
-            if !job.quiet { gate.enter() }
-            defer { if !job.quiet { gate.leave() } }
-            return try work()
-        }
-        return try await withTaskCancellationHandler { try await task.value } onCancel: {
-            task.cancel()
-            job.cancel()
-        }
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { done in
+                let operation = BlockOperation {
+                    if !job.quiet { gate.enter() }
+                    let result = Result { try job.check(); return try work() }
+                    if !job.quiet { gate.leave() }   // 先让出再交回结果，调用方紧接着开始的后台识别才不会被挡住
+                    done.resume(with: result)
+                }
+                operation.qualityOfService = priority == .background ? .background : .userInitiated
+                queue.addOperation(operation)
+            }
+        } onCancel: { job.cancel() }
     }
 
     private final class Job: @unchecked Sendable {
         let quiet: Bool
         private let lock = NSLock()
         private var current: VNRequest?
+        private var cancelled = false
 
         init(quiet: Bool) { self.quiet = quiet }
 
+        /// 识别不在 Task 里执行，取消与否要自己记
+        func check() throws { if lock.withLock({ cancelled }) { throw CancellationError() } }
+
         func perform(_ request: VNRequest, with handler: VNImageRequestHandler) throws {
-            try Task.checkCancellation()
-            lock.withLock { current = request }
+            try lock.withLock {
+                if cancelled { throw CancellationError() }
+                current = request
+            }
             defer { lock.withLock { current = nil } }
             do { if quiet { try gate.perform(request, with: handler) } else { try handler.perform([request]) } } catch {
-                try Task.checkCancellation()   // 取消时系统报的是它自己的错误，统一成 CancellationError
+                try check()   // 取消时系统报的是它自己的错误，统一成 CancellationError
                 throw error
             }
-            try Task.checkCancellation()
+            try check()
         }
 
-        func cancel() { lock.withLock { current }?.cancel() }
+        func cancel() { lock.withLock { cancelled = true; return current }?.cancel() }
     }
 
     struct Interrupted: Error {}
@@ -223,13 +241,14 @@ enum TextRecognizer {
 
     /// 需要打码的区域（像素，左上角为原点），以及命中的类别名称
     static func redactions(in image: CGImage, _ target: Redaction) async throws -> (rects: [CGRect], kinds: [String]) {
-        try await run(Job(quiet: false)) {
+        let job = Job(quiet: false)
+        return try await run(job) {
             var rects: [CGRect] = [], kinds: [String] = []
             let full = CGRect(x: 0, y: 0, width: image.width, height: image.height)
             let columns = target == .faces || target == .people ? [0..<image.width] : columns(width: image.width)
             for tile in tiles(height: image.height) { for column in columns {
                 try autoreleasepool {
-                    try Task.checkCancellation()
+                    try job.check()
                     let area = CGRect(x: column.lowerBound, y: tile.lowerBound, width: column.count, height: tile.count)
                     guard let part = image.cropping(to: area) else { throw CocoaError(.fileReadUnknown) }
                     let found = target == .faces ? try faces(in: part) : target == .people ? try people(in: part) : try textRects(in: part, sensitiveOnly: target == .sensitive, kinds: &kinds)
@@ -315,14 +334,16 @@ enum TextRecognizer {
 
     /// 图中的二维码和条形码内容，按从上到下的顺序去重
     static func codes(in image: CGImage) async -> [String] {
-        await Task.detached(priority: .userInitiated) {
+        // 识别条码不占用识字，不必让后台索引让路
+        let found = try? await run(Job(quiet: true)) { () -> [String] in
             let request = VNDetectBarcodesRequest()
             request.symbologies = [.qr, .microQR, .aztec, .dataMatrix, .pdf417, .ean13, .ean8, .code128, .code39]
             try? VNImageRequestHandler(cgImage: image, options: [:]).perform([request])
             var seen = Set<String>()
             return (request.results ?? []).sorted { $0.boundingBox.midY > $1.boundingBox.midY }
                 .compactMap(\.payloadStringValue).filter { !$0.isEmpty && seen.insert($0).inserted }
-        }.value
+        }
+        return found ?? []
     }
 
     /// 只有普通网址可以直接打开，其他内容只提供复制

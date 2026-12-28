@@ -131,6 +131,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     func handleEscape() -> Bool {
         if AnnotationColorPicker.shared.close() { return true }
+        // 录屏时全局 Esc 先到这里。标尺铺满屏幕、提示按 Esc 退出，不能越过它把录屏停掉
+        if let ruler = ScreenRuler.current { ruler.close(); return true }
         let capture = CaptureCoordinator.shared
         if capture.isActive {
             if !capture.isPreparingSelection, NSApp.keyWindow?.firstResponder is NSTextView { return false }

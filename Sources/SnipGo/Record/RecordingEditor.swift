@@ -122,7 +122,10 @@ private final class EditorWindow: NSWindow {
         let flags = event.modifierFlags.intersection([.command, .control, .option, .shift])
         guard let model, flags.contains(.command), !model.isBusy else { return super.performKeyEquivalent(with: event) }
         switch (event.charactersIgnoringModifiers?.lowercased(), flags) {
-        case ("s", .command): model.save(); return true
+        case ("s", .command):
+            // 没有改动就不重新导出，也不把现有视频移到废纸篓；成片还没混音、或者已被删掉时仍要能再存一份
+            if model.isDirty || model.isUnmixed || !FileManager.default.fileExists(atPath: model.url.path) { model.save() }
+            return true
         case ("b", .command): model.split(); return true
         case ("z", .command) where !isTyping: model.undo(); return true
         case ("z", [.command, .shift]) where !isTyping: model.redo(); return true

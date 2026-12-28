@@ -79,6 +79,7 @@ final class PinWindow: NSPanel {
         isReleasedWhenClosed = false
         isFloatingPanel = true
         hidesOnDeactivate = false
+        canHide = false   // 应用被隐藏时，钉图仍要留在桌面上
         animationBehavior = .none
         pinView.pinWindow = self
         pinView.layer?.contents = image
