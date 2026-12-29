@@ -81,7 +81,7 @@ final class CaptureEditFixTests: XCTestCase {
         view.toggleBackdrop()
         view.rightMouseDown(with: try event(.rightMouseDown, 200, 200, view))
         XCTAssertNil(canvas.backdrop)
-        canvas.isCutting = true
+        canvas.begin(.cutting(nil))
         view.rightMouseDown(with: try event(.rightMouseDown, 200, 200, view))
         XCTAssertFalse(canvas.isCutting)
         // 左键拖着选区时误触右键

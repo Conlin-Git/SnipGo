@@ -48,6 +48,45 @@ final class ScrollOverlapTests: XCTestCase {
         }
     }
 
+    /// 日志、终端正好滚过整行：每行只有右边一小块数字不同，整行平均后几乎看不出来，不能当成没有动
+    func testScrollingByWholeLogLinesIsNoticed() throws {
+        func frame(_ offset: Int, height: Int = 240) throws -> CGImageFrame {
+            try page(height, blockWidth: 2) { x, y in
+                let line = (y + offset) / 20, inLine = (y + offset) % 20
+                guard (4..<16).contains(inLine) else { return 255 }
+                if (200..<204).contains(x) { return 255 - (line * 37 + inLine * 11) % 60 }
+                return (x / 2 + inLine) % 3 == 0 ? 60 : 255
+            }
+        }
+        let stitcher = ScrollStitcher()
+        XCTAssertEqual(stitcher.process(try frame(0)), .first)
+        for (offset, step) in [(20, 20), (40, 20), (100, 60), (160, 60)] { XCTAssertEqual(stitcher.process(try frame(offset)), .appended(step), "\(offset)") }
+        XCTAssertEqual(stitcher.position, 160)
+        try compareRows(stitcher, frame(0, height: 400))
+    }
+
+    /// 空表格的每一行都一样，画面本身没有答案，由滚动距离来挑；范围里有好几个时等停下来再接
+    func testBlankGridNeedsTheScrollDistance() throws {
+        func frame(_ offset: Int, height: Int = 400) throws -> CGImageFrame {
+            try page(height) { x, y in (y + offset) % 30 < 2 ? 120 : x % 80 == 0 ? 180 : (y + offset) < 25 ? pattern(x, y) : 255 }
+        }
+        let stitcher = ScrollStitcher()
+        XCTAssertEqual(stitcher.process(try frame(40)), .first)
+        XCTAssertEqual(stitcher.process(try frame(115), travel: 10...100), .rejected, "45 和 75 都说得通")
+        XCTAssertEqual(stitcher.process(try frame(115), travel: 71...79), .appended(75))
+        XCTAssertEqual(stitcher.position, 75)
+    }
+
+    /// 几乎全空的页面上只有光标在闪，不能提示用户往回滚
+    func testBlinkingCursorIsNotAnUnclearScroll() throws {
+        func frame(_ on: Bool) throws -> CGImageFrame {
+            try page(400, blockWidth: 2) { x, y in (y == 60 || y == 90 || y == 300) ? 100 : on && (200..<218).contains(y) && x == 160 ? 110 : 255 }
+        }
+        let stitcher = ScrollStitcher()
+        XCTAssertEqual(stitcher.process(try frame(false)), .first)
+        for travel in [nil, 0...40, 0...380] { XCTAssertEqual(stitcher.process(try frame(true), travel: travel), .unchanged) }
+    }
+
     func testFloatingButtonAppearingDuringScrollDoesNotReplaceWhitespace() throws {
         func frame(_ offset: Int, height: Int = 240) throws -> CGImageFrame {
             try page(height) { x, y in

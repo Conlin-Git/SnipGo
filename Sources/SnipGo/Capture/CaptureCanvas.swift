@@ -124,26 +124,148 @@ final class CaptureCanvas {
     var elementLevel = 0
     lazy var picker = ElementPicker()
 
-    /// 正在挑选要剪掉的一条；cut 为拖出的范围
-    var isCutting = false {
-        didSet {
-            if isCutting { invalidatePendingAction() } else { cut = nil }
-            redraw()
+    // MARK: - 正在做的事
+
+    /// 互斥，同一时刻只有一个，所有屏幕共用。要换就走 begin(_:)，由它收掉不能同时存在的东西
+    enum Activity: Equatable {
+        /// 没选工具：选区和标注都可以直接拖动
+        case arranging
+        case annotating(AnnotationTool)
+        /// 挑选要剪掉的一条，带着拖出的范围
+        case cutting(StripCut?)
+        /// 长截图正在采集，选区和标注都不能再动
+        case scrolling
+    }
+    private(set) var activity = Activity.arranging
+    var isScrolling: Bool { activity == .scrolling }
+    var isCutting: Bool { if case .cutting = activity { return true } else { return false } }
+    var cut: StripCut? {
+        get { if case .cutting(let cut) = activity { return cut } else { return nil } }
+        set { if isCutting, newValue != cut { activity = .cutting(newValue); redrawInside() } }
+    }
+    var tool: AnnotationTool? {
+        get { if case .annotating(let tool) = activity { return tool } else { return nil } }
+        set { if let newValue { begin(.annotating(newValue)) } else if tool != nil { begin(.arranging) } }
+    }
+
+    func begin(_ next: Activity) {
+        guard !isScrolling else { return }   // 采集开始后只能结束整个截图
+        switch next {
+        case .cutting, .scrolling:
+            commitPendingText()
+            closeCard()
+            views.forEach { $0.closeStampPicker(); $0.resetMagnification() }
+            dropDrag()
+        case .arranging, .annotating:
+            if isCutting { dropDrag() }   // 剪到一半取消，松开鼠标时不能再剪
+        }
+        let old = tool
+        activity = next
+        if old != tool || isCutting { invalidatePendingAction() }
+        refreshActiveItem()
+        redraw()
+    }
+
+    /// 贴在选区旁的卡片，同一时刻只有一张
+    struct Card {
+        enum Kind {
+            /// 图上的文字可以直接拖选，由 LiveTextView 负责
+            case text(TextResultCard, LiveTextView?, translate: Bool)
+            case backdrop(BackdropCard)
+        }
+        let kind: Kind
+        private(set) weak var owner: SelectionView?
+    }
+    private(set) var card: Card? { didSet { refreshActiveItem() } }
+
+    func show(_ next: Card) {
+        if isCutting { begin(.arranging) }
+        closeCard()
+        views.forEach { $0.resetMagnification() }   // 卡片和图上选字按原位置摆放
+        card = next
+    }
+    /// 识别和翻译在同一张卡片里切换
+    func switchCard(translate: Bool) {
+        guard let card, let owner = card.owner, case .text(let view, let live, _) = card.kind else { return }
+        self.card = Card(kind: .text(view, live, translate: translate), owner: owner)
+    }
+    /// 卡片所在的视图撤下它之后调用
+    func removeCard() { card = nil }
+    private func closeCard() { views.forEach { $0.closeTextCard(); $0.closeBackdropCard() } }
+
+    /// 文字工具条上应当高亮的按钮，由上面两个状态决定，不单独记
+    var activeItem: TextToolBarView.Item? {
+        if isCutting { return .strip }
+        switch card?.kind {
+        case .text(_, _, let translate): return translate ? .translate : .recognize
+        case .backdrop: return .backdrop
+        case nil: return nil
         }
     }
-    var cut: StripCut? { didSet { redrawInside() } }
+    private func refreshActiveItem() { views.forEach { $0.showActiveItem() } }
+
+    /// 正在输入的文字；index 为正在改的那个标注，新建时没有
+    struct Typing {
+        let editor: AnnotationTextEditor
+        private(set) weak var view: SelectionView?
+        let index: Int?
+    }
+    // 新建和改完文字都算画面有变化，等着译文的复制要作废。
+    var typing: Typing? { didSet { invalidatePendingAction(); redraw() } }
+    var hasPendingText: Bool { typing != nil }
+    var editingTextIndex: Int? { typing?.index }
+    func commitPendingText() { typing?.view?.commitPendingText() }
+
+    /// 鼠标按着时正在拖的东西。鼠标只有一个，不管从哪块屏幕按下
+    enum Drag {
+        case none
+        case creating(start: CGPoint)
+        case moving(start: CGPoint, original: CGRect)
+        case resizing(handle: Int, start: CGPoint, original: CGRect)
+        case movingAnnotations(index: Int, start: CGPoint, originals: [Int: Annotation], extent: CGRect, others: [CGRect])
+        case resizingAnnotation(index: Int, handle: Int, original: Annotation)
+        case rotatingAnnotation(index: Int, handle: CGPoint, original: Annotation)
+        case drawing
+        case cutting(start: CGPoint)
+
+        /// 正在新建或调整选区，此时也显示取色放大镜
+        var adjusts: Bool {
+            switch self {
+            case .creating, .resizing: return true
+            default: return false
+            }
+        }
+    }
+    var drag = Drag.none { didSet { if oldValue.adjusts != drag.adjusts { redraw() } } }
+    var isDragging: Bool { if case .none = drag { return false } else { return true } }
+    var isAdjusting: Bool { drag.adjusts }
+
+    /// 放弃正在拖的东西，还没松手的改动都不算
+    func dropDrag() {
+        guard isDragging else { return }
+        drag = .none
+        if current != nil { current = nil }
+        if !previews.isEmpty { previews = [:] }
+        guides = []
+    }
+
     /// 剪掉过一条，撤销到底时可以恢复剪之前的样子
     var canRestoreCut = false
 
-    var recordFullScreen = false
-    /// 录制窗口：先进入挑选状态，单击后记下窗口
-    var recordPicksWindow = false
-    var recordWindow: CapturableWindow?
+    enum RecordArea {
+        case region
+        case fullScreen
+        /// 先进入挑选状态，单击后记下窗口
+        case window(CapturableWindow?)
+    }
+    var recordArea = RecordArea.region
+    var recordFullScreen: Bool { if case .fullScreen = recordArea { return true } else { return false } }
+    var recordPicksWindow: Bool { if case .window = recordArea { return true } else { return false } }
+    var recordWindow: CapturableWindow? { if case .window(let window) = recordArea { return window } else { return nil } }
     /// 整屏和窗口的范围固定，不能拖动或调整
     var recordAreaIsFixed: Bool { recordFullScreen || recordPicksWindow }
     var lastRecordSelection: CGRect?
     var hoverRect: CGRect? { didSet { if oldValue != hoverRect { redraw() } } }
-    var tool: AnnotationTool? { didSet { if tool != oldValue { invalidatePendingAction() }; redraw() } }
     private var undoHistory: [[Annotation]] = []
     private var redoHistory: [[Annotation]] = []
     /// 主要选中的标注，样式行显示它的样式
@@ -189,8 +311,6 @@ final class CaptureCanvas {
     var previews: [Int: Annotation] = [:] { didSet { invalidatePendingAction(); redrawInside() } }
     /// 移动标注时吸附到的对齐线
     var guides: [AlignmentGuide] = [] { didSet { if oldValue != guides { redrawInside() } } }
-    // 新建文字也会写入 nil，不能只靠下标变化判断是否开始编辑。
-    var editingTextIndex: Int? { didSet { invalidatePendingAction(); redraw() } }
     var visibleAnnotations: [Annotation] {
         if let index = editingTextIndex { return annotations.enumerated().compactMap { $0.offset == index ? nil : $0.element } }
         guard !previews.isEmpty else { return annotations }
@@ -362,8 +482,6 @@ final class CaptureCanvas {
         }
     }
 
-    /// 正在新建 / 调整选区（此时也显示取色放大镜）
-    var isAdjusting = false { didSet { if oldValue != isAdjusting { redraw() } } }
     /// 取色放大镜跟随的鼠标位置
     var cursor: CGPoint? {
         didSet {
@@ -412,6 +530,7 @@ final class CaptureCanvas {
         lineSearch = nil
         picker.stop()
         messageTask?.cancel()
+        card = nil
         views.removeAll()
     }
 
@@ -483,10 +602,9 @@ final class CaptureCanvas {
     func refreshBars() { views.forEach { $0.updateOwnBars() } }
     func hideBars() { views.forEach { $0.hideOwnBars() } }
 
-    var hasPendingText: Bool { views.contains { $0.hasPendingText } }
-    func commitPendingText() { views.forEach { $0.commitPendingText() } }
+    /// 退掉一层：剪取、贴纸面板、卡片。都没有时返回 false，由调用方退出截图
     func closeTextCard() -> Bool {
-        if isCutting { views.forEach { $0.endCutting() }; return true }
+        if isCutting { begin(.arranging); refreshBars(); return true }
         if let view = views.first(where: \.hasStampPicker) { view.closeStampPicker(); return true }
         if let view = views.first(where: \.hasTextCard) { view.closeTextCard(); return true }
         if let view = views.first(where: \.hasBackdropCard) { view.closeBackdropCard(); return true }

@@ -296,7 +296,7 @@ final class TextToolBarView: HUDBackgroundView {
         buttons[.strip] = add(symbol: "scissors", title: "剪掉一段", item: .strip)
         layoutSubtreeIfNeeded()
         setFrameSize(stack.fittingSize)
-        setActive(nil)
+        highlight(nil)
     }
 
     required init?(coder: NSCoder) { fatalError() }
@@ -352,8 +352,16 @@ final class TextToolBarView: HUDBackgroundView {
         onCommand?(.redact([.sensitive, .faces, .people, .allText][item.tag]))
     }
 
+    private(set) var activeItem: Item?
+
     /// 高亮当前结果卡片对应的按钮
     func setActive(_ item: Item?) {
+        guard item != activeItem else { return }
+        activeItem = item
+        highlight(item)
+    }
+
+    private func highlight(_ item: Item?) {
         for (i, b) in buttons {
             let on = i == item
             let color = on ? ToolbarStyle.active : ToolbarStyle.icon

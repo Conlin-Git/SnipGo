@@ -35,6 +35,8 @@ final class ScrollFrameProcessor: NSObject, SCStreamOutput, SCStreamDelegate, @u
     var previewScale: CGFloat = 0.25
     var previewMaxHeight: CGFloat = 1600
     var sidewaysScale: CGFloat = 0.25
+    /// 采集画面每 pt 的像素数
+    var pixelScale: CGFloat = 2
     var onResult: ((ScrollStitcher.Result, Int) -> Void)?
     var onPreview: ((Int, Int, CGImage) -> Void)?
     private var previewPending = false
@@ -49,6 +51,10 @@ final class ScrollFrameProcessor: NSObject, SCStreamOutput, SCStreamDelegate, @u
     private var lastPreview = Date.distantPast
     private var reachedLimit = false
     private var wheel: (horizontal: Bool, direction: ScrollStitcher.Direction, time: TimeInterval)?
+    private var travel = ScrollTravel()
+    private var frames = 0
+    /// 没接上、等着停下来再核对的那一帧
+    private var waiting: StitchFrame?
 
     init(stitcher: ScrollStitcher = ScrollStitcher()) {
         self.stitcher = stitcher
@@ -56,7 +62,9 @@ final class ScrollFrameProcessor: NSObject, SCStreamOutput, SCStreamDelegate, @u
     }
 
     /// 仅在采帧队列上记录最近的滚动方向，停滚后尽快失效，以免影响键盘滚动和滚动条拖拽。
-    func noteScroll(dx: CGFloat, dy: CGFloat, at time: TimeInterval) {
+    /// precise：触控板这类按像素给出的距离；普通鼠标滚轮给的是格数，页面滚多少由应用决定
+    func noteScroll(dx: CGFloat, dy: CGFloat, at time: TimeInterval, precise: Bool = false) {
+        travel.note(dx: dx, dy: dy, at: time, precise: precise)
         let horizontal = abs(dx) > abs(dy)
         let delta = horizontal ? dx : dy
         guard delta != 0 else { return }
@@ -71,8 +79,14 @@ final class ScrollFrameProcessor: NSObject, SCStreamOutput, SCStreamDelegate, @u
     private func stitch(_ frame: StitchFrame, at captureTime: TimeInterval) -> ScrollStitcher.Result {
         guard let stitcher else { return .unchanged }
         let acrossDirection = direction(horizontal: true, at: captureTime)
-        if horizontal { return stitcher.process(TransposedFrame(frame, colorSpace: frameSpace), direction: acrossDirection) }
-        let result = stitcher.process(frame, direction: direction(horizontal: false, at: captureTime))
+        let distance = travel.distance(at: captureTime, scale: pixelScale)
+        if horizontal {
+            let result = stitcher.process(TransposedFrame(frame, colorSpace: frameSpace), direction: acrossDirection, travel: distance)
+            travel.settle(result, position: stitcher.position, at: captureTime, scale: pixelScale)
+            return result
+        }
+        let result = stitcher.process(frame, direction: direction(horizontal: false, at: captureTime), travel: distance)
+        travel.settle(result, position: stitcher.position, at: captureTime, scale: pixelScale)
         guard let other = sideways else { return result }
         switch result {
         case .appended, .limitReached:
@@ -90,6 +104,7 @@ final class ScrollFrameProcessor: NSObject, SCStreamOutput, SCStreamDelegate, @u
             self.stitcher = other
             sideways = nil
             horizontal = true
+            travel = ScrollTravel(horizontal: true)   // 之前记的是竖向的，从下一帧重新对
             DispatchQueue.main.async { [weak self] in self?.onHorizontal?() }
             return across
         }
@@ -116,9 +131,20 @@ final class ScrollFrameProcessor: NSObject, SCStreamOutput, SCStreamDelegate, @u
     }
 
     /// 仅在采帧队列上调用。
-    func process(_ frame: StitchFrame, at captureTime: TimeInterval = ProcessInfo.processInfo.systemUptime) {
+    func process(_ frame: StitchFrame, at captureTime: TimeInterval = ProcessInfo.processInfo.systemUptime, isRetry: Bool = false) {
         guard stitcher != nil, !reachedLimit else { return }
         let result = autoreleasepool { stitch(frame, at: captureTime) }
+        frames += 1
+        waiting = result == .rejected && !isRetry ? frame : nil   // 只留最新的一帧，多占着缓冲系统会丢帧
+        if waiting != nil {
+            // 停下来以后屏幕不再送新画面，而这时滚轮的距离才最准，用同一帧再核对一次
+            let count = frames, wait = ScrollTravel.delay + 0.03
+            queue.asyncAfter(deadline: .now() + wait) { [weak self] in
+                guard let self, self.frames == count, let frame = self.waiting else { return }
+                self.process(frame, at: captureTime + wait, isRetry: true)
+            }
+        }
+        if isRetry, result == .rejected { return }
         let total = stitcher?.totalHeight ?? 0
         if result == .limitReached {
             reachedLimit = true
@@ -162,6 +188,7 @@ final class ScrollFrameProcessor: NSObject, SCStreamOutput, SCStreamDelegate, @u
             let img = compose ? autoreleasepool { stitcher?.compose(transposed: horizontal) } : nil
             stitcher = nil
             sideways = nil
+            waiting = nil
             DispatchQueue.main.async { completion(img) }
         }
     }
@@ -254,6 +281,7 @@ final class ScrollCaptureSession {
         guard let region = ScrollCaptureRegion(selection: selection, screenSize: snapshot.screen.frame.size, scale: scale)
         else { throw CocoaError(.fileReadUnknown, userInfo: [NSLocalizedDescriptionKey: "没有可采集的选区。"]) }
         pixelScale = scale
+        processor.queue.async { [processor] in processor.pixelScale = scale }
         let cfg = SCStreamConfiguration()
         cfg.sourceRect = region.sourceRect
         cfg.width = region.pixelWidth
@@ -262,6 +290,7 @@ final class ScrollCaptureSession {
         cfg.showsCursor = false
         cfg.minimumFrameInterval = CMTime(value: 1, timescale: 30)
         cfg.captureResolution = .best
+        cfg.queueDepth = 4   // 默认 3，等待核对的那一帧要多占一块
         let s = SCStream(filter: filter, configuration: cfg, delegate: processor)
         try s.addStreamOutput(processor, type: .screen, sampleHandlerQueue: processor.queue)
         try await s.startCapture()
@@ -274,9 +303,9 @@ final class ScrollCaptureSession {
         wheelMonitor = NSEvent.addGlobalMonitorForEvents(matching: .scrollWheel) { [weak self] event in
             MainActor.assumeIsolated {
                 guard let self, !self.finished, self.globalSelection.contains(NSEvent.mouseLocation) else { return }
-                let dx = event.scrollingDeltaX, dy = event.scrollingDeltaY, time = event.timestamp
+                let dx = event.scrollingDeltaX, dy = event.scrollingDeltaY, time = event.timestamp, precise = event.hasPreciseScrollingDeltas
                 self.processor.queue.async { [processor = self.processor] in
-                    processor.noteScroll(dx: dx, dy: dy, at: time)
+                    processor.noteScroll(dx: dx, dy: dy, at: time, precise: precise)
                 }
             }
         }

@@ -96,7 +96,7 @@ final class RecordingSelectionTests: XCTestCase {
         right.preselectDefaultRecordRegion(last: .full)
         XCTAssertEqual(canvas.selection, right.bounds)
         XCTAssertTrue(canvas.recordFullScreen)
-        canvas.recordFullScreen = false
+        canvas.recordArea = .region
 
         canvas.selection = CGRect(x: -100, y: 100, width: 200, height: 140)
         XCTAssertTrue(canvas.recordingTarget?.view === right) // 等宽时取重叠更高的屏幕

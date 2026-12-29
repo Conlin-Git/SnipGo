@@ -36,6 +36,10 @@ public final class ScrollStitcher: @unchecked Sendable {
         let rows: Int
         var values: [Float]     // rows * blocks，每个列块的平均亮度
         var detail: [Bool]      // 该行是否“有内容”
+        /// 有内容，或者和上一行明显不同（表格的横线、色块的上下边）
+        lazy var structure: [Bool] = (0..<rows).map { y in
+            detail[y] || y > 0 && (0..<Self.blocks).contains { abs(values[y * Self.blocks + $0] - values[(y - 1) * Self.blocks + $0]) > 4 }
+        }
         var samples: [UInt8] = []  // 逐点核对底部遮挡，避免列块均值把悬浮按钮和背景混在一起
     }
 
@@ -58,6 +62,10 @@ public final class ScrollStitcher: @unchecked Sendable {
     private var rejected = 0
     private var lastStep = 0
     private var sameStepCount = 0
+    /// 最近一次接上的画面相对第一帧滚了多少行
+    public private(set) var position = 0
+    /// 连续几次都是逐行原样对上的
+    private var exactStreak = 0
     private struct BorderStep {
         let period: Int
         let step: Int
@@ -93,8 +101,10 @@ public final class ScrollStitcher: @unchecked Sendable {
 
     // MARK: - 处理一帧
 
+    /// travel：从上一次接上的画面到这一帧，页面大约滚了多少像素（向下为正），由滚轮推算并且已经和画面对过。
+    /// 只用来在几个都说得通的位移里挑一个、排除不可能的，不会单凭它拼接
     @discardableResult
-    public func process(_ frame: StitchFrame, direction: Direction = .unknown) -> Result {
+    public func process(_ frame: StitchFrame, direction: Direction = .unknown, travel: ClosedRange<Int>? = nil) -> Result {
         isStill = false
         let pending = pendingBorder
         pendingBorder = nil
@@ -128,7 +138,9 @@ public final class ScrollStitcher: @unchecked Sendable {
         let H = frameHeight
         var top = fixedTop, bottom = fixedBottom
         // 停在原处或回到最后一次接上的位置时，不要再从重复的表单中找另一处重叠。
-        if (0..<H).allSatisfy({ rowDiff(prev, $0, feats, $0) < rowThreshold }) {
+        // 日志、终端正好滚过整行时，画面只差几个数字，要看是不是整体挪动了
+        if (0..<H).allSatisfy({ rowDiff(prev, $0, feats, $0) < rowThreshold }),
+           (exactMatch(prev, feats, top: top, bottom: bottom, travel: nil).unique ?? 0) == 0 {
             isStill = true
             rejected = 0
             return .unchanged
@@ -145,11 +157,22 @@ public final class ScrollStitcher: @unchecked Sendable {
                 (top, bottom) = candidate
             }
         }
-        let rowOffset = findOffset(prev, feats, top: top, bottom: bottom)
+        let exact = exactMatch(prev, feats, top: top, bottom: bottom, travel: travel)
+        if exact.isUndecided {
+            rejected += 1
+            return .rejected
+        }
+        let rowOffset = exact.unique == nil ? findOffset(prev, feats, top: top, bottom: bottom) : exact.isWholeRow ? exact.unique : nil
         var offset: Int?
         // 固定指针、悬浮按钮会破坏真实的整行匹配，远处相同的输入框却可能逐行对齐。
         // 位移超过可滚区域的三分之一时也要用变化的内容核对正反两个方向。
-        if let rowOffset, rowOffset <= (H - top - bottom) / 3 {
+        if let dy = exact.unique {
+            guard dy > 0 else {   // 明确是往回滚
+                rejected += 1
+                return .rejected
+            }
+            offset = dy
+        } else if let rowOffset, rowOffset <= (H - top - bottom) / 3 {
             offset = rowOffset
         } else if let rowOffset, rowOffset * 2 <= H - top - bottom,
                   !prev.detail[(top + rowOffset)..<(H - bottom)].contains(true),
@@ -159,7 +182,11 @@ public final class ScrollStitcher: @unchecked Sendable {
         } else {
             offset = contentOffset(prev, feats, top: top, bottom: bottom, rowOffset: rowOffset)
         }
-        if stripRows == 0 || (offset ?? 0) > 0, let motion = borderMotion(prev, feats, candidate: offset, pending: pending, direction: direction) {
+        if let dy = offset, dy > 0, !isPlausible(dy, exact: exact, prev, feats, top: top, bottom: bottom, travel: travel) {
+            rejected += 1
+            return .rejected
+        }
+        if !exact.byTravel, stripRows == 0 || (offset ?? 0) > 0, let motion = borderMotion(prev, feats, candidate: offset, pending: pending, direction: direction) {
             switch motion {
             case .conflict:
                 rejected += 1
@@ -228,6 +255,8 @@ public final class ScrollStitcher: @unchecked Sendable {
         sameStepCount = dy == lastStep && top == fixedTop && bottom == fixedBottom ? sameStepCount + 1 : 1
         lastStep = dy
         pendingTail = nextTail
+        exactStreak = exact.unique == nil ? 0 : exactStreak + 1
+        position += dy
         rejected = 0
         removeTail(baked)
         if isFirst { initialFooter = bottom }
@@ -523,6 +552,122 @@ public final class ScrollStitcher: @unchecked Sendable {
         }
         return render(thumbs + [footer].compactMap { $0.map { ($0, $0.height) } }, width: max(1, Int((CGFloat(frameWidth) * fit).rounded())),
                       height: max(1, Int((CGFloat(totalHeight) * fit).rounded())), smooth: true, transposed: transposed)
+    }
+
+    // MARK: - 逐行原样对照
+
+    /// 滚动只是把每一行像素原样搬到别处。能让重叠部分几乎每一行都原样对上的位移只有一个时，它就是答案，不必再估计。
+    private struct ExactMatch {
+        /// 唯一的位移，负数是往回滚；没有或者有好几个都说得通时为 nil
+        var unique: Int?
+        /// 原样对上的比例
+        var rate = 0.0
+        /// 好几个位移都一行不差，靠滚动距离挑出来的
+        var byTravel = false
+        /// 知道大概滚了多远，仍有好几个位移一行不差。滚动停下来后距离会变准，等那时再接
+        var isUndecided = false
+        /// 比较时用上了整行，没有停在原处的侧栏
+        var isWholeRow = false
+        /// 参与比较的列；停在原处的（侧栏、悬浮控件）和最外侧的（可能有滚动条）不算
+        var columns = [Float](repeating: 0, count: Features.blocks)
+    }
+
+    private func exactMatch(_ prev: Features, _ cur: Features, top: Int, bottom: Int, travel: ClosedRange<Int>?) -> ExactMatch {
+        let blocks = Features.blocks, start = top, end = prev.rows - bottom, band = end - start
+        var match = ExactMatch()
+        guard band >= 24 else { return match }
+        for x in 1..<(blocks - 1) where (start..<end).contains(where: { abs(prev.values[$0 * blocks + x] - cur.values[$0 * blocks + x]) > 0.02 }) { match.columns[x] = 1 }
+        let used = Int(match.columns.reduce(0, +))
+        guard used >= 1 else { return match }
+        match.isWholeRow = used == blocks - 2
+        let reach = band - max(8, band / 8)
+        // 横线到处都一样，只有知道大概滚了多远时才能拿来核对
+        var a = prev, b = cur
+        let ink = travel == nil ? nil : (a.structure, b.structure)
+        var found: [(dy: Int, rate: Double, rows: Int)] = []
+        for dy in -reach...reach {
+            if let (rate, rows) = sameRows(prev, cur, dy: dy, from: start, to: end, columns: match.columns, ink: ink, giveUp: 0.15) { found.append((dy, rate, rows)) }
+        }
+        guard let best = found.max(by: { $0.rate < $1.rate }) else { return match }
+        // 原处几乎没变，只是光标在闪、数字在跳，不算滚动
+        if found.contains(where: { $0.dy == 0 && $0.rate > 0.99 }) { return match }
+        // 空表格这类每一行都一样的内容，好几个位移都一行不差，由滚动距离来挑；仍然不止一个就不挑
+        if let travel {
+            let fitting = found.filter { travel.contains($0.dy) && $0.rate > 0.99 }
+            // 可能滚得更远，那里的重叠少得没法核对，就不能说只有这一个
+            let far = max(start, end - max(0, travel.upperBound))
+            let isCovered = (start..<far).reduce(0) { $0 + (b.structure[$1] ? 1 : 0) } >= 12
+            if fitting.count >= 1, !isCovered { match.isUndecided = true; return match }
+            if fitting.count == 1, fitting[0].dy != 0 {
+                (match.unique, match.rate, match.byTravel) = (fitting[0].dy, fitting[0].rate, true)
+                return match
+            }
+            if fitting.count > 1 { match.isUndecided = true; return match }
+        }
+        // 相似的表格、表单错开一组也有九成多对得上，要明显好过其他所有位移才算
+        guard best.dy != 0,
+              !found.contains(where: { $0.dy != best.dy && $0.rate > best.rate - max(0.02, 6 / Double(best.rows)) }) else { return match }
+        // 对上的内容在上一帧里要有足够多只出现一次的段落。每一条都重复出现的列表，滚过整整一轮后画面也完全一样。
+        // 单独一行的样式太少（日志里只有几个数字不同），连着看 16 行，大约是一行小字
+        let columns = (0..<blocks).filter { match.columns[$0] > 0 }, size = 16
+        func passage(_ y: Int) -> Int {
+            var hasher = Hasher()
+            for i in y..<(y + size) { for x in columns { hasher.combine(prev.values[i * blocks + x]) } }
+            return hasher.finalize()
+        }
+        let inked = (start..<(end - size)).filter { prev.detail[$0] }, passages = inked.map(passage)
+        let seen = Dictionary(passages.map { ($0, 1) }, uniquingKeysWith: +)
+        let first = start + max(0, best.dy), overlap = first..<max(first, end + min(0, best.dy) - size)
+        let single = zip(inked, passages).reduce(0) { $0 + (overlap.contains($1.0) && seen[$1.1] == 1 ? 1 : 0) }
+        guard single >= 8 else { return match }
+        match.unique = best.dy
+        match.rate = best.rate
+        return match
+    }
+
+    /// 当前帧第 i 行与上一帧第 i+dy 行原样相同的比例，只看有内容的行。对不上的超过 giveUp 就提前结束；内容太少时没有结论
+    private func sameRows(_ prev: Features, _ cur: Features, dy: Int, from start: Int, to end: Int, columns: [Float], ink: (prev: [Bool], cur: [Bool])? = nil, giveUp: Double = 1) -> (rate: Double, rows: Int)? {
+        let blocks = Features.blocks, first = start + max(0, -dy), last = end - max(0, dy)
+        guard first < last else { return nil }
+        let allowed = Int(Double(last - first) * giveUp)
+        let ink2 = ink?.cur
+        var rows = 0, different = 0
+        let finished = prev.values.withUnsafeBytes { a in cur.values.withUnsafeBytes { b in columns.withUnsafeBytes { mask in
+            (ink?.prev ?? prev.detail).withUnsafeBufferPointer { ink in (ink2 ?? cur.detail).withUnsafeBufferPointer { ink2 in
+                var i = first
+                while i < last {
+                    if ink2[i] || ink[i + dy] {
+                        rows += 1
+                        var worst = SIMD8<Float>.zero, k = 0
+                        while k < blocks {
+                            let x = a.loadUnaligned(fromByteOffset: ((i + dy) * blocks + k) * 4, as: SIMD8<Float>.self)
+                            let y = b.loadUnaligned(fromByteOffset: (i * blocks + k) * 4, as: SIMD8<Float>.self)
+                            let d = (x - y) * mask.loadUnaligned(fromByteOffset: k * 4, as: SIMD8<Float>.self)
+                            worst += d * d
+                            k += 8
+                        }
+                        if worst.max() > 0.0004 {
+                            different += 1
+                            if different > allowed { return false }
+                        }
+                    }
+                    i += 1
+                }
+                return true
+            } }
+        } } }
+        guard finished, rows >= 12 else { return nil }
+        let rate = 1 - Double(different) / Double(rows)
+        return rate >= 1 - giveUp ? (rate, rows) : nil
+    }
+
+    /// 滚过头之后碰上相似的内容，接上就会悄悄少掉中间一大段。拿不准时不接，等用户滚回来
+    private func isPlausible(_ dy: Int, exact: ExactMatch, _ prev: Features, _ cur: Features, top: Int, bottom: Int, travel: ClosedRange<Int>?) -> Bool {
+        if exact.unique == dy, exact.rate > 0.99 { return true }   // 画面一行不差，可能是滚到头了，或者改用了键盘
+        if let travel { return travel.contains(dy) }
+        // 前面几帧都能逐行原样对上，说明这一页没有动画和重新渲染，现在却大半对不上
+        if exact.unique == nil, exactStreak >= 2, let same = sameRows(prev, cur, dy: dy, from: top, to: prev.rows - bottom, columns: exact.columns), same.rate < 0.5 { return false }
+        return true
     }
 
     // MARK: - 特征与匹配

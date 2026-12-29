@@ -106,7 +106,7 @@ final class TranslationOutputTests: XCTestCase {
         canvas.cover(units, on: image, at: frame)
         let again = try XCTUnwrap(canvas.pendingTranslation)
         canvas.whenTranslationReady { XCTFail("不能在用户新建文字时关闭窗口") }
-        canvas.editingTextIndex = nil
+        canvas.typing = nil
         await again.value
     }
 }

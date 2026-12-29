@@ -271,7 +271,7 @@ final class PolishTests: XCTestCase {
 
     func testEscapeLeavesCuttingFirst() throws {
         let canvas = CaptureCanvas(mode: .screenshot)
-        canvas.isCutting = true
+        canvas.begin(.cutting(nil))
         canvas.cut = StripCut(from: CGPoint(x: 0, y: 10), to: CGPoint(x: 0, y: 50), in: CGRect(x: 0, y: 0, width: 100, height: 100))
         let view = SelectionView(snapshot: ScreenSnapshot(screen: try XCTUnwrap(NSScreen.main), image: SmartEditTests.page(CGSize(width: 100, height: 100)) {}), canvas: canvas)
         defer { canvas.detachViews() }
