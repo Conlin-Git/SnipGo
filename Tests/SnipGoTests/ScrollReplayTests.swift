@@ -205,13 +205,30 @@ final class ScrollReplayTests: XCTestCase {
             let shot = CGImageFrame(try XCTUnwrap(image.cgImage(forProposedRect: nil, context: nil, hints: nil)))
             processor.queue.sync { processor.pixelScale = CGFloat(shot.width) / Self.size.width; processor.process(shot, at: time) }
         }
+        func wheel(_ step: Int) throws -> NSEvent {
+            let event = try XCTUnwrap(CGEvent(scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 1, wheel1: Int32(-step), wheel2: 0, wheel3: 0).flatMap(NSEvent.init(cgEvent:)))
+            web.scrollWheel(with: event)
+            return event
+        }
+        func position() async throws -> Int { try await web.evaluateJavaScript("Math.round(scrollY)") as? Int ?? 0 }
+        // 刚加载完的页面会丢掉最初的几个滚轮事件，机器忙时更久。等它真的能滚了，停稳后再开始算
+        for _ in 0..<100 where try await position() == 0 {
+            _ = try wheel(4)
+            try await Task.sleep(for: .milliseconds(30))
+        }
+        var origin = -1
+        for _ in 0..<50 {
+            let now = try await position()
+            if now > 0, now == origin { break }
+            origin = now
+            try await Task.sleep(for: .milliseconds(150))
+        }
+        XCTAssertGreaterThan(origin, 0, "页面滚不动")
         try await capture()
         var dice = Dice(state: 9)
         for _ in 0..<60 {
-            let step = dice.roll(15...70)
-            let event = try XCTUnwrap(CGEvent(scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 1, wheel1: Int32(-step), wheel2: 0, wheel3: 0).flatMap(NSEvent.init(cgEvent:)))
+            let step = dice.roll(15...70), event = try wheel(step)
             XCTAssertTrue(event.hasPreciseScrollingDeltas)
-            web.scrollWheel(with: event)
             let time = now()
             processor.queue.sync { processor.noteScroll(dx: event.scrollingDeltaX, dy: event.scrollingDeltaY, at: time, precise: event.hasPreciseScrollingDeltas) }
             sent += step
@@ -220,7 +237,7 @@ final class ScrollReplayTests: XCTestCase {
         }
         try await Task.sleep(for: .milliseconds(200))
         try await capture()
-        let y = try await web.evaluateJavaScript("Math.round(scrollY)") as? Int ?? 0
+        let y = try await position() - origin
         XCTAssertEqual(Double(y), Double(sent), accuracy: 2, "滚轮给的距离就是页面滚过的距离")
         await withCheckedContinuation { done in DispatchQueue.main.async { done.resume() } }
         let scale = processor.queue.sync { Int(processor.pixelScale) }
